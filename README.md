@@ -1,34 +1,97 @@
 # Agentic Vault Prompt Router
 
-Claude Code, Codex, Antigravity CLI(`agy`)에서 일반 프롬프트를 제출하면 요청에 맞는 판단·검색 모델을 호출하는 [Agentic Vault](https://github.com/Technoetic/agentic-vault)용 추가 플러그인입니다. 슬래시 명령 없이 작동합니다. 모델의 답이나 도구 후보를 받은 호스트가 원래 작업을 수행합니다. API 오류가 발생하면 짧은 상태 메시지를 전달하고 원래 턴을 계속합니다.
+<div align="center">
+  <a href="https://github.com/Technoetic/agentic-vault-prompt-router/releases/tag/v0.2.1"><img src="docs/art/release.svg" alt="v0.2.1 릴리스"></a>
+  <a href="docs/installation.md"><img src="docs/art/python.svg" alt="Python 3.10 이상 설치 안내"></a>
+  <a href="https://github.com/Technoetic/agentic-vault-prompt-router/actions/workflows/test.yml"><img src="docs/art/checks.svg" alt="GitHub Actions 테스트 결과"></a>
+</div>
 
-**[호스트별 설치 및 훅 활성화](docs/installation.md)** · Python 3.10 이상, 표준 라이브러리만 사용합니다. **v0.2.0부터 플러그인의 다섯 모델에는 `BIZROUTER_API_KEY` 하나만 필요합니다.** 호스트 프로세스 환경에 이 키를 설정하세요. 모든 판단·임베딩·재정렬 요청의 수신지는 `api.bizrouter.ai`입니다. 활성화한 플러그인이 일반 프롬프트마다 외부 요청을 보내므로 공급자 과금이 발생할 수 있습니다.
+![Prompt Router — Claude Code, Codex, Antigravity의 프롬프트를 판단과 도구 검색으로 연결합니다.](docs/art/hero.svg)
 
-## 어떤 모델이 호출되나
+평소처럼 프롬프트를 입력하면 **문서 작성에는 Jev가 작업 유형을 판단하고, 일정 조회에는 OpenToolSearch가 쓸 만한 도구를 찾습니다.** 결과를 받은 Claude Code, Codex 또는 Antigravity CLI(`agy`)가 원래 작업을 이어갑니다. [Agentic Vault](https://github.com/Technoetic/agentic-vault)와 함께 설치하는 플러그인이며, 별도 슬래시 명령 없이 작동합니다.
 
-| 예시 | 경로와 결과 |
+**호스트별 설치**　[Claude Code](docs/installation.md#claude-code) · [Codex CLI](docs/installation.md#codex-cli) · [Antigravity CLI](docs/installation.md#antigravity-cli)
+
+> [!IMPORTANT]
+> v0.2.0부터 다섯 모델에 필요한 키는 **`BIZROUTER_API_KEY` 하나**입니다. Python 3.10 이상과 표준 라이브러리를 사용합니다. 호스트를 시작할 환경에 키를 설정하고, Codex는 <kbd>/hooks</kbd>에서 설치한 훅을 확인하세요. [설치 및 활성화 안내](docs/installation.md)
+
+<a name="어떤-모델이-호출되나"></a>
+
+## 🔀 어떤 모델이 호출되나
+
+```mermaid
+flowchart TD
+    H["Claude Code · Codex · agy"] -->|"프롬프트 제출"| L["로컬 라우터<br/>의도와 전송 범위 확인"]
+    L -->|"판단 · 태깅"| D["Jev · Gemini · Wiz"]
+    L -->|"도구 검색 · 후보 정렬"| S["OpenToolSearch<br/>Embed · Rerank"]
+    D --> R["호스트가 원래 작업 계속"]
+    S --> R
+    L -.->|"키 누락"| R
+    classDef host fill:#171E30,stroke:#C084FC,color:#F7F3FF;
+    classDef local fill:#102729,stroke:#00F5D4,color:#E0FFFA;
+    classDef decision fill:#2D2419,stroke:#FFBB54,color:#FFF1D4;
+    classDef search fill:#112B39,stroke:#38BDF8,color:#E2F6FF;
+    class H,R host;
+    class L local;
+    class D decision;
+    class S search;
+```
+
+| 입력 예시 | 호출 모델 | 호스트에 돌아오는 결과 |
+|---|---|---|
+| “회의 공지문을 써 줘” | `typesafe/jev-latest` | 작성·코딩·일반 대화의 작업 유형. 공지문은 호스트가 작성합니다. |
+| “내일 오전 회의 일정을 찾아 줘” | `bizrouter/opentoolsearch-embed-0.6b` | 카탈로그에서 찾은 도구 후보. 후보가 여럿이면 재정렬합니다. 캘린더 도구는 개인 카탈로그에 등록하세요. |
+| “도구 후보 재정렬 calendar.list calendar.search” | `bizrouter/opentoolsearch-rerank-0.6b` | 등록된 두 후보를 요청과의 관련도 순으로 정렬한 목록. |
+| “저비용 태깅 …” | `bizrouter/wiz` | 짧은 입력을 지정한 분류표의 태그로 분류합니다. `low_cost_tagging`을 켜면 분류·태깅 요청에서 자동으로 선택합니다. |
+| “정밀 재평가 …” | `google/gemini-decision-1` | 명시적으로 요청한 문항의 판정. Jev의 판단 강도가 0.8 미만인 경우에도 같은 문항을 한 번 재평가합니다. |
+
+<details open>
+<summary><strong>두 경로의 동작 예시</strong></summary>
+
+| 도구를 찾을 때 | 판정을 재검토할 때 |
+|:---:|:---:|
+| <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/art/search.png"><img src="docs/art/search.gif" alt="검색 예시. 질의를 임베딩해 후보를 찾고, 후보가 둘 이상이면 재정렬합니다."></picture> | <img src="docs/art/review.svg" alt="Jev 판단 강도가 0.8 미만이면 Gemini에 같은 문항을 보냅니다. 0.8 이상이면 Jev 판정을 사용합니다."> |
+
+시연용 예시입니다. 검색 후보는 최대 25개이며, 오른쪽 눈금은 재검토 기준을 나타냅니다.
+
+</details>
+
+<details>
+<summary>Jev의 판단 강도는 어떻게 계산하나요?</summary>
+
+예·아니오 판단(Noul)에서 $p$는 ‘예’의 확률입니다. 양쪽 답 중 어느 쪽에 더 무게가 실리는지 다음 식으로 계산합니다.
+
+$$
+s = \max(p, 1-p)
+$$
+
+선택(Choice)과 점수(Score)는 응답의 `confidence`를 사용합니다. $s < 0.8$일 때 Gemini로 재검토하며, 정확히 0.8이면 Jev 판정을 사용합니다.
+
+</details>
+
+> [!NOTE]
+> 기본 카탈로그에는 `vault-recall`, `vault-ingest`, `vault-process-inbox`, `vault-trace`가 들어 있습니다. 개인 설정의 `catalog`를 지정하면 해당 목록을 사용합니다. 실제 도구의 설치 여부와 실행 권한은 호스트가 확인하며, 후보가 없어도 일반 판단 경로가 동작합니다.
+
+<a name="어떤-데이터가-전송되나"></a>
+
+## 🔐 어떤 데이터가 전송되나
+
+모든 외부 요청의 수신지는 `api.bizrouter.ai`입니다. 기본 모드는 한국어·영어 프롬프트에서 `calendar or meetings`, `draft or rewrite`처럼 미리 정의된 **의도 표지**를 로컬에서 골라냅니다. 원문, 이름, 구체적인 날짜, 파일 본문, 대화 이력은 기본 판단 요청에 포함하지 않습니다. 이때 모델이 판단하는 대상은 작업 유형입니다.
+
+| 기능 | BizRouter로 보내는 내용 |
 |---|---|
-| “내일 오전 회의 일정을 찾아 줘” | `bizrouter/opentoolsearch-embed-0.6b`로 질의를 보내 카탈로그에서 관련 도구를 찾습니다. 후보가 여러 개면 `bizrouter/opentoolsearch-rerank-0.6b`로 정렬합니다. 캘린더 도구를 사용하려면 아래 설정의 카탈로그에 등록합니다. |
-| “도구 후보 재정렬 calendar.list calendar.search” | 등록된 후보에 대해 `bizrouter/opentoolsearch-rerank-0.6b`를 바로 호출합니다. |
-| “회의 공지문을 써 줘” | BizRouter의 `typesafe/jev-latest`가 작업 유형을 판단합니다. 글은 원래 호스트가 작성합니다. 일반 대화와 코딩 요청에도 이 기본 경로가 있습니다. |
-| “저비용 태깅 …” | `bizrouter/wiz`로 지정한 분류표에 맞춰 분류합니다. `low_cost_tagging`을 켜면 태깅·분류 요청에서 자동으로 사용합니다. |
-| “정밀 재평가 …” | BizRouter의 `google/gemini-decision-1`에 요청합니다. 일반 Jev 판정의 강도가 0.8보다 낮을 때도 같은 문항을 한 번 재평가합니다. |
+| 도구 검색·재정렬 | 기본 질의는 의도 표지입니다. 아래 조건에 맞는 선택 구간이 있으면 그 원문을 질의로 보냅니다. 도구 이름·설명은 벡터를 만들거나 후보를 재정렬할 때 전송합니다. 도구 벡터는 내용 해시로 로컬에 캐시하고, 새 검색 질의는 매번 임베딩합니다. |
+| 사용자 분류표 | `labels`의 이름·설명. 선택 구간 전송 설정과 별개로 분류 기준에 포함됩니다. |
+| 선택 구간을 사용한 요청 | 개인 설정에서 `allow_selected_text`를 켠 뒤 해당 제출에서 `<route-input>공개 가능한 문장</route-input>`으로 지정한 구간 하나. 앞뒤 공백을 뺀 길이가 1~1,600자일 때만 사용합니다. |
 
-도구를 실제로 호출할 권한과 현재 세션에서의 가용성은 호스트가 확인합니다. 기본 카탈로그에는 공개된 `vault-recall`, `vault-ingest`, `vault-process-inbox`, `vault-trace` 설명이 들어 있습니다. 개인 설정의 `catalog`가 있으면 해당 목록을 사용합니다. 후보 도구가 없어도 일반 판단 경로가 동작합니다. 기본 판단은 Jev가 담당하고, 낮은 확신의 재검토에는 같은 키로 Gemini를 호출합니다.
+> [!CAUTION]
+> 선택 구간, 도구 설명, 분류표에는 외부 제공이 가능한 내용만 넣으세요. 선택 구간에서 이메일·토큰·연락처 등 알려진 민감 패턴을 감지하면 의도 표지로 돌아가지만, 패턴 검사로 모든 민감 정보를 찾을 수는 없습니다.
 
-## 어떤 데이터가 전송되나
+<a name="선택-설정"></a>
 
-기본 모드는 프롬프트를 로컬에서 읽고 미리 정의된 한국어·영어 표현을 `calendar or meetings`, `draft or rewrite` 같은 공개 의도 표지로 변환합니다. 이름, 날짜 값, 원문, 파일 내용, 대화 이력을 기본 판단 요청에 복사하지 않습니다. 따라서 분류 결과는 원문에 대한 사실 검증과 구별해야 합니다. 도구 검색에는 등록한 이름과 설명도 BizRouter로 전송되므로 이 목록에는 외부 전송이 가능한 정보를 넣으세요. 문서 벡터는 내용 해시를 사용해 로컬에 캐시하고, 매 새 제출의 검색 질의는 다시 호출합니다.
+## ⚙️ 선택 설정
 
-업무 문장 자체의 분류·채점이 필요하면 사용자가 관리하는 설정에서 `allow_selected_text`를 켜고, 해당 제출에서 `<route-input>공개 가능한 문장</route-input>`으로 구간을 지정하세요. 두 조건을 모두 만족하는 최대 1,600자 구간만 전송합니다. 이메일·토큰·연락처 등 알려진 민감 패턴은 원문 전송을 생략하고 의도 표지로 돌아갑니다. 패턴 검사의 탐지 범위는 제한적입니다. 입력 구간과 카탈로그의 공개 가능 여부는 사용자가 결정합니다.
-
-사용자 정의 분류표를 쓰면 `labels`의 이름과 설명도 판단 기준으로 BizRouter에 전송됩니다. 이 전송은 `allow_selected_text`와 별개이므로 분류표에도 외부 제공이 가능한 이름과 설명을 사용하세요.
-
-예를 들어 아래 분류표를 설정하고 `저비용 태깅 <route-input>택배가 언제 도착하나요?</route-input>`라고 입력하면 Wiz가 `shipping`, `billing`, `other` 중 하나를 반환합니다. 선택 구간을 포함한 `예/아니오` 요청은 Noul, `명확도 점수` 요청은 0–2점 명확도 루브릭을 사용합니다. 검색이나 분류 결과는 원래 호스트에 참고 정보로 전달됩니다.
-
-## 선택 설정
-
-기본 설정 경로는 사용자 홈의 `.agentic-vault-prompt-router/config.json`입니다. 다른 사용자 관리 파일을 쓰려면 `AVPR_CONFIG`를 지정합니다. 저장소를 열었다는 이유로 그 저장소의 설정이나 스킬을 자동 전송하지 않습니다.
+기본 파일은 사용자 홈의 `.agentic-vault-prompt-router/config.json`입니다. 다른 파일을 사용하려면 `AVPR_CONFIG`에 절대 경로를 지정하세요. 저장소를 열어도 그 안의 설정이나 스킬은 자동으로 전송되지 않습니다.
 
 ```json
 {
@@ -46,14 +109,42 @@ Claude Code, Codex, Antigravity CLI(`agy`)에서 일반 프롬프트를 제출�
 }
 ```
 
-두 단계 중 재정렬만 실패하면 먼저 찾은 후보를 제공합니다. 인증 실패, 시간 초과, 형식 오류는 별도 상태로 처리합니다. `BIZROUTER_API_KEY`가 비어 있으면 네트워크 전송 전 실패를 알리고 원래 작업을 계속합니다. 같은 턴의 중복 실행 처리와 호스트별 표시 방식은 [설치 안내](docs/installation.md)를 참조하세요.
+위 설정에서 `allow_selected_text`를 `true`로 바꾸고 `저비용 태깅 <route-input>택배가 언제 도착하나요?</route-input>`를 제출하면 Wiz가 `shipping`, `billing`, `other` 중 하나를 반환합니다. 선택 구간을 포함한 `예/아니오`는 Noul, `명확도 점수`는 0–2점 루브릭을 사용합니다.
 
-카탈로그가 크다면 저장소를 체크아웃한 디렉터리에서 `python -B -m prompt_router.index`를 실행해 정의 벡터를 미리 준비할 수 있습니다. 이 명령은 변경된 정의를 BizRouter에 전송하고 사용자의 로컬 캐시를 채웁니다. 준비하지 않은 경우 첫 검색이 같은 작업을 수행하며, 그 비용과 지연이 첫 요청에 포함됩니다. 대화 중 모델 호출은 제출당 6초의 공통 제한 시간을 사용합니다. 기본 카탈로그는 현재 설치 환경의 전체 도구 목록을 나타내지 않습니다.
+> [!TIP]
+> 카탈로그가 크면 체크아웃한 저장소에서 `python -B -m prompt_router.index`를 실행해 벡터를 미리 준비하세요. 바뀐 정의만 전송합니다. 사전 준비를 생략하면 첫 검색에 이 작업의 비용과 지연이 포함됩니다.
 
-## 검증
+> [!WARNING]
+> 플러그인을 활성화하면 새 제출마다 외부 요청을 시도해 과금될 수 있습니다. 검색 뒤 재정렬이나 Jev 뒤 재평가가 이어지면 한 제출에서 모델을 여러 번 호출합니다.
+
+한 제출에서 모델을 호출할 수 있는 시간은 총 **6초**입니다. 2단계 재정렬만 실패하면 1단계 후보를 사용합니다. 키가 비었으면 네트워크 전송 전에, 인증 거절·시간 초과·응답 형식 오류가 있으면 해당 단계에서 알리고 원래 작업을 계속합니다. [중복 제출 처리와 호스트별 실패 표시](docs/installation.md#제출과-오류-처리)
+
+<a name="검증"></a>
+
+## 🧪 검증
 
 ```sh
 python -B -m unittest discover -s tests -v
 ```
 
-오프라인 테스트는 공급자 요청·응답 형식, 외부로 보내는 데이터, 라우팅 경로, API 오류, 호스트 이벤트와 패키지 선언을 확인합니다. [모델별 검색 API](https://bizrouter.ai/docs/embeddings) · [BizRouter 판단 API](https://bizrouter.ai/docs/decisions) · [BizRouter Jev 모델 지정 안내](https://bizrouter.ai/docs/systemone)
+오프라인 테스트는 공급자 요청·응답 형식, 외부 전송 범위, 라우팅, API 오류, 호스트 이벤트와 패키지 선언을 검사합니다. [GitHub Actions 실행 기록](https://github.com/Technoetic/agentic-vault-prompt-router/actions/workflows/test.yml)
+
+<details>
+<summary><strong>라우터 소스와 파일별 역할</strong></summary>
+
+<!-- md-viz:start:repo-tree -->
+```text
+prompt_router/    ← 라우터 패키지
+├── __init__.py   ← 파이썬 패키지 선언
+├── catalog.py    ← 도구 카탈로그와 벡터 캐시
+├── host.py       ← 호스트 이벤트와 중복 제출 처리
+├── index.py      ← 도구 벡터 사전 생성 명령
+├── inputs.py     ← 의도 표지와 선택 구간 추출
+├── providers.py  ← BizRouter 요청과 응답 검증
+└── router.py     ← 모델 선택과 조건부 재평가
+```
+<!-- md-viz:end:repo-tree -->
+
+</details>
+
+**공급자 문서**　[검색·재정렬 API](https://bizrouter.ai/docs/embeddings) · [판단 API](https://bizrouter.ai/docs/decisions) · [Jev 모델 지정](https://bizrouter.ai/docs/systemone)

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="93" height="28" viewBox="0 0 93 28" role="img" aria-labelledby="title">
+  <title id="title">CI · Tests</title>
+  <rect width="35" height="28" fill="#20303F"/>
+  <rect x="35" width="58" height="28" fill="#B9C8DD"/>
+  <g font-family="Verdana, DejaVu Sans, Malgun Gothic, sans-serif" font-size="11" font-weight="700" text-anchor="middle" letter-spacing=".7">
+    <text x="17.5" y="18" fill="#ffffff" textLength="15" lengthAdjust="spacingAndGlyphs">CI</text>
+    <text x="64" y="18" fill="#000000" textLength="38" lengthAdjust="spacingAndGlyphs">Tests</text>
+  </g>
+</svg>
