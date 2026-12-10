@@ -58,10 +58,18 @@ def _identity(value):
     return value
 
 
+def _claim(db, key, now):
+    db.execute("CREATE TABLE IF NOT EXISTS submissions (id BLOB PRIMARY KEY, touched INTEGER)")
+    db.execute("CREATE INDEX IF NOT EXISTS submission_age ON submissions(touched)")
+    db.execute("DELETE FROM submissions WHERE touched < ?", (now - RETENTION_SECONDS,))
+    return db.execute("INSERT OR IGNORE INTO submissions VALUES (?, ?)", (key, now)).rowcount == 1
+
+
 def _agy_reserve(db, payload, now):
-    session = _digest("agy", _identity(payload.get("conversationId")))
+    conversation = _identity(payload.get("conversationId"))
+    session = _digest("agy", conversation)
     db.execute("CREATE TABLE IF NOT EXISTS agy (session BLOB PRIMARY KEY, active INTEGER,"
-               " first_steps INTEGER, last_steps INTEGER, touched INTEGER)")
+               " last_steps INTEGER, touched INTEGER)")
     db.execute("DELETE FROM agy WHERE touched < ?", (now - RETENTION_SECONDS,))
     if payload["hookEventName"] == "Stop":
         if payload.get("fullyIdle") is True:
@@ -71,17 +79,19 @@ def _agy_reserve(db, payload, now):
     invocation = payload.get("invocationNum")
     if any(type(n) is not int or not 0 <= n < 2**63 for n in (steps, invocation)):
         raise ValueError("missing invocation counters")
-    row = db.execute("SELECT active, first_steps, last_steps FROM agy WHERE session=?",
-                     (session,)).fetchone()
-    if row:
-        active, first_steps, last_steps = row
-        if active:
-            db.execute("UPDATE agy SET last_steps=?, touched=? WHERE session=?",
-                       (max(steps, last_steps), now, session))
-            return False
-        if first_steps <= steps <= last_steps:
-            return False
-    db.execute("INSERT OR REPLACE INTO agy VALUES (?, 1, ?, ?, ?)", (session, steps, steps, now))
+    if invocation > 0:
+        db.execute("UPDATE agy SET last_steps=max(last_steps, ?), touched=? WHERE session=? AND active=1",
+                   (steps, now, session))
+        return False
+    row = db.execute("SELECT active, last_steps FROM agy WHERE session=?", (session,)).fetchone()
+    if row and row[0] and steps <= row[1]:
+        return False
+    # A fresh invocation zero with an advancing trajectory can recover a missed
+    # Stop. Keep its receipt across subsequent turns to reject delayed redelivery.
+    if not _claim(db, _digest("agy", conversation, steps), now):
+        return False
+    db.execute("INSERT OR REPLACE INTO agy(session,active,last_steps,touched) VALUES (?,1,?,?)",
+               (session, steps, now))
     return True
 
 
@@ -93,10 +103,7 @@ def _reserve(host, payload):
             return _agy_reserve(db, payload, now)
         submit_field = "prompt_id" if host == "claude" else "turn_id"
         key = _digest(host, _identity(payload.get("session_id")), _identity(payload.get(submit_field)))
-        db.execute("CREATE TABLE IF NOT EXISTS submissions (id BLOB PRIMARY KEY, touched INTEGER)")
-        db.execute("CREATE INDEX IF NOT EXISTS submission_age ON submissions(touched)")
-        db.execute("DELETE FROM submissions WHERE touched < ?", (now - RETENTION_SECONDS,))
-        return db.execute("INSERT OR IGNORE INTO submissions VALUES (?, ?)", (key, now)).rowcount == 1
+        return _claim(db, key, now)
 
 
 def output(host, message, failed, warning=""):

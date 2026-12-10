@@ -137,10 +137,13 @@ class Routing(unittest.TestCase):
         result = self.run_route('도구 후보 재정렬 tool.a tool.b')
         self.assertEqual([c[0] for c in self.client.calls], ['rerank'])
         self.assertIn('tool.b', result.message)
+        self.assertIn('bizrouter/opentoolsearch-rerank-0.6b', result.message)
+        self.assertNotIn('bizrouter/opentoolsearch-embed-0.6b', result.message)
         self.client.fail = 'rerank'
         partial = self.run_route('Find a tool for this job')
         self.assertTrue(partial.failed)
         self.assertIn('tool.a', partial.message)
+        self.assertIn('bizrouter/opentoolsearch-embed-0.6b', partial.message)
 
     def test_typed_judgment_uses_native_question(self):
         self.config.write_text('{"allow_selected_text":true}', encoding='utf-8')
@@ -151,7 +154,9 @@ class Routing(unittest.TestCase):
 
     def test_missing_keys_fail_open_without_exception(self):
         with patch.dict(os.environ, {'TYPESAFE_API_KEY':'','BIZROUTER_API_KEY':''}):
-            self.assertTrue(router.route('안녕하세요').failed)
+            outcome = router.route('안녕하세요')
+            self.assertTrue(outcome.failed)
+            self.assertIn('jev-latest', outcome.message)
 
 
 if __name__ == '__main__':

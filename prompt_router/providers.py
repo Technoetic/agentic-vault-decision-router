@@ -260,8 +260,10 @@ class Client:
             raise ProviderError("invalid_input")
         self.deadline = deadline
         self.last_model: str | None = None
+        self.requested_model: str | None = None
 
     def _post(self, model, path, payload):
+        self.requested_model = model
         _remaining(self.deadline, "before_send")
         host, env = ("api.typesafe.ai", "TYPESAFE_API_KEY") if model == JEV else (
             "api.bizrouter.ai", "BIZROUTER_API_KEY")

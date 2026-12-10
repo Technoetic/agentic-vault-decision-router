@@ -8,12 +8,7 @@ from dataclasses import dataclass
 
 from . import catalog
 from .inputs import PRIVATE, prepare
-from .providers import Client, ProviderError
-
-
-JEV = "jev-latest"
-WIZ = "bizrouter/wiz"
-GEMINI = "google/gemini-decision-1"
+from .providers import Client, EMBED, GEMINI, JEV, ProviderError, RERANK, WIZ
 TASKS = {
     "answer": "Respond directly or converse.",
     "write": "Draft, edit, translate, or summarize text.",
@@ -91,12 +86,13 @@ def _tools(client, state, records, source, supplied=None):
     else:
         names = supplied
     if len(names) < 2 and supplied is None:
-        return Outcome(_tool_result(names, records, source))
+        return Outcome(EMBED + " | " + _tool_result(names, records, source))
+    stages = RERANK if supplied is not None else f"{EMBED} → {RERANK}"
     try:
         order = client.rerank(state, [records[name] for name in names])
     except ProviderError as error:
-        return Outcome(_tool_result(names, records, source) + " | Reranking failed: " + _failure("rerank", error), True)
-    return Outcome(_tool_result([names[i] for i in order], records, source))
+        return Outcome(stages + " | " + _tool_result(names, records, source) + " | Failed: " + _failure(RERANK, error), True)
+    return Outcome(stages + " | " + _tool_result([names[i] for i in order], records, source))
 
 
 def _route(item, settings, client, records, labels):
@@ -167,4 +163,4 @@ def route(prompt):
                 return Outcome(warning + "BizRouter key unavailable; direct Jev fallback: " + _render(first), True)
             except ProviderError as fallback:
                 return Outcome(warning + "Provider/fallback failed: " + _failure(JEV, fallback), True)
-        return Outcome(warning + "Prompt Router request failed: " + _failure("provider", error), True)
+        return Outcome(warning + "Prompt Router request failed: " + _failure(client.requested_model or "provider", error), True)

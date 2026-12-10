@@ -100,6 +100,23 @@ class HostHooks(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(sum("hookSpecificOutput" in item for item in outputs), 1)
 
+    def test_agy_new_initial_invocation_recovers_after_missing_stop(self):
+        for number, steps in ((0, 1), (1, 4), (0, 8), (0, 8), (1, 11)):
+            handle("agy", invocation(number, steps), self.route)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_agy_after_idle_compaction_can_begin_inside_previous_step_range(self):
+        for event in (invocation(0, 2), invocation(1, 5), invocation(2, 10), stop(True),
+                      invocation(0, 2), invocation(0, 8)):
+            handle("agy", event, self.route)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_agy_delayed_old_first_invocation_is_not_a_new_submission(self):
+        for event in (invocation(0, 1), stop(True), invocation(0, 5), stop(True),
+                      invocation(0, 1), invocation(1, 8)):
+            handle("agy", event, self.route)
+        self.assertEqual(len(self.calls), 2)
+
     def test_unrelated_events_ignore_tool_arguments(self):
         for host in ("claude", "codex", "agy"):
             payload = {"hook_event_name": "PostToolUse", "hookEventName": "PostToolUse",

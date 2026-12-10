@@ -38,7 +38,7 @@ agy plugin validate --strict .
 agy plugin install .
 ```
 
-Antigravity는 설치 폴더를 기준으로 `./hook.py`를 실행합니다. `PreInvocation`은 모델 호출 전에 여러 번 발생할 수 있습니다. 라우터는 대화별 활성 상태와 단계 수를 기록하고, `fullyIdle`이 참인 `Stop`으로 현재 실행의 종료를 표시합니다. 중단 등으로 이 종료 이벤트를 받지 못하면 같은 대화에서 다음 요청이 중복으로 분류될 수 있습니다. 제거 명령은 `agy plugin uninstall agentic-vault-prompt-router`입니다. [Antigravity 플러그인 구성](https://antigravity.google/docs/build-plugins/) · [Antigravity 훅](https://antigravity.google/docs/hooks/)
+Antigravity는 설치 폴더를 기준으로 `./hook.py`를 실행합니다. 매 모델 호출 전에 `PreInvocation`이 발생합니다. 라우터는 첫 호출(`invocationNum=0`)에서 대화 식별자와 시작 단계 수의 조합을 예약하고, 도구 실행 뒤의 후속 호출은 건너뜁니다. 완전히 유휴 상태인 `Stop`을 받으면 턴을 닫습니다. 이 이벤트를 놓쳐도 새 첫 호출의 단계 수가 증가하면 다시 처리합니다. Antigravity에는 전용 제출 ID가 없어 압축 뒤 시작 단계 수가 이전 값과 겹치거나 다른 훅이 실행을 강제로 이어 가면 턴 판별이 달라질 수 있습니다. 제거 명령은 `agy plugin uninstall agentic-vault-prompt-router`입니다. [Antigravity 플러그인 구성](https://antigravity.google/docs/build-plugins/) · [Antigravity 훅](https://antigravity.google/docs/hooks/)
 
 ## 실행 확인
 
@@ -46,4 +46,6 @@ Antigravity는 설치 폴더를 기준으로 `./hook.py`를 실행합니다. `Pr
 
 Claude Code는 `prompt_id`, Codex는 `turn_id`를 세션 식별자와 함께 사용합니다. 같은 문장을 다시 제출하면 별도의 제출로 처리합니다. `prompt_id`가 없는 이전 Claude Code에서는 각 제출 훅을 개별 처리하므로 훅 재전달 시 요청이 반복될 수 있습니다. 실패하면 두 호스트에 한 줄 상태와 모델용 문맥을 반환합니다. Antigravity는 원래 작업을 계속하고 실패를 사용자에게 알려 달라는 시스템 메시지를 턴에 추가합니다.
 
-Windows에서 Claude Code 2.1.330, Codex CLI 0.150.1, Antigravity CLI 1.5.27의 로컬 설치와 훅 발견을 임시 프로필로 확인했습니다. Claude Code와 Codex의 실제 CLI 세션에서 같은 예제 문장을 두 번 제출했고, API 키 누락 상태가 로컬 모의 모델에 전달된 뒤 두 턴 모두 완료됐습니다. Antigravity에서는 네이티브 엄격 검사·설치·목록 조회를 수행했습니다. 해당 호스트의 턴 경계와 주입 형식은 합성 훅 이벤트로 시험했으며, 로그인 세션에서의 모델 호출과 화면 표시는 추가 검증이 필요합니다.
+Windows에서 Claude Code 2.1.330, Codex CLI 0.150.1, Antigravity CLI 1.5.27의 로컬 설치와 훅 발견을 임시 프로필로 확인했습니다. Claude Code와 Codex의 실제 CLI 세션에서 같은 예제 문장을 두 번 제출했고, API 키 누락 상태가 로컬 모의 모델에 전달된 뒤 두 턴 모두 완료됐습니다.
+
+Antigravity CLI에서는 같은 문장을 한 대화에 두 번 제출했습니다. 두 제출의 첫 호출은 각각 단계 1과 4에서 시작했고, 두 응답 모두 원래 요청을 마치고 키 누락을 알렸습니다. 도구로 가상 파일을 읽는 별도 턴에서는 첫 모델 호출에만 라우팅 메시지 한 건이 추가됐고, 두 번째 호출과 종료 훅은 메시지 0건을 반환했습니다. TypeSafe 키를 연결해 가상의 소풍 초대문을 요청한 시험에서는 훅이 `jev-1.14.0`의 작업 유형을 전달했고, Antigravity가 초대문을 반환해 종료 코드 0을 기록했습니다. 세 시험 모두 임시 홈과 작업 공간에서 공식 CLI의 헤드리스 모드로 진행했습니다. [Antigravity CLI 사용 범위](https://antigravity.google/docs/faq)
