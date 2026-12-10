@@ -13,7 +13,7 @@ import threading
 import time
 
 
-JEV = "jev-latest"
+JEV = "typesafe/jev-latest"
 WIZ = "bizrouter/wiz"
 GEMINI = "google/gemini-decision-1"
 EMBED = "bizrouter/opentoolsearch-embed-0.6b"
@@ -265,9 +265,7 @@ class Client:
     def _post(self, model, path, payload):
         self.requested_model = model
         _remaining(self.deadline, "before_send")
-        host, env = ("api.typesafe.ai", "TYPESAFE_API_KEY") if model == JEV else (
-            "api.bizrouter.ai", "BIZROUTER_API_KEY")
-        key = os.environ.get(env)
+        key = os.environ.get("BIZROUTER_API_KEY")
         if not key:
             raise ProviderError("missing_api_key")
         if len(key) > 4096 or not all(33 <= ord(c) <= 126 for c in key):
@@ -280,11 +278,9 @@ class Client:
             raise ProviderError("invalid_input") from None
         if len(body) > MAX_REQUEST:
             raise ProviderError("invalid_input")
-        for name in ("TYPESAFE_API_KEY", "BIZROUTER_API_KEY"):
-            secret = os.environ.get(name)
-            if secret and json.dumps(secret, ensure_ascii=False)[1:-1] in serialized:
-                raise ProviderError("sensitive_input")
-        return _exchange(host, path, key, body, self.deadline)
+        if json.dumps(key, ensure_ascii=False)[1:-1] in serialized:
+            raise ProviderError("sensitive_input")
+        return _exchange("api.bizrouter.ai", path, key, body, self.deadline)
 
     def decide(self, model: str, state: str, questions: dict) -> dict:
         self.last_model = None
@@ -293,11 +289,9 @@ class Client:
         if not _text(state):
             raise ProviderError("invalid_input")
         _questions(questions)
-        reply = self._post(model, "/v1/systemone" if model == JEV else "/v1/decisions",
-                           {"state": state, "questions": questions})
+        reply = self._post(model, "/v1/decisions", {"state": state, "questions": questions})
         actual = reply.get("model")
-        if actual != model and not (model == JEV and isinstance(actual, str)
-                                    and re.fullmatch(r"jev-[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}", actual)):
+        if actual != model:
             raise _malformed()
         answers = reply.get("answers")
         if not isinstance(answers, dict) or answers.keys() != questions.keys():

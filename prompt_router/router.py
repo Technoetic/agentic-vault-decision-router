@@ -1,7 +1,6 @@
 """Select the smallest useful route and return advisory context to the host."""
 
 import json
-import os
 import re
 import time
 from dataclasses import dataclass
@@ -9,6 +8,8 @@ from dataclasses import dataclass
 from . import catalog
 from .inputs import PRIVATE, prepare
 from .providers import Client, EMBED, GEMINI, JEV, ProviderError, RERANK, WIZ
+
+
 TASKS = {
     "answer": "Respond directly or converse.",
     "write": "Draft, edit, translate, or summarize text.",
@@ -116,8 +117,6 @@ def _route(item, settings, client, records, labels):
         if "find tools or information" in item.signals:
             return _tools(client, item.state, records, source)
     model = GEMINI if precise else WIZ if low_cost else JEV
-    if model == JEV and not os.environ.get("TYPESAFE_API_KEY") and os.environ.get("BIZROUTER_API_KEY"):
-        model = GEMINI
     qid, question = _question(item, labels, low_cost)
     questions = {qid: question}
     first = client.decide(model, item.state, questions)[qid]
@@ -155,12 +154,4 @@ def route(prompt):
         result = _route(item, settings, client, records, labels)
         return Outcome(warning + result.message, bool(warning) or result.failed)
     except ProviderError as error:
-        # With only TypeSafe configured, a request for a BizRouter capability
-        # can still receive a direct intent decision. Do not retry sent requests.
-        if error.code == "missing_api_key" and os.environ.get("TYPESAFE_API_KEY") and not os.environ.get("BIZROUTER_API_KEY"):
-            try:
-                first = client.decide(JEV, item.state, {"task": _choice(TASKS)})["task"]
-                return Outcome(warning + "BizRouter key unavailable; direct Jev fallback: " + _render(first), True)
-            except ProviderError as fallback:
-                return Outcome(warning + "Provider/fallback failed: " + _failure(JEV, fallback), True)
         return Outcome(warning + "Prompt Router request failed: " + _failure(client.requested_model or "provider", error), True)

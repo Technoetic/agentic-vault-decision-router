@@ -43,7 +43,7 @@ class Routing(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.config = Path(self.tmp.name) / 'config.json'
         self.env = patch.dict(os.environ, {'AVPR_CONFIG': str(self.config), 'AVPR_STATE_DIR': self.tmp.name,
-                                          'TYPESAFE_API_KEY':'unit-test', 'BIZROUTER_API_KEY':'unit-test'}, clear=False)
+                                          'BIZROUTER_API_KEY':'unit-test'}, clear=False)
         self.env.start()
         self.addCleanup(self.env.stop)
         self.client = Stub()
@@ -56,18 +56,18 @@ class Routing(unittest.TestCase):
         prompt = 'SaffronRoadPerson 홍길동의 전용 엔진에 대한 공지문 초안 작성해줘'
         result = self.run_route(prompt)
         self.assertFalse(result.failed)
-        self.assertEqual(self.client.calls[0][0], 'jev-latest')
+        self.assertEqual(self.client.calls[0][0], 'typesafe/jev-latest')
         self.assertNotIn('SaffronRoadPerson', repr(self.client.calls))
         self.assertNotIn('홍길동', repr(self.client.calls))
 
     def test_same_text_as_new_submission_still_calls_the_model(self):
         for _ in range(2):
             self.run_route('Hello')
-        self.assertEqual([item[0] for item in self.client.calls], ['jev-latest'] * 2)
+        self.assertEqual([item[0] for item in self.client.calls], ['typesafe/jev-latest'] * 2)
 
     def test_building_search_software_does_not_run_a_catalog_search(self):
         self.run_route('검색 API를 구현하고 이 코드의 버그를 찾아줘')
-        self.assertEqual(self.client.calls[0][0], 'jev-latest')
+        self.assertEqual(self.client.calls[0][0], 'typesafe/jev-latest')
 
     def test_excerpt_stays_local_until_user_enables_the_feature(self):
         self.run_route('classify <route-input>unpublished internal phrase</route-input>')
@@ -78,7 +78,7 @@ class Routing(unittest.TestCase):
         self.client.fail = 'google/gemini-decision-1'
         result = self.run_route('write an announcement')
         self.assertTrue(result.failed)
-        self.assertEqual([c[0] for c in self.client.calls], ['jev-latest', self.client.fail])
+        self.assertEqual([c[0] for c in self.client.calls], ['typesafe/jev-latest', self.client.fail])
         self.assertEqual(self.client.calls[0][1:], self.client.calls[1][1:])
         self.assertIn('jev', result.message.lower())
 
@@ -93,7 +93,7 @@ class Routing(unittest.TestCase):
 
     def test_budget_tagging_without_defined_labels_falls_back_to_ordinary_routing(self):
         result = self.run_route('저비용 태깅으로 처리해 줘')
-        self.assertEqual(self.client.calls[0][0], 'jev-latest')
+        self.assertEqual(self.client.calls[0][0], 'typesafe/jev-latest')
         self.assertIn('labels', result.message)
 
     def test_payload_words_do_not_change_the_tagging_contract(self):
@@ -156,7 +156,7 @@ class Routing(unittest.TestCase):
         with patch.dict(os.environ, {'TYPESAFE_API_KEY':'','BIZROUTER_API_KEY':''}):
             outcome = router.route('안녕하세요')
             self.assertTrue(outcome.failed)
-            self.assertIn('jev-latest', outcome.message)
+            self.assertIn('typesafe/jev-latest', outcome.message)
 
 
 if __name__ == '__main__':

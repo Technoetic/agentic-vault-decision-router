@@ -1,8 +1,8 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agentic-vault-prompt-router",
-  "version": "0.1.0",
-  "description": "Route ordinary user prompts to TypeSafe and BizRouter and return routing context to the host.",
+  "version": "0.2.0",
+  "description": "Route ordinary prompts using one BizRouter API key and return routing context to the host.",
   "author": {
     "name": "Technoetic"
   },

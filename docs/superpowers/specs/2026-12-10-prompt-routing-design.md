@@ -2,6 +2,8 @@
 
 2026-12-10 · 초기 설계 기록 · `agentic-vault-prompt-router`
 
+이 문서의 공급자 경로는 [v0.1.0](https://github.com/Technoetic/agentic-vault-prompt-router/tree/v0.1.0) 기준이다. v0.2.0부터 이 추가 플러그인은 Jev를 포함한 다섯 모델을 BizRouter 키 하나로 호출한다. 현재 설치와 사용법은 [README](../../../README.md)를 따른다.
+
 확정된 0.1.0 범위는 Claude Code·Codex·Antigravity CLI 세 호스트다. 아래는 설계 단계의 제안과 검수 조건을 보존한 기록이다. 구현된 입력 보호, 실제 확인한 중복 처리 범위와 설치 절차는 [README](../../../README.md)와 [설치 안내](../../installation.md)에 있다. 이 버전에서 중복 방지는 애드온이 관측한 제출 단위에 적용되며, 별도로 실행된 본체의 Jev 호출까지 통합하지 않는다.
 
 ## 사용자가 정한 동작

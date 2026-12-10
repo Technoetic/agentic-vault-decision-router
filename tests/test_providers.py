@@ -10,7 +10,7 @@ from unittest.mock import patch
 from prompt_router.providers import Client, ProviderError
 
 
-JEV = "jev-latest"
+JEV = "typesafe/jev-latest"
 WIZ = "bizrouter/wiz"
 GEMINI = "google/gemini-decision-1"
 EMBED = "bizrouter/opentoolsearch-embed-0.6b"
@@ -43,8 +43,7 @@ def list_reply(model, rows):
 class ProviderTests(unittest.TestCase):
     def setUp(self):
         self.client = Client(time.monotonic() + 5)
-        env = patch.dict(os.environ, {"TYPESAFE_API_KEY": "fake-typesafe-value",
-                                     "BIZROUTER_API_KEY": "fake-bizrouter-value"}, clear=True)
+        env = patch.dict(os.environ, {"BIZROUTER_API_KEY": "fake-bizrouter-value"}, clear=True)
         env.start()
         self.addCleanup(env.stop)
         https = patch("http.client.HTTPSConnection", autospec=True)
@@ -73,17 +72,14 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(str(caught.exception), code)
 
     def test_decision_families_fixed_origin_auth_payload_and_answers(self):
-        for model, actual, host, path, key in [
-            (JEV, "jev-1.14.0", "api.typesafe.ai", "/v1/systemone", "fake-typesafe-value"),
-            (WIZ, WIZ, "api.bizrouter.ai", "/v1/decisions", "fake-bizrouter-value"),
-            (GEMINI, GEMINI, "api.bizrouter.ai", "/v1/decisions", "fake-bizrouter-value"),
-        ]:
+        for model in (JEV, WIZ, GEMINI):
             with self.subTest(model=model):
-                self.reply(decision_reply(actual))
+                self.reply(decision_reply(model))
                 self.assertEqual(self.client.decide(model, "Write this.", QUESTIONS), ANSWERS)
-                self.assertEqual(self.client.last_model, actual)
-                self.assertEqual(self.wire(), (host, path, "Bearer " + key,
-                                 {"model": model, "state": "Write this.", "questions": QUESTIONS}))
+                self.assertEqual(self.client.last_model, model)
+                self.assertEqual(self.wire(), (
+                    "api.bizrouter.ai", "/v1/decisions", "Bearer fake-bizrouter-value",
+                    {"model": model, "state": "Write this.", "questions": QUESTIONS}))
 
     def test_rounded_wiz_distribution_from_four_decimal_outputs(self):
         native = decision_reply(WIZ)
@@ -93,7 +89,9 @@ class ProviderTests(unittest.TestCase):
 
     def test_wrong_model_mismatched_ids_invalid_probability_and_score_are_failures(self):
         for path, value in [
-            (["model"], WIZ), (["model"], "jev-preview"),
+            (["model"], WIZ), (["model"], "typesafe/jev-preview"),
+            (["model"], "typesafe/jev-1.13.0"), (["model"], "jev-1.14.0"),
+            (["model"], "jev-latest"), (["model"], None),
             (["usage", "output_tokens"], True), (["answers"], {}),
             (["answers", "q", "confidence"], float("nan")),
             (["answers", "q", "choice"], "write"), (["answers", "q", "choice"], {}),
@@ -105,7 +103,7 @@ class ProviderTests(unittest.TestCase):
             (["answers", "s", "score"], 0.5),
         ]:
             with self.subTest(path=path, value=value):
-                native = decision_reply("jev-1.14.0")
+                native = decision_reply(JEV)
                 parent = native
                 for name in path[:-1]:
                     parent = parent[name]
@@ -163,14 +161,21 @@ class ProviderTests(unittest.TestCase):
             self.reply(list_reply(RERANK, rows))
             self.assert_failure("malformed_response", "after_send", self.client.rerank, "A", ["A"])
 
-    def test_unavailable_or_wrong_provider_credentials_never_open_a_connection(self):
-        del os.environ["TYPESAFE_API_KEY"]
-        self.assert_failure("missing_api_key", "before_send", self.client.decide, JEV, "task", QUESTIONS)
+    def test_unsupported_models_and_invalid_inputs_never_open_a_connection(self):
         self.assert_failure("unsupported_model", "before_send", self.client.decide,
-                            "typesafe/jev-latest", "task", QUESTIONS)
+                            "jev-latest", "task", QUESTIONS)
         self.assert_failure("sensitive_input", "before_send", self.client.embed, ["fake-bizrouter-value"])
         self.assert_failure("invalid_input", "before_send", self.client.rerank, "", ["A"])
         self.assert_failure("invalid_input", "before_send", self.client.decide, WIZ, "task", {"x": {}})
+        self.https.assert_not_called()
+
+    def test_only_bizrouter_key_can_authorize_any_of_the_five_models(self):
+        with patch.dict(os.environ, {"TYPESAFE_API_KEY": "fixture-unused-token"}, clear=True):
+            for model in (JEV, WIZ, GEMINI):
+                self.assert_failure("missing_api_key", "before_send", self.client.decide,
+                                    model, "task", QUESTIONS)
+            self.assert_failure("missing_api_key", "before_send", self.client.embed, ["A"])
+            self.assert_failure("missing_api_key", "before_send", self.client.rerank, "A", ["B"])
         self.https.assert_not_called()
 
     def test_http_errors_never_read_retry_or_redirect(self):
@@ -208,10 +213,21 @@ class ProviderTests(unittest.TestCase):
         self.reply(list_reply(RERANK, [{"index": 0, "relevance_score": 10 ** 500}]))
         self.assert_failure("malformed_response", "after_send", self.client.rerank, "task", ["tool"])
 
-    def test_malformed_credential_for_other_provider_cannot_leak_a_raw_unicode_error(self):
-        self.reply(decision_reply("jev-1.14.0"))
-        with patch("os.environ", {**os.environ, "BIZROUTER_API_KEY": chr(0xd800)}):
-            self.assertEqual(self.client.decide(JEV, "task", QUESTIONS), ANSWERS)
+    def test_malformed_bizrouter_credential_fails_before_connecting(self):
+        with patch("os.environ", {"BIZROUTER_API_KEY": chr(0xd800)}):
+            self.assert_failure("invalid_input", "before_send", self.client.decide,
+                                JEV, "task", QUESTIONS)
+        self.https.assert_not_called()
+
+    def test_payload_screening_only_reads_the_configured_bizrouter_key(self):
+        def key_lookup(name):
+            self.assertEqual(name, "BIZROUTER_API_KEY")
+            return 'fixture-"escaped"-key'
+
+        with patch.object(os.environ, "get", side_effect=key_lookup):
+            self.assert_failure("sensitive_input", "before_send", self.client.decide,
+                                WIZ, 'Here is fixture-"escaped"-key', QUESTIONS)
+        self.https.assert_not_called()
 
     def test_expired_budget_prevents_entire_second_stage(self):
         client = Client(time.monotonic() - 1)
