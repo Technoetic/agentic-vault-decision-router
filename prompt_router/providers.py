@@ -78,6 +78,8 @@ def _exchange(host, path, key, body, deadline):
     # and a peer that slowly streams HTTP headers across many socket reads.
     _remaining(deadline, "before_send")
     done = threading.Event()
+    send_gate = threading.Lock()
+    cancelled = False
     stage = "before_send"
     raw = bytearray()
     error = None
@@ -93,12 +95,19 @@ def _exchange(host, path, key, body, deadline):
             timeout = _remaining(deadline, stage)
             if sock is not None:
                 sock.settimeout(timeout)
-            stage = "send_unknown"
+            # A parent that has already reported before_send must win even when
+            # this thread's clock still shows time after its connection returns.
+            with send_gate:
+                if cancelled:
+                    raise ProviderError("timeout", stage)
+                _remaining(deadline, stage)
+                stage = "send_unknown"
             conn.request("POST", path, body=body, headers={
                 "Authorization": "Bearer " + key, "Content-Type": "application/json",
                 "Accept": "application/json",
             })
-            stage = "after_send"
+            with send_gate:
+                stage = "after_send"
             timeout = _remaining(deadline, stage)
             if sock is not None:
                 sock.settimeout(timeout)
@@ -139,12 +148,16 @@ def _exchange(host, path, key, body, deadline):
     except (RuntimeError, OSError):
         raise ProviderError("transport", "before_send") from None
     if not done.wait(max(0.0, deadline - time.monotonic())):
-        if sock is not None:
+        with send_gate:
+            cancelled = True
+            timeout_stage = stage
+            connected_socket = sock
+        if connected_socket is not None:
             try:
-                sock.shutdown(socket.SHUT_RDWR)
+                connected_socket.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-        raise ProviderError("timeout", stage)
+        raise ProviderError("timeout", timeout_stage)
     if error is not None:
         raise error from None
     _remaining(deadline, stage)

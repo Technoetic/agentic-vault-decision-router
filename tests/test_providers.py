@@ -258,3 +258,19 @@ class ProviderTests(unittest.TestCase):
     def test_worker_start_failure_is_content_free(self):
         with patch("threading.Thread.start", side_effect=RuntimeError("Private system detail")):
             self.assert_failure("transport", "before_send", self.client.embed, ["A"])
+
+    def test_parent_timeout_cancels_unadmitted_send_even_if_worker_clock_has_time_left(self):
+        stalled, closed = threading.Event(), threading.Event()
+        self.reply(b'{}')
+        self.conn.connect.side_effect = lambda: stalled.wait(2)
+        self.conn.close.side_effect = closed.set
+        # Reproduce the Windows case in which the parent's timed wait expires
+        # before the worker's next monotonic reading observes the deadline.
+        with patch('prompt_router.providers.time.monotonic', return_value=100.0):
+            client = Client(100.05)
+            try:
+                self.assert_failure('timeout', 'before_send', client.embed, ['A'])
+            finally:
+                stalled.set()
+            self.assertTrue(closed.wait(1))
+            self.conn.request.assert_not_called()
