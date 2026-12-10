@@ -1,0 +1,18 @@
+{
+  "agentic-vault-prompt-router": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python -I -B ./hook.py agy",
+        "timeout": 20
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python -I -B ./hook.py agy",
+        "timeout": 20
+      }
+    ]
+  }
+}

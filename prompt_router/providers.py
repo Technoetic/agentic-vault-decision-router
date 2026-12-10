@@ -1,0 +1,341 @@
+"""Fixed-origin HTTPS clients for the prompt router's five model routes."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import math
+import os
+import re
+import socket
+import sys
+import threading
+import time
+
+
+JEV = "jev-latest"
+WIZ = "bizrouter/wiz"
+GEMINI = "google/gemini-decision-1"
+EMBED = "bizrouter/opentoolsearch-embed-0.6b"
+RERANK = "bizrouter/opentoolsearch-rerank-0.6b"
+MAX_REQUEST = 256 * 1024
+MAX_RESPONSE = 4 * 1024 * 1024
+DIMENSIONS = 1024
+ERRORS = {"missing_api_key", "invalid_input", "unsupported_model", "sensitive_input",
+          "timeout", "authentication", "rate_limit", "http_error", "transport", "malformed_response"}
+STAGES = {"before_send", "send_unknown", "after_send"}
+
+
+class ProviderError(Exception):
+    """Only these codes and stages may be displayed or recorded by the hook."""
+
+    def __init__(self, code: str, stage: str = "before_send"):
+        self.code = code if code in ERRORS else "transport"
+        self.stage = stage if stage in STAGES else "send_unknown"
+        super().__init__(self.code)
+
+
+def _malformed():
+    return ProviderError("malformed_response", "after_send")
+
+
+def _unique_pairs(items):
+    result = {}
+    for key, value in items:
+        if key in result:
+            raise _malformed()
+        result[key] = value
+    return result
+
+
+def _finite_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise _malformed()
+    return number
+
+
+def _decode(raw):
+    try:
+        result = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_pairs,
+                            parse_float=_finite_float, parse_constant=_finite_float)
+    except (UnicodeError, ValueError, RecursionError, OverflowError):
+        raise _malformed() from None
+    if not isinstance(result, dict):
+        raise _malformed()
+    return result
+
+
+def _remaining(deadline, stage):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ProviderError("timeout", stage)
+    return remaining
+
+
+def _exchange(host, path, key, body, deadline):
+    # Socket timeouts bound individual reads. This event also bounds DNS, TLS,
+    # and a peer that slowly streams HTTP headers across many socket reads.
+    _remaining(deadline, "before_send")
+    done = threading.Event()
+    stage = "before_send"
+    raw = bytearray()
+    error = None
+    sock = None
+
+    def perform():
+        nonlocal stage, error, sock
+        conn = reply = None
+        try:
+            conn = http.client.HTTPSConnection(host, timeout=_remaining(deadline, stage))
+            conn.connect()
+            sock = conn.sock
+            timeout = _remaining(deadline, stage)
+            if sock is not None:
+                sock.settimeout(timeout)
+            stage = "send_unknown"
+            conn.request("POST", path, body=body, headers={
+                "Authorization": "Bearer " + key, "Content-Type": "application/json",
+                "Accept": "application/json",
+            })
+            stage = "after_send"
+            timeout = _remaining(deadline, stage)
+            if sock is not None:
+                sock.settimeout(timeout)
+            reply = conn.getresponse()
+            if reply.status != 200:
+                code = {401: "authentication", 403: "authentication", 429: "rate_limit"}
+                raise ProviderError(code.get(reply.status, "http_error"), stage)
+            while True:
+                timeout = _remaining(deadline, stage)
+                if sock is not None:
+                    sock.settimeout(timeout)
+                chunk = reply.read1(min(65536, MAX_RESPONSE + 1 - len(raw)))
+                if not chunk:
+                    break
+                raw.extend(chunk)
+                if len(raw) > MAX_RESPONSE:
+                    raise _malformed()
+            if type(reply.length) is int and reply.length > 0:
+                raise _malformed()
+        except ProviderError as exc:
+            error = exc
+        except TimeoutError:
+            error = ProviderError("timeout", stage)
+        except Exception:
+            error = ProviderError("transport", stage)
+        finally:
+            for resource in (reply, conn):
+                if resource is not None:
+                    try:
+                        resource.close()
+                    except Exception:
+                        if error is None:
+                            error = ProviderError("transport", stage)
+            done.set()
+
+    try:
+        threading.Thread(target=perform, daemon=True).start()
+    except (RuntimeError, OSError):
+        raise ProviderError("transport", "before_send") from None
+    if not done.wait(max(0.0, deadline - time.monotonic())):
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        raise ProviderError("timeout", stage)
+    if error is not None:
+        raise error from None
+    _remaining(deadline, stage)
+    return _decode(raw)
+
+
+def _text(value):
+    return (isinstance(value, str) and 0 < len(value) <= MAX_REQUEST and bool(value.strip())
+            and not any(ord(c) < 32 and c not in "\t\n\r" for c in value))
+
+
+def _texts(values):
+    if not isinstance(values, list) or not 1 <= len(values) <= 256 or not all(map(_text, values)):
+        raise ProviderError("invalid_input")
+
+
+def _questions(questions):
+    if not isinstance(questions, dict) or not 1 <= len(questions) <= 1000:
+        raise ProviderError("invalid_input")
+    for qid, question in questions.items():
+        if (not isinstance(qid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", qid)
+                or not isinstance(question, dict) or set(question) - {"type", "instructions", "criteria"}
+                or not _text(question.get("instructions"))):
+            raise ProviderError("invalid_input")
+        kind, criteria = question.get("type"), question.get("criteria")
+        if kind == "noul":
+            if "criteria" not in question:
+                continue
+            valid = (isinstance(criteria, dict) and set(criteria) == {"true", "false"}
+                     and all(map(_text, criteria.values())))
+        elif kind == "choice":
+            valid = (isinstance(criteria, dict) and 2 <= len(criteria) <= 255
+                     and all(_text(k) and _text(v) for k, v in criteria.items()))
+        elif kind == "score":
+            valid = isinstance(criteria, list) and 2 <= len(criteria) <= 255 and all(map(_text, criteria))
+        else:
+            valid = False
+        if not valid:
+            raise ProviderError("invalid_input")
+
+
+def _probability(value):
+    return type(value) in (float, int) and 0 <= value <= 1
+
+
+def _finite_number(value):
+    return type(value) in (float, int) and -sys.float_info.max <= value <= sys.float_info.max
+
+
+def _usage(reply, *token_fields):
+    usage = reply.get("usage")
+    if not isinstance(usage, dict) or not all(type(usage.get(key)) is int
+                                               and 0 <= usage[key] < 2**53 for key in token_fields):
+        raise _malformed()
+
+
+def _answer(answer, question):
+    kind = question["type"]
+    if not isinstance(answer, dict) or answer.get("type") != kind:
+        raise _malformed()
+    if kind == "noul":
+        if (set(answer) - {"type", "noul", "confidence"} or not _probability(answer.get("noul"))
+                or ("confidence" in answer and not _probability(answer["confidence"]))):
+            raise _malformed()
+        return
+
+    expected = question["criteria"]
+    if kind == "score":
+        expected = {str(i): desc for i, desc in enumerate(expected)}
+    probs = answer.get("probabilities")
+    if (not _probability(answer.get("confidence")) or not isinstance(probs, dict)
+            or probs.keys() != expected.keys() or not all(map(_probability, probs.values()))):
+        raise _malformed()
+    # BizRouter Wiz rounds each probability to four decimal places.
+    rounding = len(probs) * 0.00005 + 1e-8
+    if abs(math.fsum(probs.values()) - 1) > rounding:
+        raise _malformed()
+    if kind == "choice":
+        choice = answer.get("choice")
+        if (set(answer) != {"type", "choice", "confidence", "probabilities"}
+                or not isinstance(choice, str) or choice not in expected
+                or probs[choice] < max(probs.values())):
+            raise _malformed()
+    else:
+        score = answer.get("score")
+        weighted = math.fsum(int(i) * p for i, p in probs.items())
+        if (set(answer) != {"type", "score", "confidence", "probabilities", "legend"}
+                or answer["legend"] != expected or type(score) not in (int, float)
+                or not 0 <= score <= len(expected) - 1 or abs(score - weighted) > 0.010001):
+            raise _malformed()
+
+
+def _list_data(reply, model, size):
+    data = reply.get("data")
+    if (reply.get("model") != model or reply.get("object") != "list"
+            or not isinstance(data, list) or len(data) != size):
+        raise _malformed()
+    _usage(reply, "prompt_tokens", "total_tokens")
+    seen = set()
+    for row in data:
+        index = row.get("index") if isinstance(row, dict) else None
+        if type(index) is not int or not 0 <= index < size or index in seen:
+            raise _malformed()
+        seen.add(index)
+    return data
+
+
+class Client:
+    """Each operation consumes the same absolute monotonic deadline."""
+
+    def __init__(self, deadline: float):
+        if type(deadline) not in (int, float) or not math.isfinite(deadline):
+            raise ProviderError("invalid_input")
+        self.deadline = deadline
+        self.last_model: str | None = None
+
+    def _post(self, model, path, payload):
+        _remaining(self.deadline, "before_send")
+        host, env = ("api.typesafe.ai", "TYPESAFE_API_KEY") if model == JEV else (
+            "api.bizrouter.ai", "BIZROUTER_API_KEY")
+        key = os.environ.get(env)
+        if not key:
+            raise ProviderError("missing_api_key")
+        if len(key) > 4096 or not all(33 <= ord(c) <= 126 for c in key):
+            raise ProviderError("invalid_input")
+        try:
+            serialized = json.dumps({"model": model, **payload}, ensure_ascii=False, allow_nan=False,
+                                    separators=(",", ":"))
+            body = serialized.encode("utf-8")
+        except (ValueError, TypeError, RecursionError):
+            raise ProviderError("invalid_input") from None
+        if len(body) > MAX_REQUEST:
+            raise ProviderError("invalid_input")
+        for name in ("TYPESAFE_API_KEY", "BIZROUTER_API_KEY"):
+            secret = os.environ.get(name)
+            if secret and json.dumps(secret, ensure_ascii=False)[1:-1] in serialized:
+                raise ProviderError("sensitive_input")
+        return _exchange(host, path, key, body, self.deadline)
+
+    def decide(self, model: str, state: str, questions: dict) -> dict:
+        self.last_model = None
+        if model not in (JEV, WIZ, GEMINI):
+            raise ProviderError("unsupported_model")
+        if not _text(state):
+            raise ProviderError("invalid_input")
+        _questions(questions)
+        reply = self._post(model, "/v1/systemone" if model == JEV else "/v1/decisions",
+                           {"state": state, "questions": questions})
+        actual = reply.get("model")
+        if actual != model and not (model == JEV and isinstance(actual, str)
+                                    and re.fullmatch(r"jev-[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}", actual)):
+            raise _malformed()
+        answers = reply.get("answers")
+        if not isinstance(answers, dict) or answers.keys() != questions.keys():
+            raise _malformed()
+        _usage(reply, "input_tokens", "output_tokens")
+        for qid, question in questions.items():
+            _answer(answers[qid], question)
+        _remaining(self.deadline, "after_send")
+        self.last_model = actual
+        return answers
+
+    def embed(self, texts: list[str], *, query: bool = False) -> list[list[float]]:
+        self.last_model = None
+        _texts(texts)
+        reply = self._post(EMBED, "/v1/embeddings",
+                           {"input": texts, "input_type": "query" if query else "document"})
+        rows = _list_data(reply, EMBED, len(texts))
+        vectors = []
+        for row in sorted(rows, key=lambda item: item["index"]):
+            vector = row.get("embedding")
+            if (row.get("object", "embedding") != "embedding" or not isinstance(vector, list)
+                    or len(vector) != DIMENSIONS or not any(vector)
+                    or not all(map(_finite_number, vector))):
+                raise _malformed()
+            vectors.append([float(n) for n in vector])
+        _remaining(self.deadline, "after_send")
+        self.last_model = EMBED
+        return vectors
+
+    def rerank(self, query: str, documents: list[str]) -> list[int]:
+        self.last_model = None
+        if not _text(query):
+            raise ProviderError("invalid_input")
+        _texts(documents)
+        reply = self._post(RERANK, "/v1/rerank",
+                           {"query": query, "documents": documents, "return_documents": False})
+        rows = _list_data(reply, RERANK, len(documents))
+        if not all(_finite_number(row.get("relevance_score")) for row in rows):
+            raise _malformed()
+        order = sorted(rows, key=lambda row: row["relevance_score"], reverse=True)
+        _remaining(self.deadline, "after_send")
+        self.last_model = RERANK
+        return [row["index"] for row in order]

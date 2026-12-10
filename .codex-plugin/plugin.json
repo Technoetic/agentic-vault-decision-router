@@ -1,0 +1,17 @@
+{
+  "name": "agentic-vault-prompt-router",
+  "version": "0.1.0",
+  "description": "Route ordinary user prompts to TypeSafe and BizRouter and return routing context to the host.",
+  "author": {
+    "name": "Technoetic"
+  },
+  "homepage": "https://github.com/Technoetic/agentic-vault-prompt-router",
+  "repository": "https://github.com/Technoetic/agentic-vault-prompt-router",
+  "hooks": "./.codex-plugin/hooks.json",
+  "interface": {
+    "displayName": "Agentic Vault Prompt Router",
+    "shortDescription": "Automatic routing for ordinary user prompts.",
+    "developerName": "Technoetic",
+    "category": "Productivity"
+  }
+}

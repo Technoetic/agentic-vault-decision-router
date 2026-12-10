@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I -B \"${PLUGIN_ROOT}/hook.py\" codex",
+            "timeout": 20
+          }
+        ]
+      }
+    ]
+  }
+}

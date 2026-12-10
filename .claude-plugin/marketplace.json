@@ -1,0 +1,14 @@
+{
+  "name": "agentic-vault-prompt-router",
+  "description": "Prompt routing hooks for Claude Code.",
+  "owner": {
+    "name": "Technoetic"
+  },
+  "plugins": [
+    {
+      "name": "agentic-vault-prompt-router",
+      "source": "./",
+      "description": "Route ordinary user prompts to TypeSafe and BizRouter and return routing context to the host."
+    }
+  ]
+}
