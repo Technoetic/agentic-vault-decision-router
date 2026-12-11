@@ -1,6 +1,6 @@
 # References
 
-This document records the research papers, standards, and open-source projects referenced by `agentic-vault-decision-router` (v0.4.0, formerly `agentic-vault-prompt-router`). All runtime code uses Python 3.10+ standard library only; entries below represent algorithmic inspirations, evaluation baselines, and security standards rather than runtime dependencies or copied code. Reported metrics from cited works are not claimed for this plugin.
+This document records the research papers, standards, and open-source projects referenced by `agentic-vault-decision-router` (v0.5.0, formerly `agentic-vault-prompt-router`). All runtime code uses Python 3.10+ standard library only; entries below represent algorithmic inspirations, evaluation baselines, and security standards rather than runtime dependencies or copied code. Reported metrics from cited works are not claimed for this plugin.
 
 ## Calibration, Cascading, and Escalation Verification
 
@@ -12,6 +12,10 @@ This document records the research papers, standards, and open-source projects r
 | [A Unified Approach to Routing and Cascading for LLMs (Dekoninck et al., arXiv:2410.10347)](https://arxiv.org/abs/2410.10347) | Design background (unifying single-choice routing and sequential cascading) | `decision_router/router.py` (`_route`) |
 | [CP-Router: An Uncertainty-Aware Router Between LLM and LRM (arXiv:2505.19970)](https://arxiv.org/abs/2505.19970) | Design background (entropy and training-free uncertainty routing) | `decision_router/calibration.py` (`normalized_entropy`) |
 | [Agreement-Based Cascading for Efficient Inference (arXiv:2407.02348)](https://arxiv.org/abs/2407.02348) | Adopted pattern (explicit `[agreed]` / `[conflict]` cascade reporting) | `decision_router/calibration.py` (`answers_agree`, `arbitrate_cascade`), `decision_router/router.py` (`_route`) |
+| [FrugalGPT: How to Use Large Language Models While Reducing Cost and Improving Performance (Chen, Zaharia & Zou, arXiv:2305.05176)](https://arxiv.org/abs/2305.05176) | Adopted pattern (cheap-first model ladder, confidence-scored escalation, per-query cost budget) | `decision_router/calibration.py` (`escalation_thresholds`, `max_escalations`, `cost_budget`, `should_escalate`), `decision_router/router.py` (`_route` ladder) |
+| [MetaLLM: Let the Language Models (Meta-LLM) Choose (Nguyen et al., arXiv:2407.10834)](https://arxiv.org/abs/2407.10834) | Adopted pattern (multi-armed bandit online model selection; cascade agreement as proxy reward) | `decision_router/bandit.py` (`Bandit`, `bandit_reward`), `decision_router/router.py` (`_route`) |
+| [AutoMix: Automatically Mixing Language Models (Madaan et al., NeurIPS 2024, arXiv:2310.12963)](https://arxiv.org/abs/2310.12963) | Adopted pattern (meta-verification of noisy cascade signals: margin + entropy re-check on disagreement) | `decision_router/calibration.py` (`meta_score`, `arbitrate_cascade`), `decision_router/router.py` (`_route`) |
+| [Hybrid LLM: Cost-Efficient and Quality-Aware Query Routing (Ding et al., ICLR 2024, arXiv:2404.14618)](https://arxiv.org/abs/2404.14618) | Adopted pattern (quality dial: one runtime posture moving threshold and escalation budget together; quality-gap evaluation) | `decision_router/calibration.py` (`QUALITY_DIALS`), `decision_router/evaluate.py` (`_eval_quality_dial`) |
 
 ## Hybrid Tool Retrieval, Reranking, and Abstention
 
@@ -48,3 +52,4 @@ This document records the research papers, standards, and open-source projects r
 | [lm-sys/RouteLLM (arXiv:2406.18665)](https://github.com/lm-sys/RouteLLM) · [paper](https://arxiv.org/abs/2406.18665) | Evaluation reference (strong/weak routing accuracy vs strong-model call rate) | `decision_router/evaluate.py` (`_eval_calibration_cascade`) |
 | [withmartian/routerbench (arXiv:2403.12031)](https://github.com/withmartian/routerbench) · [paper](https://arxiv.org/abs/2403.12031) | Evaluation reference (multi-model cost-quality evaluation framing) | `decision_router/evaluate.py` (`_eval_calibration_cascade`) |
 | [langchain-ai/langgraph-bigtool](https://github.com/langchain-ai/langgraph-bigtool) | Architectural reference (persistent tool catalog indexing & dynamic retrieval) | `decision_router/catalog.py`, `decision_router/index.py` |
+| [BerriAI/litellm (MIT)](https://github.com/BerriAI/litellm) | Adopted pattern only (ordered model fallback, `allowed_fails` + cooldown circuit, per-model cost telemetry) — no runtime dependency; the router stays stdlib-only | `decision_router/providers.py` (`FALLBACK_ORDER`, `TRANSIENT_CODES`, `estimate_cost`), `decision_router/cache.py` (`circuit_record_failure`), `decision_router/router.py` (`_decide_with_fallback`) |

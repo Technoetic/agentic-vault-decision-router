@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "Offline Korean+English evaluation suite for agentic-vault-decision-router v0.4.0 (intent/negation, Unicode/privacy/Minim, hybrid BM25+RRF & reranker abstention, UCCI/CAUC calibration & surface-control escalation).",
+  "description": "Offline Korean+English evaluation suite for agentic-vault-decision-router v0.5.0 (intent/negation, Unicode/privacy/Minim, hybrid BM25+RRF & reranker abstention, UCCI/CAUC calibration & surface-control escalation).",
   "intent_negation": [
     {"id": "in-01", "prompt": "안내문을 써 줘", "must_include": ["draft or rewrite"], "must_exclude": ["code or tests", "find tools or information"]},
     {"id": "in-02", "prompt": "코드 짜지 말고 개념만 설명해 줘", "must_include": ["explain or summarize"], "must_exclude": ["code or tests"]},

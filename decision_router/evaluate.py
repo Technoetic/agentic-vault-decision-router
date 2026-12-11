@@ -169,6 +169,49 @@ def _eval_calibration_cascade(section: dict, threshold: float = 0.8) -> dict:
     }
 
 
+def _eval_quality_dial(section: dict) -> dict:
+    """Hybrid LLM quality dial (arXiv:2404.14618): one threshold per dial.
+
+    For each dial, escalate the same calibrated scores and report accuracy,
+    strong-call rate, and the share of the weak->strong quality gap captured.
+    The dial is a runtime posture, not a learned router, so the check is that
+    escalation counts rise monotonically from cost to quality.
+    """
+    test = section["test"]
+    val = section["validation"]
+    profile = calibration.fit_isotonic([(row["raw_conf"], row["weak_ok"]) for row in val])
+    cal_pairs = [(calibration.calibrate_score(row["raw_conf"], profile), row["weak_ok"]) for row in test]
+    n = len(test)
+    weak_acc = sum(r["weak_ok"] for r in test) / n
+    strong_acc = sum(r["strong_ok"] for r in test) / n
+    gap = strong_acc - weak_acc
+    dials = {}
+    for name in ("cost", "balanced", "quality"):
+        preset = calibration.QUALITY_DIALS[name]
+        threshold = preset["threshold"]
+        # max_escalations caps strong calls per submission; with a two-model
+        # ladder at most one escalation can fire, so the cap binds only at 0.
+        esc = [i for i, (p, _) in enumerate(cal_pairs) if p < threshold] \
+            if preset["max_escalations"] > 0 else []
+        acc = sum(r["strong_ok"] if i in esc else r["weak_ok"] for i, r in enumerate(test)) / n
+        dials[name] = {
+            "threshold": threshold,
+            "max_escalations": preset["max_escalations"],
+            "escalations": len(esc),
+            "strong_call_rate": round(len(esc) / n, 4),
+            "accuracy": round(acc, 4),
+            "quality_gap_captured": round((acc - weak_acc) / gap, 4) if gap > 0 else 0.0,
+        }
+    counts = [dials[name]["escalations"] for name in ("cost", "balanced", "quality")]
+    return {
+        "weak_only_acc": round(weak_acc, 4),
+        "strong_only_acc": round(strong_acc, 4),
+        "quality_gap": round(gap, 4),
+        "dials": dials,
+        "escalations_monotone": counts[0] <= counts[1] <= counts[2],
+    }
+
+
 def _eval_verified_cache() -> dict:
     with tempfile.TemporaryDirectory() as tmp:
         with patch.dict(os.environ, {"AVDR_STATE_DIR": tmp}, clear=False):
@@ -193,6 +236,7 @@ def run_evaluation(dataset_path: Path = DEFAULT_DATASET) -> dict:
     privacy = _eval_privacy_unicode(data["privacy_unicode"])
     tools = _eval_tool_retrieval(data["tool_retrieval"])
     cal = _eval_calibration_cascade(data["calibration_cascade"])
+    dial = _eval_quality_dial(data["calibration_cascade"])
     vcache = _eval_verified_cache()
     all_pass = (
         intent["passed"] == intent["total"]
@@ -205,6 +249,7 @@ def run_evaluation(dataset_path: Path = DEFAULT_DATASET) -> dict:
         and cal["ece_after"] < cal["ece_before"]
         and cal["beats_surface_control"]
         and cal["beats_random_control"]
+        and dial["escalations_monotone"]
         and vcache["cache_hit_ok"]
         and vcache["evicted_on_budget_breach"]
     )
@@ -215,6 +260,7 @@ def run_evaluation(dataset_path: Path = DEFAULT_DATASET) -> dict:
         "privacy_unicode": privacy,
         "tool_retrieval": tools,
         "calibration_cascade": cal,
+        "quality_dial": dial,
         "verified_cache": vcache,
     }
 

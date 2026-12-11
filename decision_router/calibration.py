@@ -6,6 +6,17 @@ import math
 
 DEFAULT_THRESHOLD = 0.8
 MAX_BINS = 64
+MAX_ESCALATIONS = 4
+
+# Hybrid LLM quality dial (arXiv:2404.14618): a named cost/quality posture that moves
+# the escalation threshold and the cascade budget together. "balanced" preserves
+# the v0.2.1 default (threshold 0.8, one escalation). Explicit threshold /
+# max_escalations settings always win over the dial.
+QUALITY_DIALS = {
+    "cost": {"threshold": 0.6, "max_escalations": 0},
+    "balanced": {"threshold": 0.8, "max_escalations": 1},
+    "quality": {"threshold": 0.9, "max_escalations": 2},
+}
 
 
 @dataclass(frozen=True)
@@ -13,6 +24,14 @@ class CalibrationConfig:
     threshold: float = DEFAULT_THRESHOLD
     min_margin: float | None = None
     profiles: dict = field(default_factory=dict)
+    # FrugalGPT cascade (arXiv:2305.05176): per-model thresholds override `threshold`
+    # for that model; `max_escalations` caps strong-model calls per submission;
+    # `cost_budget` caps cumulative estimated spend (same units as the estimate
+    # passed to should_escalate) before escalation is refused.
+    escalation_thresholds: dict = field(default_factory=dict)
+    max_escalations: int = 1
+    cost_budget: float | None = None
+    quality_dial: str = "balanced"
 
 
 def strength(answer: dict) -> float:
@@ -154,15 +173,35 @@ def load_config(settings: dict) -> CalibrationConfig:
         return CalibrationConfig()
     if not isinstance(raw, dict):
         raise ValueError("invalid calibration")
-    allowed_keys = {"threshold", "min_margin", "models"}
+    allowed_keys = {"threshold", "min_margin", "models", "escalation_thresholds",
+                    "max_escalations", "cost_budget", "quality_dial"}
     if set(raw) - allowed_keys:
         raise ValueError("invalid calibration keys")
-    threshold = raw.get("threshold", DEFAULT_THRESHOLD)
+    dial_name = raw.get("quality_dial", "balanced")
+    if not isinstance(dial_name, str) or dial_name not in QUALITY_DIALS:
+        raise ValueError("invalid calibration quality_dial")
+    dial = QUALITY_DIALS[dial_name]
+    threshold = raw.get("threshold", dial["threshold"])
     if not _valid_prob(threshold) or float(threshold) <= 0.0:
         raise ValueError("invalid calibration threshold")
     min_margin = raw.get("min_margin")
     if min_margin is not None and not _valid_prob(min_margin):
         raise ValueError("invalid calibration min_margin")
+    max_escalations = raw.get("max_escalations", dial["max_escalations"])
+    if type(max_escalations) is not int or not 0 <= max_escalations <= MAX_ESCALATIONS:
+        raise ValueError("invalid calibration max_escalations")
+    cost_budget = raw.get("cost_budget")
+    if cost_budget is not None:
+        if type(cost_budget) not in (int, float) or not math.isfinite(cost_budget) or float(cost_budget) < 0.0:
+            raise ValueError("invalid calibration cost_budget")
+    thresholds_raw = raw.get("escalation_thresholds", {})
+    if not isinstance(thresholds_raw, dict) or len(thresholds_raw) > 8:
+        raise ValueError("invalid calibration escalation_thresholds")
+    escalation_thresholds = {}
+    for model_name, value in thresholds_raw.items():
+        if not isinstance(model_name, str) or not _valid_prob(value) or float(value) <= 0.0:
+            raise ValueError("invalid calibration escalation_threshold")
+        escalation_thresholds[model_name] = float(value)
     models_raw = raw.get("models", {})
     if not isinstance(models_raw, dict) or len(models_raw) > 8:
         raise ValueError("invalid calibration models")
@@ -188,6 +227,10 @@ def load_config(settings: dict) -> CalibrationConfig:
         threshold=float(threshold),
         min_margin=float(min_margin) if min_margin is not None else None,
         profiles=profiles,
+        escalation_thresholds=escalation_thresholds,
+        max_escalations=max_escalations,
+        cost_budget=float(cost_budget) if cost_budget is not None else None,
+        quality_dial=dial_name,
     )
 
 
@@ -197,15 +240,42 @@ def reliability(answer: dict, model: str, cal: CalibrationConfig) -> float:
     return calibrate_score(raw, cal.profiles.get(model))
 
 
-def should_escalate(answer: dict, *, model: str, cal: CalibrationConfig) -> bool:
-    """Return True when reliability falls below threshold or margin falls below min_margin."""
-    if reliability(answer, model, cal) < cal.threshold:
+def threshold_for(model: str, cal: CalibrationConfig) -> float:
+    """Per-model escalation threshold (FrugalGPT ladder); falls back to the global one."""
+    return cal.escalation_thresholds.get(model, cal.threshold)
+
+
+def should_escalate(answer: dict, *, model: str, cal: CalibrationConfig,
+                    spent: float = 0.0, next_cost: float = 0.0) -> bool:
+    """Return True when reliability falls below threshold or margin falls below min_margin.
+
+    A FrugalGPT cost budget refuses escalation once the projected spend
+    (already spent + estimated next call) would exceed it; the weak answer is
+    then accepted as-is instead of failing the submission.
+    """
+    if cal.cost_budget is not None and spent + next_cost > cal.cost_budget:
+        return False
+    if reliability(answer, model, cal) < threshold_for(model, cal):
         return True
     if cal.min_margin is not None:
         m = margin(answer)
         if m is not None and m < cal.min_margin:
             return True
     return False
+
+
+def meta_score(answer: dict, model: str, cal: CalibrationConfig) -> float:
+    """AutoMix meta-verifier score: reliability plus margin, minus entropy.
+
+    The score model itself is cheap (confidence/margin), so it stands in for the
+    learned scorer FrugalGPT would train; entropy is the "verification of the
+    verification" signal that discounts over-confident but diffuse answers.
+    """
+    m = margin(answer)
+    e = normalized_entropy(answer)
+    return (reliability(answer, model, cal)
+            + 0.25 * (m if m is not None else 0.0)
+            - 0.25 * (e if e is not None else 0.5))
 
 
 def answers_agree(first: dict, second: dict) -> bool:
@@ -222,14 +292,31 @@ def answers_agree(first: dict, second: dict) -> bool:
 
 def arbitrate_cascade(first: dict, second: dict, *, first_model: str, second_model: str,
                       cal: CalibrationConfig) -> dict:
-    """Compare escalated cascade outputs on a shared reliability scale (CAUC + agreement)."""
+    """Compare escalated cascade outputs on a shared reliability scale (CAUC + agreement).
+
+    AutoMix meta-verification (NeurIPS 2024): when the two answers disagree, the
+    plain reliability comparison is re-checked with the meta score (reliability +
+    margin - entropy). The meta-verifier is confident (`meta_verified`) when the
+    answers agree or the meta-score gap is at least 0.1; otherwise the router
+    reports the conflict and the caller keeps the preferred answer advisory.
+    """
     agreed = answers_agree(first, second)
     r1 = reliability(first, first_model, cal)
     r2 = reliability(second, second_model, cal)
-    preferred = second_model if (not agreed and r2 >= r1) else (first_model if not agreed else second_model)
+    s1 = meta_score(first, first_model, cal)
+    s2 = meta_score(second, second_model, cal)
+    if agreed:
+        preferred = second_model
+        verified = True
+    else:
+        preferred = second_model if s2 >= s1 else first_model
+        verified = abs(s2 - s1) >= 0.1
     return {
         "agreed": agreed,
         "first_reliability": round(r1, 4),
         "second_reliability": round(r2, 4),
+        "first_meta_score": round(s1, 4),
+        "second_meta_score": round(s2, 4),
+        "meta_verified": verified,
         "preferred": preferred,
     }

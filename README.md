@@ -1,7 +1,7 @@
 # Agentic Vault Decision Router
 
 <div align="center">
-  <a href="https://github.com/Technoetic/agentic-vault-decision-router/releases/tag/v0.4.0"><img src="docs/art/release.svg" alt="v0.4.0 릴리스"></a>
+  <a href="https://github.com/Technoetic/agentic-vault-decision-router/releases/tag/v0.5.0"><img src="docs/art/release.svg" alt="v0.5.0 릴리스"></a>
   <a href="docs/installation.md"><img src="docs/art/python.svg" alt="Python 3.10 이상 설치 안내"></a>
   <a href="https://github.com/Technoetic/agentic-vault-decision-router/actions/workflows/test.yml"><img src="docs/art/checks.svg" alt="GitHub Actions 테스트 결과"></a>
 </div>
@@ -106,6 +106,17 @@ $$
   "decision_cache_delta": 0.05,
   "circuit_failure_threshold": 0,
   "circuit_cooldown_seconds": 20,
+  "circuit_allowed_fails": null,
+  "fallback_models": null,
+  "cost_prices": {},
+  "bandit": {"enabled": false},
+  "calibration": {
+    "quality_dial": "balanced",
+    "threshold": 0.8,
+    "max_escalations": 1,
+    "cost_budget": null,
+    "escalation_thresholds": {}
+  },
   "telemetry": false,
   "labels": {
     "shipping": "Delivery or shipping inquiry",
@@ -120,6 +131,8 @@ $$
 ```
 
 위 설정에서 `allow_selected_text`를 `true`로 바꾸고 `저비용 태깅 <route-input>택배가 언제 도착하나요?</route-input>`를 제출하면 Wiz가 `shipping`, `billing`, `other` 중 하나를 반환합니다. `sanitize_selected_text`를 함께 켜면 이메일·전화번호·경로·주소·연락처 등 맥락 PII만 유형 태그(`<EMAIL>`, `<PHONE>`, `<PATH>`, `<URL>`, `<ADDRESS>`, `<CONTACT>`)로 치환하고, 암호화 비밀·Luhn 카드·주민번호·숨은 유니코드(`Cf`/`Cc`/BiDi/VS/Tag)는 여전히 원천 차단합니다. `calibration` 블록(`threshold`, `min_margin`, 모델별 단조 보정 프로파일)과 `rerank_min_score` 기권 컷오프, 유한 의도 표지 전용 검증 캐시(`decision_cache_ttl`), 실패 서킷브레이커(`circuit_failure_threshold`), 프롬프트 비포함 로컬 원격계측(`telemetry`)도 선택적으로 켤 수 있습니다. 선택 구간을 포함한 `예/아니오`는 Noul, `명확도 점수`는 0–2점 루브릭을 사용합니다.
+
+v0.5.0의 라우팅 개선은 모두 선택 설정으로 켭니다. `calibration.quality_dial`은 `cost`·`balanced`·`quality` 중 하나로, 임계값과 에스컬레이션 횟수를 함께 움직입니다(기본값 `balanced`는 v0.4.0과 동일). `calibration.escalation_thresholds`는 모델별 임계값, `max_escalations`는 한 제출당 강한 모델 호출 상한, `cost_budget`은 에스컬레이션을 멈추는 누적 예상 지출 상한입니다. `fallback_models`는 일시적 실패 시 시도할 판단 모델 순서(기본값은 Jev→Gemini, Gemini→Jev), `circuit_allowed_fails`는 서킷이 열리기까지 허용하는 연속 실패 횟수입니다. `cost_prices`는 모델별 100만 토큰당 입·출력 단가(`{"input": …, "output": …}`)로, 원격계측의 `cost_usd`를 계산합니다. 라우터는 가격표를 내장하지 않으므로 설정하지 않으면 비용을 보고하지 않습니다. `bandit.enabled`를 `true`로 바꾸면 첫 판단 모델을 Thompson 샘플링 밴딧이 고르고, 캐스케이드 합의 여부를 보상 신호로 씁니다. 어느 설정도 기본 라우팅을 바꾸지 않습니다.
 
 > [!TIP]
 > 카탈로그가 크면 체크아웃한 저장소에서 `python -B -m decision_router.index`를 실행해 벡터를 미리 준비하세요. 바뀐 정의만 전송합니다. 사전 준비를 생략하면 첫 검색에 이 작업의 비용과 지연이 포함됩니다.
@@ -138,7 +151,7 @@ python -B -m unittest discover -s tests -v
 python -B -m decision_router.evaluate
 ```
 
-오프라인 테스트와 평가 하네스는 공급자 요청·응답 형식, 외부 전송 범위·숨은 유니코드 차단, 부정어 처리, 하이브리드 BM25+RRF·리랭커 기권, 등단조 보정(ECE)·표면 난이도 대조군, 검증 캐시·서킷브레이커, 호스트 이벤트와 패키지 선언을 검사합니다. [GitHub Actions 실행 기록](https://github.com/Technoetic/agentic-vault-decision-router/actions/workflows/test.yml) · [v0.4.0 릴리스 노트](docs/releases/v0.4.0.md) · [참고 문헌](docs/references.md)
+오프라인 테스트와 평가 하네스는 공급자 요청·응답 형식, 외부 전송 범위·숨은 유니코드 차단, 부정어 처리, 하이브리드 BM25+RRF·리랭커 기권, 등단조 보정(ECE)·표면 난이도 대조군, 검증 캐시·서킷브레이커, 호스트 이벤트와 패키지 선언을 검사합니다. [GitHub Actions 실행 기록](https://github.com/Technoetic/agentic-vault-decision-router/actions/workflows/test.yml) · [v0.5.0 릴리스 노트](docs/releases/v0.5.0.md) · [참고 문헌](docs/references.md)
 
 <details>
 <summary><strong>라우터 소스와 파일별 역할</strong></summary>

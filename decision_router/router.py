@@ -6,10 +6,11 @@ import math
 import re
 import time
 
-from . import cache, calibration, catalog
+from . import bandit as bandit_module, cache, calibration, catalog
 from .calibration import CalibrationConfig
 from .inputs import contains_private, prepare
-from .providers import Client, EMBED, GEMINI, JEV, ProviderError, RERANK, WIZ
+from .providers import (Client, EMBED, FALLBACK_ORDER, GEMINI, JEV, ProviderError,
+                        RERANK, TRANSIENT_CODES, WIZ, estimate_cost)
 
 
 TASKS = {
@@ -41,6 +42,17 @@ class Policy:
     decision_cache_delta: float = 0.05
     circuit_failure_threshold: int = 0
     circuit_cooldown_seconds: float = 20.0
+    # LiteLLM fallback pattern: ordered fallback models tried after the first
+    # model on a transient failure (None = providers.FALLBACK_ORDER).
+    fallback_models: tuple | None = None
+    # LiteLLM `allowed_fails`: failures tolerated before the circuit opens
+    # (None = circuit_failure_threshold governs).
+    circuit_allowed_fails: int | None = None
+    # User-supplied price table for cost telemetry: model -> {"input", "output"}
+    # USD per 1M tokens. Empty means no cost is estimated or reported.
+    cost_prices: dict = field(default_factory=dict)
+    # MetaLLM bandit (None = deterministic v0.4.0 routing).
+    bandit: bandit_module.BanditConfig | None = None
     telemetry: bool = False
 
 
@@ -100,6 +112,29 @@ def _policy(settings) -> Policy:
     min_score = _finite_opt(settings.get("rerank_min_score"), -1e6, 1e6)
     min_gap = _finite_opt(settings.get("rerank_min_gap_ratio"), 0.0, 1.0, inclusive_low=False)
 
+    allowed_fails = settings.get("circuit_allowed_fails")
+    if allowed_fails is not None and (type(allowed_fails) is not int or not 0 <= allowed_fails <= 20):
+        raise ValueError("invalid circuit_allowed_fails")
+
+    fallback_raw = settings.get("fallback_models")
+    fallback_models = None
+    if fallback_raw is not None:
+        if (not isinstance(fallback_raw, list) or not 1 <= len(fallback_raw) <= 3
+                or any(model not in (JEV, WIZ, GEMINI) for model in fallback_raw)):
+            raise ValueError("invalid fallback_models")
+        fallback_models = tuple(dict.fromkeys(fallback_raw))
+
+    prices_raw = settings.get("cost_prices", {})
+    if not isinstance(prices_raw, dict) or len(prices_raw) > 8:
+        raise ValueError("invalid cost_prices")
+    cost_prices = {}
+    for model_name, entry in prices_raw.items():
+        if (model_name not in (JEV, WIZ, GEMINI, EMBED, RERANK) or not isinstance(entry, dict)
+                or set(entry) != {"input", "output"}
+                or any(type(v) not in (int, float) or v < 0 for v in entry.values())):
+            raise ValueError("invalid cost_prices entry")
+        cost_prices[model_name] = {"input": float(entry["input"]), "output": float(entry["output"])}
+
     return Policy(
         allow_selected_text=_opt_bool("allow_selected_text", False),
         sanitize_selected_text=_opt_bool("sanitize_selected_text", False),
@@ -113,6 +148,10 @@ def _policy(settings) -> Policy:
         decision_cache_delta=delta,
         circuit_failure_threshold=circuit_threshold,
         circuit_cooldown_seconds=cooldown,
+        fallback_models=fallback_models,
+        circuit_allowed_fails=allowed_fails,
+        cost_prices=cost_prices,
+        bandit=bandit_module.load_config(settings),
         telemetry=_opt_bool("telemetry", False),
     )
 
@@ -200,12 +239,51 @@ def _tools(client, state, records, source, policy, examples=None, supplied=None,
 
 
 def _cal_fingerprint(cal: CalibrationConfig) -> str:
-    if not cal.profiles and cal.threshold == calibration.DEFAULT_THRESHOLD and cal.min_margin is None:
+    if (not cal.profiles and cal.threshold == calibration.DEFAULT_THRESHOLD and cal.min_margin is None
+            and not cal.escalation_thresholds and cal.max_escalations == 1
+            and cal.cost_budget is None and cal.quality_dial == "balanced"):
         return "default"
     return json.dumps(
-        {"t": cal.threshold, "m": cal.min_margin, "p": cal.profiles},
+        {"t": cal.threshold, "m": cal.min_margin, "p": cal.profiles,
+         "et": cal.escalation_thresholds, "me": cal.max_escalations,
+         "cb": cal.cost_budget, "qd": cal.quality_dial},
         sort_keys=True, separators=(",", ":"),
     )
+
+
+def _decide_with_fallback(client, model, state, questions, policy, meta):
+    """Try `model`, then its fallback group on transient failures (LiteLLM pattern).
+
+    Returns (answers, used_model, fell_back). A model whose per-model circuit
+    is open is skipped. Non-transient errors propagate to the caller, and a
+    total failure raises the last transient error seen.
+    """
+    order = [model]
+    fallbacks = (policy.fallback_models if policy.fallback_models is not None
+                 else FALLBACK_ORDER.get(model, ()))
+    for candidate in fallbacks:
+        if candidate not in order:
+            order.append(candidate)
+    last_error = None
+    for candidate in order:
+        if candidate != model and cache.circuit_is_open(name=candidate):
+            continue
+        try:
+            answers = client.decide(candidate, state, questions)
+        except ProviderError as error:
+            last_error = error
+            if error.code not in TRANSIENT_CODES:
+                raise
+            if policy.circuit_failure_threshold > 0:
+                cache.circuit_record_failure(
+                    error.code, threshold=policy.circuit_failure_threshold,
+                    cooldown=policy.circuit_cooldown_seconds, name=candidate,
+                    allowed_fails=policy.circuit_allowed_fails)
+            continue
+        if candidate != model and meta is not None:
+            meta["fallback"] = True
+        return answers, candidate, candidate != model
+    raise last_error
 
 
 def _route(item, settings, policy, client, records, labels, examples, meta):
@@ -233,9 +311,30 @@ def _route(item, settings, policy, client, records, labels, examples, meta):
     model = GEMINI if precise else WIZ if low_cost else JEV
     meta["route"] = "decision"
     meta["model"] = model
+    meta["quality_dial"] = policy.calibration.quality_dial
+    # MetaLLM bandit (opt-in): the bandit picks the first decision model unless
+    # the request forces precision review or low-cost tagging.
+    selector = None
+    if policy.bandit is not None and not precise and not low_cost:
+        selector = bandit_module.Bandit(policy.bandit)
+        model = selector.select()
+        meta["bandit_arm"] = model
     qid, question = _question(item, labels, low_cost)
     questions = {qid: question}
     cal_tag = _cal_fingerprint(policy.calibration)
+
+    # Estimated spend so far (FrugalGPT budget); zero without configured prices.
+    # The last call's cost stands in for the next call's estimate.
+    spent = [0.0]
+    last_cost = [0.0]
+
+    def _charge(used_model):
+        cost = estimate_cost(used_model, getattr(client, "last_usage", None), policy.cost_prices)
+        if cost is not None:
+            spent[0] += cost
+            last_cost[0] = cost
+            return cost
+        return 0.0
 
     # Verified decision cache applies only to non-selected finite descriptor states when opted in.
     can_cache = policy.decision_cache_ttl > 0 and not item.selected
@@ -246,8 +345,9 @@ def _route(item, settings, policy, client, records, labels, examples, meta):
             meta["cache_hit"] = True
             version = model
     if first is None:
-        first = client.decide(model, item.state, questions)[qid]
-        version = getattr(client, "last_model", None) or model
+        answers, version, _ = _decide_with_fallback(client, model, item.state, questions, policy, meta)
+        first = answers[qid]
+        _charge(version)
         if can_cache:
             cache.cache_put(model, item.state, questions, first, ttl=policy.decision_cache_ttl, cal_tag=cal_tag)
 
@@ -264,33 +364,65 @@ def _route(item, settings, policy, client, records, labels, examples, meta):
     if wants_low_cost and not low_cost:
         detail += " | Budget tagging requires configured labels and a short input."
 
-    escalate = (model == JEV and calibration.should_escalate(first, model=model, cal=policy.calibration))
-    if model == JEV and qid == "task" and first.get("choice") == "needs_tool" and records and not escalate:
-        meta["route"] = "decision_to_tool"
-        try:
-            follow = _tools(client, item.state, records, source, policy, examples=examples, meta=meta)
-            return Outcome(detail + " | " + follow.message, follow.failed)
-        except ProviderError as error:
-            meta["error_code"] = error.code
-            return Outcome(detail + " | Tool search failed: " + _failure("embed", error), True)
-    if escalate:
+    current_model = model
+    current = first
+    arb = None
+    escalations = 0
+    cal = policy.calibration
+    if model == JEV and qid == "task" and first.get("choice") == "needs_tool" and records:
+        if not calibration.should_escalate(first, model=model, cal=cal,
+                                           spent=spent[0], next_cost=last_cost[0]):
+            meta["route"] = "decision_to_tool"
+            try:
+                follow = _tools(client, item.state, records, source, policy, examples=examples, meta=meta)
+                return Outcome(detail + " | " + follow.message, follow.failed)
+            except ProviderError as error:
+                meta["error_code"] = error.code
+                return Outcome(detail + " | Tool search failed: " + _failure("embed", error), True)
+    # FrugalGPT ladder: escalate while the signal says so, the cost budget
+    # allows it, and rungs remain (default max_escalations=1 preserves v0.4.0).
+    # The ladder is monotone (weak -> strong); the strong model never escalates
+    # back down, and low-cost tagging (Wiz) never escalates.
+    ladder = (JEV, GEMINI)
+    while (current_model in ladder and current_model != ladder[-1]
+           and escalations < cal.max_escalations
+           and calibration.should_escalate(current, model=current_model, cal=cal,
+                                           spent=spent[0], next_cost=last_cost[0])):
+        next_model = ladder[ladder.index(current_model) + 1]
         meta["escalated"] = True
         try:
-            second = client.decide(GEMINI, item.state, questions)[qid]
+            # The review rung never falls back: falling back to the weak model
+            # whose answer we already hold would only mask the review failure.
+            second = client.decide(next_model, item.state, questions)[qid]
+            used_model = getattr(client, "last_model", None) or next_model
+            _charge(used_model)
         except ProviderError as error:
             meta["error_code"] = error.code
-            return Outcome(detail + " | Review failed: " + _failure(GEMINI, error), True)
+            return Outcome(detail + " | Review failed: " + _failure(next_model, error), True)
         arb = calibration.arbitrate_cascade(
-            first, second, first_model=model, second_model=GEMINI, cal=policy.calibration
+            current, second, first_model=current_model, second_model=used_model, cal=cal
         )
         meta["agreed"] = arb["agreed"]
+        meta["meta_verified"] = arb["meta_verified"]
         if can_cache:
             cache.cache_record_feedback(
                 model, item.state, questions,
                 matched=arb["agreed"], cal_tag=cal_tag, delta=policy.decision_cache_delta,
             )
         tag = "[agreed]" if arb["agreed"] else f"[conflict; prefer {arb['preferred']}]"
-        detail += f" | {GEMINI} review: {_render(second)} {tag}"
+        if not arb["meta_verified"]:
+            tag += " [meta-unverified]"
+        detail += f" | {used_model} review: {_render(second)} {tag}"
+        current_model, current = used_model, second
+        escalations += 1
+    if selector is not None:
+        reward = bandit_module.bandit_reward(
+            agreed=arb["agreed"] if arb is not None else True,
+            escalated=arb is not None, first_model=model,
+            cost_weight=policy.bandit.cost_weight)
+        selector.record(model, reward)
+    if spent[0] > 0.0:
+        meta["cost_usd"] = round(spent[0], 6)
     return Outcome(detail)
 
 
@@ -331,10 +463,14 @@ def route(prompt):
                 meta["usage"] = dict(usage)
             if policy.circuit_failure_threshold > 0:
                 if result.failed and meta.get("error_code"):
+                    # The route-level circuit stays global ("bizrouter"): any
+                    # provider failure counts toward it. Per-model circuits
+                    # live only inside _decide_with_fallback.
                     cache.circuit_record_failure(
                         meta["error_code"],
                         threshold=policy.circuit_failure_threshold,
                         cooldown=policy.circuit_cooldown_seconds,
+                        allowed_fails=policy.circuit_allowed_fails,
                     )
                 elif not result.failed and not meta["cache_hit"]:
                     cache.circuit_record_success()
@@ -347,6 +483,7 @@ def route(prompt):
                     error.code,
                     threshold=policy.circuit_failure_threshold,
                     cooldown=policy.circuit_cooldown_seconds,
+                    allowed_fails=policy.circuit_allowed_fails,
                 )
             return Outcome(
                 warning + "Decision Router request failed: "

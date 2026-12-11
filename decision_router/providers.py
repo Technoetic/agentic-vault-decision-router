@@ -25,6 +25,15 @@ MAX_RESPONSE = 4 * 1024 * 1024
 DIMENSIONS = 1024
 ERRORS = {"missing_api_key", "invalid_input", "unsupported_model", "sensitive_input",
           "timeout", "authentication", "rate_limit", "http_error", "transport", "malformed_response"}
+# LiteLLM fallback pattern (pattern only, no dependency): a transient failure
+# retries the next model in the same decision group before giving up. The
+# order is configurable through the router policy (`fallback_models`).
+TRANSIENT_CODES = frozenset({"timeout", "rate_limit", "http_error", "transport"})
+FALLBACK_ORDER = {
+    JEV: (GEMINI,),
+    GEMINI: (JEV,),
+    WIZ: (JEV,),
+}
 STAGES = {"before_send", "send_unknown", "after_send"}
 
 
@@ -309,6 +318,32 @@ def _probability(value):
 
 def _finite_number(value):
     return type(value) in (float, int) and -sys.float_info.max <= value <= sys.float_info.max
+
+
+def estimate_cost(model: str, usage: dict | None, prices: dict | None) -> float | None:
+    """Estimated USD for one call from token usage and a user-supplied price table.
+
+    `prices` maps a model name to {"input": USD per 1M input tokens, "output":
+    USD per 1M output tokens}. No price table is bundled: the router ships no
+    vendor prices, so without configured prices this returns None and no cost
+    is reported. Usage keys are the `decide` ones (input/output tokens); the
+    embed/rerank usage keys (prompt/total tokens) are priced as input tokens.
+    """
+    if not usage or not prices:
+        return None
+    entry = prices.get(model)
+    if not isinstance(entry, dict):
+        return None
+    input_price = entry.get("input")
+    output_price = entry.get("output")
+    if (type(input_price) not in (int, float) or type(output_price) not in (int, float)
+            or input_price < 0 or output_price < 0):
+        return None
+    in_tokens = usage.get("input_tokens", usage.get("prompt_tokens", 0))
+    out_tokens = usage.get("output_tokens", usage.get("total_tokens", 0) - in_tokens)
+    if type(in_tokens) is not int or type(out_tokens) is not int or in_tokens < 0 or out_tokens < 0:
+        return None
+    return round((in_tokens * input_price + out_tokens * output_price) / 1_000_000, 6)
 
 
 def _usage(reply, *token_fields):

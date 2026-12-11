@@ -8,15 +8,15 @@ import sqlite3
 import time
 
 from .host import state_db_path
-from .providers import ProviderError, _answer as validate_answer
+from .providers import TRANSIENT_CODES, ProviderError, _answer as validate_answer
 
 
-TRANSIENT_CODES = frozenset({"timeout", "rate_limit", "http_error", "transport"})
 MAX_CACHE_ENTRIES = 512
 MAX_TELEMETRY_BYTES = 256 * 1024
 TELEMETRY_ALLOWLIST = frozenset({
     "ts", "route", "model", "latency_ms", "usage", "strength", "margin",
     "escalated", "agreed", "abstained", "cache_hit", "circuit_open", "failed", "error_code",
+    "cost_usd", "bandit_arm", "fallback", "meta_verified", "quality_dial",
 })
 
 
@@ -185,9 +185,16 @@ def circuit_record_success(name: str = "bizrouter") -> None:
 
 
 def circuit_record_failure(code: str, *, threshold: int, cooldown: float,
-                           name: str = "bizrouter", now: float | None = None) -> bool:
-    """Record a transient provider failure; returns True if circuit transitioned to open."""
-    if threshold <= 0 or cooldown <= 0 or code not in TRANSIENT_CODES:
+                           name: str = "bizrouter", allowed_fails: int | None = None,
+                           now: float | None = None) -> bool:
+    """Record a transient provider failure; returns True if circuit transitioned to open.
+
+    LiteLLM's `allowed_fails` maps onto the threshold: the circuit opens after
+    `allowed_fails + 1` consecutive transient failures when given, otherwise
+    after `threshold` failures.
+    """
+    effective_threshold = (allowed_fails + 1) if allowed_fails is not None else threshold
+    if effective_threshold <= 0 or cooldown <= 0 or code not in TRANSIENT_CODES:
         return False
     ts = time.time() if now is None else now
     try:
@@ -195,7 +202,7 @@ def circuit_record_failure(code: str, *, threshold: int, cooldown: float,
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT failures FROM circuit WHERE name=?", (name,)).fetchone()
             failures = (row[0] if row else 0) + 1
-            open_until = (ts + cooldown) if failures >= threshold else 0.0
+            open_until = (ts + cooldown) if failures >= effective_threshold else 0.0
             db.execute(
                 "INSERT OR REPLACE INTO circuit(name, failures, open_until) VALUES (?, ?, ?)",
                 (name, failures, open_until),
