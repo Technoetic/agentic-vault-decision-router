@@ -71,11 +71,13 @@ class RenameCompatibilityTest(unittest.TestCase):
 
     def test_state_dir_legacy_home_fallback_and_primary_precedence(self):
         legacy_state = self.home / ".agentic-vault-prompt-router" / "state"
-        legacy_state.mkdir(parents=True)
+        legacy_state.mkdir(parents=True, mode=0o700)
+        legacy_state.chmod(0o700)
         with self._clean_env(), patch("decision_router.host.Path.home", return_value=self.home):
             self.assertEqual(host.state_db_path("test.sqlite3"), legacy_state / "test.sqlite3")
             primary_state = self.home / ".agentic-vault-decision-router" / "state"
-            primary_state.mkdir(parents=True)
+            primary_state.mkdir(parents=True, mode=0o700)
+            primary_state.chmod(0o700)
             self.assertEqual(host.state_db_path("test.sqlite3"), primary_state / "test.sqlite3")
 
     def test_state_dir_fresh_default_uses_decision_router_home(self):
