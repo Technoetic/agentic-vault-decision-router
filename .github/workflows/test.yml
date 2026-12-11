@@ -15,3 +15,4 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -B -m unittest discover -s tests -v
+      - run: python -B -m prompt_router.evaluate
