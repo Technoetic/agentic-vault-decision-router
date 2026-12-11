@@ -1,7 +1,7 @@
 # Agentic Vault Prompt Router
 
 <div align="center">
-  <a href="https://github.com/Technoetic/agentic-vault-prompt-router/releases/tag/v0.2.1"><img src="docs/art/release.svg" alt="v0.2.1 릴리스"></a>
+  <a href="https://github.com/Technoetic/agentic-vault-prompt-router/releases/tag/v0.3.0"><img src="docs/art/release.svg" alt="v0.3.0 릴리스"></a>
   <a href="docs/installation.md"><img src="docs/art/python.svg" alt="Python 3.10 이상 설치 안내"></a>
   <a href="https://github.com/Technoetic/agentic-vault-prompt-router/actions/workflows/test.yml"><img src="docs/art/checks.svg" alt="GitHub Actions 테스트 결과"></a>
 </div>
@@ -96,20 +96,30 @@ $$
 ```json
 {
   "allow_selected_text": false,
+  "sanitize_selected_text": false,
   "low_cost_tagging": false,
+  "hybrid_search": true,
+  "rerank_min_score": null,
+  "rerank_min_gap_ratio": null,
+  "rerank_max_results": 5,
+  "decision_cache_ttl": 0,
+  "decision_cache_delta": 0.05,
+  "circuit_failure_threshold": 0,
+  "circuit_cooldown_seconds": 20,
+  "telemetry": false,
   "labels": {
     "shipping": "Delivery or shipping inquiry",
     "billing": "Payment or billing inquiry",
     "other": "Other inquiry or insufficient evidence"
   },
   "catalog": [
-    {"name": "calendar.list", "description": "List events for a given date"},
+    {"name": "calendar.list", "description": "List events for a given date", "examples": ["내일 오전 회의 일정"]},
     {"name": "calendar.search", "description": "Search meetings by topic"}
   ]
 }
 ```
 
-위 설정에서 `allow_selected_text`를 `true`로 바꾸고 `저비용 태깅 <route-input>택배가 언제 도착하나요?</route-input>`를 제출하면 Wiz가 `shipping`, `billing`, `other` 중 하나를 반환합니다. 선택 구간을 포함한 `예/아니오`는 Noul, `명확도 점수`는 0–2점 루브릭을 사용합니다.
+위 설정에서 `allow_selected_text`를 `true`로 바꾸고 `저비용 태깅 <route-input>택배가 언제 도착하나요?</route-input>`를 제출하면 Wiz가 `shipping`, `billing`, `other` 중 하나를 반환합니다. `sanitize_selected_text`를 함께 켜면 이메일·전화번호·경로·주소·연락처 등 맥락 PII만 유형 태그(`<EMAIL>`, `<PHONE>`, `<PATH>`, `<URL>`, `<ADDRESS>`, `<CONTACT>`)로 치환하고, 암호화 비밀·Luhn 카드·주민번호·숨은 유니코드(`Cf`/`Cc`/BiDi/VS/Tag)는 여전히 원천 차단합니다. `calibration` 블록(`threshold`, `min_margin`, 모델별 단조 보정 프로파일)과 `rerank_min_score` 기권 컷오프, 유한 의도 표지 전용 검증 캐시(`decision_cache_ttl`), 실패 서킷브레이커(`circuit_failure_threshold`), 프롬프트 비포함 로컬 원격계측(`telemetry`)도 선택적으로 켤 수 있습니다. 선택 구간을 포함한 `예/아니오`는 Noul, `명확도 점수`는 0–2점 루브릭을 사용합니다.
 
 > [!TIP]
 > 카탈로그가 크면 체크아웃한 저장소에서 `python -B -m prompt_router.index`를 실행해 벡터를 미리 준비하세요. 바뀐 정의만 전송합니다. 사전 준비를 생략하면 첫 검색에 이 작업의 비용과 지연이 포함됩니다.
@@ -125,23 +135,27 @@ $$
 
 ```sh
 python -B -m unittest discover -s tests -v
+python -B -m prompt_router.evaluate
 ```
 
-오프라인 테스트는 공급자 요청·응답 형식, 외부 전송 범위, 라우팅, API 오류, 호스트 이벤트와 패키지 선언을 검사합니다. [GitHub Actions 실행 기록](https://github.com/Technoetic/agentic-vault-prompt-router/actions/workflows/test.yml)
+오프라인 테스트와 평가 하네스는 공급자 요청·응답 형식, 외부 전송 범위·숨은 유니코드 차단, 부정어 처리, 하이브리드 BM25+RRF·리랭커 기권, 등단조 보정(ECE)·표면 난이도 대조군, 검증 캐시·서킷브레이커, 호스트 이벤트와 패키지 선언을 검사합니다. [GitHub Actions 실행 기록](https://github.com/Technoetic/agentic-vault-prompt-router/actions/workflows/test.yml) · [v0.3.0 릴리스 노트](docs/releases/v0.3.0.md) · [참고 문헌](docs/references.md)
 
 <details>
 <summary><strong>라우터 소스와 파일별 역할</strong></summary>
 
 <!-- md-viz:start:repo-tree -->
 ```text
-prompt_router/    ← 라우터 패키지
-├── __init__.py   ← 파이썬 패키지 선언
-├── catalog.py    ← 도구 카탈로그와 벡터 캐시
-├── host.py       ← 호스트 이벤트와 중복 제출 처리
-├── index.py      ← 도구 벡터 사전 생성 명령
-├── inputs.py     ← 의도 표지와 선택 구간 추출
-├── providers.py  ← BizRouter 요청과 응답 검증
-└── router.py     ← 모델 선택과 조건부 재평가
+prompt_router/      ← 라우터 패키지 (Python 3.10+ 표준 라이브러리 전용)
+├── __init__.py     ← 파이썬 패키지 선언
+├── cache.py        ← 검증형 결정 캐시, 서킷브레이커, 비민감 원격계측
+├── calibration.py  ← 마진·엔트로피, PAVA 등단조 보정, 캐스케이드 합의 중재
+├── catalog.py      ← 도구 카탈로그, TDWA·BM25+RRF 검색, float32 BLOB 캐시, 리랭커 기권
+├── evaluate.py     ← 오프라인 라우팅·보안·보정 평가 하네스 (eval/dataset.json)
+├── host.py         ← 호스트 이벤트와 중복 제출 처리
+├── index.py        ← 도구 벡터 사전 생성 명령
+├── inputs.py       ← NFKC/UTS #39 정규화, 부정어 가드, 3단 최소화·의도 표지 추출
+├── providers.py    ← BizRouter Keep-Alive 요청, 점수 보존 리랭크, 응답 검증
+└── router.py       ← 모델 선택, 보정 기반 재평가, 합의 표기
 ```
 <!-- md-viz:end:repo-tree -->
 

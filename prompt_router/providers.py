@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextvars
 import http.client
 import json
 import math
 import os
 import re
+import select
 import socket
 import sys
 import threading
@@ -33,6 +35,82 @@ class ProviderError(Exception):
         self.code = code if code in ERRORS else "transport"
         self.stage = stage if stage in STAGES else "send_unknown"
         super().__init__(self.code)
+
+
+def _is_socket_stale(sock) -> bool:
+    """Detect peer-closed (FIN/RST) idle keep-alive sockets before committing a request."""
+    if sock is None:
+        return True
+    pending = getattr(sock, "pending", None)
+    if callable(pending):
+        try:
+            n = pending()
+            if isinstance(n, int) and n > 0:
+                return True
+        except (OSError, TypeError):
+            return True
+    fileno = getattr(sock, "fileno", None)
+    if not callable(fileno):
+        return False
+    try:
+        fd = fileno()
+        if not isinstance(fd, int) or fd < 0:
+            return True
+        readable, _, errored = select.select([sock], [], [sock], 0.0)
+        return bool(readable or errored)
+    except (OSError, ValueError, TypeError):
+        return True
+
+
+class _ConnPool:
+    """Single-host HTTPS connection slot for within-turn keep-alive reuse."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._closed = False
+        self._host: str | None = None
+        self._conn = None
+
+    def acquire(self, host: str):
+        with self._lock:
+            if self._closed:
+                return None
+            if self._conn is not None and self._host == host and getattr(self._conn, "sock", None) is not None:
+                conn = self._conn
+                self._conn = None
+                self._host = None
+                return conn
+        return None
+
+    def release(self, host: str, conn) -> None:
+        to_close = None
+        with self._lock:
+            if self._closed or getattr(conn, "sock", None) is None:
+                to_close = conn
+            else:
+                to_close = self._conn
+                self._host = host
+                self._conn = conn
+        if to_close is not None:
+            try:
+                to_close.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            conn = self._conn
+            self._conn = None
+            self._host = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+_ACTIVE_POOL: contextvars.ContextVar[_ConnPool | None] = contextvars.ContextVar("avpr_conn_pool", default=None)
 
 
 def _malformed():
@@ -77,6 +155,7 @@ def _exchange(host, path, key, body, deadline):
     # Socket timeouts bound individual reads. This event also bounds DNS, TLS,
     # and a peer that slowly streams HTTP headers across many socket reads.
     _remaining(deadline, "before_send")
+    pool = _ACTIVE_POOL.get()
     done = threading.Event()
     send_gate = threading.Lock()
     cancelled = False
@@ -88,37 +167,50 @@ def _exchange(host, path, key, body, deadline):
     def perform():
         nonlocal stage, error, sock
         conn = reply = None
+        reusable = False
         try:
-            conn = http.client.HTTPSConnection(host, timeout=_remaining(deadline, stage))
-            conn.connect()
-            sock = conn.sock
+            conn = pool.acquire(host) if pool is not None else None
+            if conn is not None and _is_socket_stale(getattr(conn, "sock", None)):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = None
+            if conn is None:
+                conn = http.client.HTTPSConnection(host, timeout=_remaining(deadline, stage))
+                conn.connect()
+            active_sock = conn.sock
             timeout = _remaining(deadline, stage)
-            if sock is not None:
-                sock.settimeout(timeout)
+            if active_sock is not None:
+                active_sock.settimeout(timeout)
             # A parent that has already reported before_send must win even when
             # this thread's clock still shows time after its connection returns.
             with send_gate:
+                sock = active_sock
                 if cancelled:
                     raise ProviderError("timeout", stage)
                 _remaining(deadline, stage)
                 stage = "send_unknown"
-            conn.request("POST", path, body=body, headers={
+            headers = {
                 "Authorization": "Bearer " + key, "Content-Type": "application/json",
                 "Accept": "application/json",
-            })
+            }
+            if pool is not None:
+                headers["Connection"] = "keep-alive"
+            conn.request("POST", path, body=body, headers=headers)
             with send_gate:
                 stage = "after_send"
             timeout = _remaining(deadline, stage)
-            if sock is not None:
-                sock.settimeout(timeout)
+            if active_sock is not None:
+                active_sock.settimeout(timeout)
             reply = conn.getresponse()
             if reply.status != 200:
                 code = {401: "authentication", 403: "authentication", 429: "rate_limit"}
                 raise ProviderError(code.get(reply.status, "http_error"), stage)
             while True:
                 timeout = _remaining(deadline, stage)
-                if sock is not None:
-                    sock.settimeout(timeout)
+                if active_sock is not None:
+                    active_sock.settimeout(timeout)
                 chunk = reply.read1(min(65536, MAX_RESPONSE + 1 - len(raw)))
                 if not chunk:
                     break
@@ -127,6 +219,7 @@ def _exchange(host, path, key, body, deadline):
                     raise _malformed()
             if type(reply.length) is int and reply.length > 0:
                 raise _malformed()
+            reusable = (pool is not None and not getattr(reply, "will_close", True))
         except ProviderError as exc:
             error = exc
         except TimeoutError:
@@ -134,10 +227,21 @@ def _exchange(host, path, key, body, deadline):
         except Exception:
             error = ProviderError("transport", stage)
         finally:
-            for resource in (reply, conn):
-                if resource is not None:
+            if reply is not None:
+                try:
+                    reply.close()
+                except Exception:
+                    reusable = False
+                    if error is None:
+                        error = ProviderError("transport", stage)
+            with send_gate:
+                was_cancelled = cancelled
+            if conn is not None:
+                if reusable and error is None and not was_cancelled:
+                    pool.release(host, conn)
+                else:
                     try:
-                        resource.close()
+                        conn.close()
                     except Exception:
                         if error is None:
                             error = ProviderError("transport", stage)
@@ -212,6 +316,7 @@ def _usage(reply, *token_fields):
     if not isinstance(usage, dict) or not all(type(usage.get(key)) is int
                                                and 0 <= usage[key] < 2**53 for key in token_fields):
         raise _malformed()
+    return {key: usage[key] for key in token_fields}
 
 
 def _answer(answer, question):
@@ -255,28 +360,48 @@ def _list_data(reply, model, size):
     if (reply.get("model") != model or reply.get("object") != "list"
             or not isinstance(data, list) or len(data) != size):
         raise _malformed()
-    _usage(reply, "prompt_tokens", "total_tokens")
+    usage = _usage(reply, "prompt_tokens", "total_tokens")
     seen = set()
     for row in data:
         index = row.get("index") if isinstance(row, dict) else None
         if type(index) is not int or not 0 <= index < size or index in seen:
             raise _malformed()
         seen.add(index)
-    return data
+    return data, usage
 
 
 class Client:
     """Each operation consumes the same absolute monotonic deadline."""
 
-    def __init__(self, deadline: float):
+    def __init__(self, deadline: float, *, keep_alive: bool = False):
         if type(deadline) not in (int, float) or not math.isfinite(deadline):
             raise ProviderError("invalid_input")
         self.deadline = deadline
         self.last_model: str | None = None
         self.requested_model: str | None = None
+        self.last_usage: dict | None = None
+        self.total_usage: dict[str, int] = {}
+        self._pool = _ConnPool() if keep_alive else None
+
+    def _record_usage(self, usage: dict) -> None:
+        self.last_usage = usage
+        for key, value in usage.items():
+            self.total_usage[key] = self.total_usage.get(key, 0) + value
+
+    def close(self) -> None:
+        if self._pool is not None:
+            self._pool.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
 
     def _post(self, model, path, payload):
         self.requested_model = model
+        self.last_usage = None
         _remaining(self.deadline, "before_send")
         key = os.environ.get("BIZROUTER_API_KEY")
         if not key:
@@ -293,7 +418,11 @@ class Client:
             raise ProviderError("invalid_input")
         if json.dumps(key, ensure_ascii=False)[1:-1] in serialized:
             raise ProviderError("sensitive_input")
-        return _exchange("api.bizrouter.ai", path, key, body, self.deadline)
+        token = _ACTIVE_POOL.set(self._pool)
+        try:
+            return _exchange("api.bizrouter.ai", path, key, body, self.deadline)
+        finally:
+            _ACTIVE_POOL.reset(token)
 
     def decide(self, model: str, state: str, questions: dict) -> dict:
         self.last_model = None
@@ -309,11 +438,12 @@ class Client:
         answers = reply.get("answers")
         if not isinstance(answers, dict) or answers.keys() != questions.keys():
             raise _malformed()
-        _usage(reply, "input_tokens", "output_tokens")
+        usage = _usage(reply, "input_tokens", "output_tokens")
         for qid, question in questions.items():
             _answer(answers[qid], question)
         _remaining(self.deadline, "after_send")
         self.last_model = actual
+        self._record_usage(usage)
         return answers
 
     def embed(self, texts: list[str], *, query: bool = False) -> list[list[float]]:
@@ -321,7 +451,7 @@ class Client:
         _texts(texts)
         reply = self._post(EMBED, "/v1/embeddings",
                            {"input": texts, "input_type": "query" if query else "document"})
-        rows = _list_data(reply, EMBED, len(texts))
+        rows, usage = _list_data(reply, EMBED, len(texts))
         vectors = []
         for row in sorted(rows, key=lambda item: item["index"]):
             vector = row.get("embedding")
@@ -332,19 +462,25 @@ class Client:
             vectors.append([float(n) for n in vector])
         _remaining(self.deadline, "after_send")
         self.last_model = EMBED
+        self._record_usage(usage)
         return vectors
 
-    def rerank(self, query: str, documents: list[str]) -> list[int]:
+    def rerank_scored(self, query: str, documents: list[str]) -> list[tuple[int, float]]:
+        """Return (original_index, relevance_score) pairs sorted descending by relevance."""
         self.last_model = None
         if not _text(query):
             raise ProviderError("invalid_input")
         _texts(documents)
         reply = self._post(RERANK, "/v1/rerank",
                            {"query": query, "documents": documents, "return_documents": False})
-        rows = _list_data(reply, RERANK, len(documents))
+        rows, usage = _list_data(reply, RERANK, len(documents))
         if not all(_finite_number(row.get("relevance_score")) for row in rows):
             raise _malformed()
         order = sorted(rows, key=lambda row: row["relevance_score"], reverse=True)
         _remaining(self.deadline, "after_send")
         self.last_model = RERANK
-        return [row["index"] for row in order]
+        self._record_usage(usage)
+        return [(row["index"], float(row["relevance_score"])) for row in order]
+
+    def rerank(self, query: str, documents: list[str]) -> list[int]:
+        return [idx for idx, _ in self.rerank_scored(query, documents)]
