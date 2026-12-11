@@ -13,12 +13,15 @@ import time
 RETENTION_SECONDS = 30 * 24 * 60 * 60
 
 
-def _path_present(path):
+def _lstat_or_none(path):
     try:
-        path.lstat()
-        return True
-    except FileNotFoundError:
-        return False
+        return path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def _is_real_dir(info):
+    return stat.S_ISDIR(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & 0x400)
 
 
 def _resolve_state_dir():
@@ -26,10 +29,13 @@ def _resolve_state_dir():
     if env_dir:
         return Path(env_dir)
     primary = Path.home() / ".agentic-vault-decision-router" / "state"
-    if _path_present(primary):
+    parent_info = _lstat_or_none(primary.parent)
+    if parent_info is not None and not _is_real_dir(parent_info):
+        return primary
+    if _lstat_or_none(primary) is not None:
         return primary
     legacy = Path.home() / ".agentic-vault-prompt-router" / "state"
-    if _path_present(legacy):
+    if _lstat_or_none(legacy) is not None:
         return legacy
     return primary
 

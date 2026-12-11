@@ -2,7 +2,7 @@
 
 이미 Agentic Vault를 쓰는 호스트에 이 저장소를 추가로 설치합니다. 호스트가 실행되는 환경에서 `python --version`이 3.10 이상이어야 합니다. 패키지를 설치할 때 별도로 받을 Python 라이브러리는 없습니다. macOS·Linux에서 `python3`만 제공하는 경우 `python3 -m venv .venv`로 가상 환경을 만들고 `source .venv/bin/activate`를 실행한 터미널에서 호스트를 시작할 수 있습니다.
 
-**v0.2.0 라우터에 필요한 키는 `BIZROUTER_API_KEY` 하나입니다.** 호스트 CLI를 시작할 환경에 이 변수를 설정하면 Jev를 포함한 다섯 모델을 모두 BizRouter를 통해 호출합니다. Claude Code·Codex·Antigravity가 원래 작업을 수행하는 데 필요한 로그인이나 모델 인증은 각 호스트에서 별도로 설정하세요.
+**v0.2.0부터 라우터에 필요한 키는 `BIZROUTER_API_KEY` 하나입니다.** 호스트 CLI를 시작할 환경에 이 변수를 설정하면 Jev를 포함한 다섯 모델을 모두 BizRouter를 통해 호출합니다. Claude Code·Codex·Antigravity가 원래 작업을 수행하는 데 필요한 로그인이나 모델 인증은 각 호스트에서 별도로 설정하세요.
 
 호스트를 시작할 터미널에서 다음 명령을 실행하면 키 값을 출력하지 않고 설정 여부를 확인할 수 있습니다. `configured`가 나오면 그 터미널에서 새 호스트 세션을 시작하세요.
 

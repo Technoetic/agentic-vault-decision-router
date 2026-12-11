@@ -28,12 +28,20 @@ _TDWA_WEIGHTS = (0.25, 0.55, 0.20)
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:[._:/-][a-z0-9]+)*|[가-힣]+", re.I)
 
 
+def _path_exists_lstat(path):
+    try:
+        path.lstat()
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
 def _resolve_config_path():
     env_path = os.environ.get("AVDR_CONFIG") or os.environ.get("AVPR_CONFIG")
     if env_path:
         return Path(env_path).expanduser()
     primary = (Path.home() / ".agentic-vault-decision-router" / "config.json").expanduser()
-    if primary.is_file():
+    if _path_exists_lstat(primary):
         return primary
     legacy = (Path.home() / ".agentic-vault-prompt-router" / "config.json").expanduser()
     if legacy.is_file():

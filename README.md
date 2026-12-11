@@ -91,7 +91,7 @@ $$
 
 ## ⚙️ 선택 설정
 
-기본 파일은 사용자 홈의 `.agentic-vault-decision-router/config.json`입니다. 다른 파일을 사용하려면 `AVDR_CONFIG`에 절대 경로를 지정하세요. 기존 `v0.3.0` 이전 경로(`.agentic-vault-prompt-router/config.json`)와 환경변수(`AVPR_CONFIG`, `AVPR_STATE_DIR`)도 하위 호환 폴백으로 자동 인식합니다. 저장소를 열어도 그 안의 설정이나 스킬은 자동으로 전송되지 않습니다.
+기본 파일은 사용자 홈의 `.agentic-vault-decision-router/config.json`입니다. 다른 파일을 사용하려면 `AVDR_CONFIG`에 절대 경로를 지정하세요. 기존 `v0.3.0` 이하 경로(`.agentic-vault-prompt-router/config.json`)와 환경변수(`AVPR_CONFIG`, `AVPR_STATE_DIR`)도 하위 호환 폴백으로 자동 인식합니다. 저장소를 열어도 그 안의 설정이나 스킬은 자동으로 전송되지 않습니다.
 
 ```json
 {
