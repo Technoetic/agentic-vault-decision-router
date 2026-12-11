@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from prompt_router import cache, calibration, catalog, evaluate, index, inputs, providers, router
+from decision_router import cache, calibration, catalog, evaluate, index, inputs, providers, router
 
 
 class InputHardeningTests(unittest.TestCase):
@@ -104,7 +104,7 @@ class HybridRetrievalAndCacheTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.env = patch.dict(os.environ, {"AVPR_STATE_DIR": self.tmp.name}, clear=False)
+        self.env = patch.dict(os.environ, {"AVDR_STATE_DIR": self.tmp.name}, clear=False)
         self.env.start()
         self.addCleanup(self.env.stop)
 
@@ -221,8 +221,8 @@ class KeepAliveAndResilienceTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.config = Path(self.tmp.name) / "config.json"
         self.env = patch.dict(os.environ, {
-            "AVPR_CONFIG": str(self.config),
-            "AVPR_STATE_DIR": self.tmp.name,
+            "AVDR_CONFIG": str(self.config),
+            "AVDR_STATE_DIR": self.tmp.name,
             "BIZROUTER_API_KEY": "secret-test-key-v030",
         }, clear=False)
         self.env.start()

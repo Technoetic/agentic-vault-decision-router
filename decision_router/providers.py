@@ -1,4 +1,4 @@
-"""Fixed-origin HTTPS clients for the prompt router's five model routes."""
+"""Fixed-origin HTTPS clients for the decision router's five model routes."""
 
 from __future__ import annotations
 
@@ -110,7 +110,7 @@ class _ConnPool:
                 pass
 
 
-_ACTIVE_POOL: contextvars.ContextVar[_ConnPool | None] = contextvars.ContextVar("avpr_conn_pool", default=None)
+_ACTIVE_POOL: contextvars.ContextVar[_ConnPool | None] = contextvars.ContextVar("avdr_conn_pool", default=None)
 
 
 def _malformed():

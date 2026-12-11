@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from prompt_router.host import handle
+from decision_router.host import handle
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,7 +41,7 @@ class HostHooks(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.state = Path(self.temp.name) / "state"
-        env = patch.dict(os.environ, {"AVPR_STATE_DIR": str(self.state)})
+        env = patch.dict(os.environ, {"AVDR_STATE_DIR": str(self.state)})
         env.start()
         self.addCleanup(env.stop)
         self.calls = []
@@ -188,7 +188,7 @@ class HostHooks(unittest.TestCase):
         hostile.mkdir()
         (hostile / "sitecustomize.py").write_text("print('PYTHONPATH-INJECTION')", encoding="ascii")
         env = dict(os.environ, TYPESAFE_API_KEY="", BIZROUTER_API_KEY="", PYTHONPATH=str(hostile),
-                   AVPR_CONFIG=str(Path(self.temp.name) / "no-config.json"))
+                   AVDR_CONFIG=str(Path(self.temp.name) / "no-config.json"))
         for host in ("claude", "codex", "agy"):
             payload = invocation(0, 1) if host == "agy" else submit(host)
             proc = subprocess.run([sys.executable, "-I", str(ROOT / "hook.py"), host],

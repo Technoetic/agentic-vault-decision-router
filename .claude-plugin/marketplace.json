@@ -1,14 +1,14 @@
 {
-  "name": "agentic-vault-prompt-router",
-  "description": "Prompt routing hooks for Claude Code using one BizRouter API key.",
+  "name": "agentic-vault-decision-router",
+  "description": "Decision and tool-search routing hooks for Claude Code using one BizRouter API key.",
   "owner": {
     "name": "Technoetic"
   },
   "plugins": [
     {
-      "name": "agentic-vault-prompt-router",
+      "name": "agentic-vault-decision-router",
       "source": "./",
-      "description": "Route ordinary prompts using one BizRouter API key and return routing context to the host."
+      "description": "Route ordinary prompts across decision and tool-search models using one BizRouter API key and return routing context to the host."
     }
   ]
 }

@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from prompt_router import router
+from decision_router import router
 
 
 class Stub:
@@ -42,7 +42,7 @@ class Routing(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.config = Path(self.tmp.name) / 'config.json'
-        self.env = patch.dict(os.environ, {'AVPR_CONFIG': str(self.config), 'AVPR_STATE_DIR': self.tmp.name,
+        self.env = patch.dict(os.environ, {'AVDR_CONFIG': str(self.config), 'AVDR_STATE_DIR': self.tmp.name,
                                           'BIZROUTER_API_KEY':'unit-test'}, clear=False)
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -104,7 +104,7 @@ class Routing(unittest.TestCase):
         self.assertEqual(questions['label']['type'], 'choice')
 
     def test_catalog_can_be_warmed_without_counting_as_a_user_query(self):
-        from prompt_router import catalog
+        from decision_router import catalog
         records = catalog.entries({'catalog': [{'name': 'calendar.list', 'description': 'Calendar search'}]})
         catalog.document_vectors(self.client, records, size=2)
         self.assertEqual([c[2] for c in self.client.calls], [False])

@@ -7,7 +7,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from prompt_router.providers import Client, ProviderError
+from decision_router.providers import Client, ProviderError
 
 
 JEV = "typesafe/jev-latest"
@@ -266,7 +266,7 @@ class ProviderTests(unittest.TestCase):
         self.conn.close.side_effect = closed.set
         # Reproduce the Windows case in which the parent's timed wait expires
         # before the worker's next monotonic reading observes the deadline.
-        with patch('prompt_router.providers.time.monotonic', return_value=100.0):
+        with patch('decision_router.providers.time.monotonic', return_value=100.0):
             client = Client(100.05)
             try:
                 self.assert_failure('timeout', 'before_send', client.embed, ['A'])

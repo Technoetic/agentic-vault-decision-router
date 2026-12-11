@@ -1,4 +1,4 @@
-"""Run a Claude Code, Codex, or Antigravity prompt hook."""
+"""Run a Claude Code, Codex, or Antigravity decision-routing hook."""
 
 import json
 import os
@@ -9,7 +9,7 @@ import sys
 if sys.flags.isolated:
     sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
-from prompt_router.host import handle, output
+from decision_router.host import handle, output
 
 
 def main():
@@ -19,12 +19,12 @@ def main():
     host = sys.argv[1]
     try:
         payload = json.loads(sys.stdin.buffer.read())
-        from prompt_router.router import route
+        from decision_router.router import route
         result = handle(host, payload, route)
     except (ValueError, RecursionError):
-        result = output(host, "Prompt router received an invalid hook payload.", True)
+        result = output(host, "Decision router received an invalid hook payload.", True)
     except Exception:
-        result = output(host, "Prompt router could not initialize the hook.", True)
+        result = output(host, "Decision router could not initialize the hook.", True)
     # ASCII JSON escapes survive redirected streams on Windows legacy code pages.
     print(json.dumps(result, ensure_ascii=True))
 
