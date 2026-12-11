@@ -1,11 +1,11 @@
 {
-  "name": "agentic-vault-prompt-router",
-  "version": "0.3.0",
+  "name": "agentic-vault-decision-router",
+  "version": "0.4.0",
   "hooks": "./.claude-plugin/hooks.json",
-  "description": "Route ordinary prompts using one BizRouter API key and return routing context to the host.",
+  "description": "Route ordinary prompts across decision and tool-search models using one BizRouter API key and return routing context to the host.",
   "author": {
     "name": "Technoetic"
   },
-  "homepage": "https://github.com/Technoetic/agentic-vault-prompt-router",
-  "repository": "https://github.com/Technoetic/agentic-vault-prompt-router"
+  "homepage": "https://github.com/Technoetic/agentic-vault-decision-router",
+  "repository": "https://github.com/Technoetic/agentic-vault-decision-router"
 }

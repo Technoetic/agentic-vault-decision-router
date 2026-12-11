@@ -13,10 +13,30 @@ import time
 RETENTION_SECONDS = 30 * 24 * 60 * 60
 
 
+def _path_present(path):
+    try:
+        path.lstat()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _resolve_state_dir():
+    env_dir = os.environ.get("AVDR_STATE_DIR") or os.environ.get("AVPR_STATE_DIR")
+    if env_dir:
+        return Path(env_dir)
+    primary = Path.home() / ".agentic-vault-decision-router" / "state"
+    if _path_present(primary):
+        return primary
+    legacy = Path.home() / ".agentic-vault-prompt-router" / "state"
+    if _path_present(legacy):
+        return legacy
+    return primary
+
+
 def state_db_path(name):
     """Return a database path under the user's private state directory."""
-    root = Path(os.environ.get("AVPR_STATE_DIR") or
-                Path.home() / ".agentic-vault-prompt-router" / "state")
+    root = _resolve_state_dir()
     if not root.is_absolute() or ".." in root.parts or Path(name).name != name:
         raise ValueError("invalid state path")
     for part in (*reversed(root.parents), root):
@@ -111,7 +131,7 @@ def output(host, message, failed, warning=""):
         if failed or warning:
             # errorMessage marks the CLI turn failed even without terminating
             # execution. Relay via the host to preserve successful headless exits.
-            message = ("Briefly tell the user about this prompt router notice in their language "
+            message = ("Briefly tell the user about this decision router notice in their language "
                        "and continue their original request. " + " ".join(filter(None, (warning, message))))
         return {"injectSteps": [{"systemMessage": {"systemMessage": message}}]}
     result = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": message}}
@@ -122,7 +142,7 @@ def output(host, message, failed, warning=""):
 
 def handle(host, payload, route):
     if not isinstance(payload, dict):
-        return output(host, "Prompt router received an invalid hook payload.", True)
+        return output(host, "Decision router received an invalid hook payload.", True)
     event = payload.get("hookEventName" if host == "agy" else "hook_event_name")
     if host == "agy":
         if event not in ("PreInvocation", "Stop"):
@@ -136,7 +156,7 @@ def handle(host, payload, route):
             return {}
         prompt = payload.get("lastUserInput" if host == "agy" else "prompt")
         if not isinstance(prompt, str) or not prompt.strip():
-            return output(host, "Prompt router received no text to route.", True)
+            return output(host, "Decision router received no text to route.", True)
         if not _reserve(host, payload):
             return {}
     except (OSError, ValueError, sqlite3.Error, RuntimeError):
@@ -146,11 +166,11 @@ def handle(host, payload, route):
                               or payload["invocationNum"] != 0):
             if type(payload.get("invocationNum")) is int and payload["invocationNum"] > 0:
                 return {}
-            return output(host, "Prompt router could not identify the start of a submission.", True)
-        warning = "Prompt router could not track this submission. A redelivery may repeat the call."
+            return output(host, "Decision router could not identify the start of a submission.", True)
+        warning = "Decision router could not track this submission. A redelivery may repeat the call."
     try:
         outcome = route(prompt)
         return output(host, outcome.message, outcome.failed, warning)
     except Exception:
         # Exception text can contain the user's prompt or a provider credential.
-        return output(host, "Prompt router encountered an internal error while routing.", True, warning)
+        return output(host, "Decision router encountered an internal error while routing.", True, warning)

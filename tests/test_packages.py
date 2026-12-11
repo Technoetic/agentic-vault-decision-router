@@ -8,7 +8,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-NAME = "agentic-vault-prompt-router"
+NAME = "agentic-vault-decision-router"
 
 
 def manifest(path):
@@ -52,7 +52,7 @@ class PackagesTest(unittest.TestCase):
         # Stand in for hook.py to observe the *command* consumed by a host.
         # Routing, host-specific input and response schemas are tested separately.
         payload = json.dumps({"prompt": 'A & B | C; echo $HOME "nested"'}).encode()
-        with tempfile.TemporaryDirectory(prefix="prompt router package ") as temporary:
+        with tempfile.TemporaryDirectory(prefix="decision router package ") as temporary:
             package = Path(temporary) / "cached plugin"
             workspace = Path(temporary) / "user workspace"
             package.mkdir()

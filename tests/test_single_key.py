@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from prompt_router import providers, router
+from decision_router import providers, router
 
 
 class SingleKeyRoutingTests(unittest.TestCase):
@@ -19,7 +19,7 @@ class SingleKeyRoutingTests(unittest.TestCase):
             "catalog": [{"name": "calendar.list", "description": "List meetings"},
                         {"name": "orders.list", "description": "List orders"}],
         }), encoding="utf-8")
-        self.env = {"AVPR_CONFIG": str(config), "AVPR_STATE_DIR": directory.name,
+        self.env = {"AVDR_CONFIG": str(config), "AVDR_STATE_DIR": directory.name,
                     "BIZROUTER_API_KEY": "fixture-bizrouter-token"}
         environment = patch.object(os, "environ", self.env)
         environment.start()

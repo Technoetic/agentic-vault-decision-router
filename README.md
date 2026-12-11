@@ -1,12 +1,12 @@
-# Agentic Vault Prompt Router
+# Agentic Vault Decision Router
 
 <div align="center">
-  <a href="https://github.com/Technoetic/agentic-vault-prompt-router/releases/tag/v0.3.0"><img src="docs/art/release.svg" alt="v0.3.0 릴리스"></a>
+  <a href="https://github.com/Technoetic/agentic-vault-decision-router/releases/tag/v0.4.0"><img src="docs/art/release.svg" alt="v0.4.0 릴리스"></a>
   <a href="docs/installation.md"><img src="docs/art/python.svg" alt="Python 3.10 이상 설치 안내"></a>
-  <a href="https://github.com/Technoetic/agentic-vault-prompt-router/actions/workflows/test.yml"><img src="docs/art/checks.svg" alt="GitHub Actions 테스트 결과"></a>
+  <a href="https://github.com/Technoetic/agentic-vault-decision-router/actions/workflows/test.yml"><img src="docs/art/checks.svg" alt="GitHub Actions 테스트 결과"></a>
 </div>
 
-![Prompt Router — Claude Code, Codex, Antigravity의 프롬프트를 판단과 도구 검색으로 연결합니다.](docs/art/hero.svg)
+![Decision Router — Claude Code, Codex, Antigravity의 프롬프트를 판단과 도구 검색으로 연결합니다.](docs/art/hero.svg)
 
 평소처럼 프롬프트를 입력하면 **문서 작성에는 Jev가 작업 유형을 판단하고, 일정 조회에는 OpenToolSearch가 쓸 만한 도구를 찾습니다.** 결과를 받은 Claude Code, Codex 또는 Antigravity CLI(`agy`)가 원래 작업을 이어갑니다. [Agentic Vault](https://github.com/Technoetic/agentic-vault)와 함께 설치하는 플러그인이며, 별도 슬래시 명령 없이 작동합니다.
 
@@ -91,7 +91,7 @@ $$
 
 ## ⚙️ 선택 설정
 
-기본 파일은 사용자 홈의 `.agentic-vault-prompt-router/config.json`입니다. 다른 파일을 사용하려면 `AVPR_CONFIG`에 절대 경로를 지정하세요. 저장소를 열어도 그 안의 설정이나 스킬은 자동으로 전송되지 않습니다.
+기본 파일은 사용자 홈의 `.agentic-vault-decision-router/config.json`입니다. 다른 파일을 사용하려면 `AVDR_CONFIG`에 절대 경로를 지정하세요. 기존 `v0.3.0` 이전 경로(`.agentic-vault-prompt-router/config.json`)와 환경변수(`AVPR_CONFIG`, `AVPR_STATE_DIR`)도 하위 호환 폴백으로 자동 인식합니다. 저장소를 열어도 그 안의 설정이나 스킬은 자동으로 전송되지 않습니다.
 
 ```json
 {
@@ -122,7 +122,7 @@ $$
 위 설정에서 `allow_selected_text`를 `true`로 바꾸고 `저비용 태깅 <route-input>택배가 언제 도착하나요?</route-input>`를 제출하면 Wiz가 `shipping`, `billing`, `other` 중 하나를 반환합니다. `sanitize_selected_text`를 함께 켜면 이메일·전화번호·경로·주소·연락처 등 맥락 PII만 유형 태그(`<EMAIL>`, `<PHONE>`, `<PATH>`, `<URL>`, `<ADDRESS>`, `<CONTACT>`)로 치환하고, 암호화 비밀·Luhn 카드·주민번호·숨은 유니코드(`Cf`/`Cc`/BiDi/VS/Tag)는 여전히 원천 차단합니다. `calibration` 블록(`threshold`, `min_margin`, 모델별 단조 보정 프로파일)과 `rerank_min_score` 기권 컷오프, 유한 의도 표지 전용 검증 캐시(`decision_cache_ttl`), 실패 서킷브레이커(`circuit_failure_threshold`), 프롬프트 비포함 로컬 원격계측(`telemetry`)도 선택적으로 켤 수 있습니다. 선택 구간을 포함한 `예/아니오`는 Noul, `명확도 점수`는 0–2점 루브릭을 사용합니다.
 
 > [!TIP]
-> 카탈로그가 크면 체크아웃한 저장소에서 `python -B -m prompt_router.index`를 실행해 벡터를 미리 준비하세요. 바뀐 정의만 전송합니다. 사전 준비를 생략하면 첫 검색에 이 작업의 비용과 지연이 포함됩니다.
+> 카탈로그가 크면 체크아웃한 저장소에서 `python -B -m decision_router.index`를 실행해 벡터를 미리 준비하세요. 바뀐 정의만 전송합니다. 사전 준비를 생략하면 첫 검색에 이 작업의 비용과 지연이 포함됩니다.
 
 > [!WARNING]
 > 플러그인을 활성화하면 새 제출마다 외부 요청을 시도해 과금될 수 있습니다. 검색 뒤 재정렬이나 Jev 뒤 재평가가 이어지면 한 제출에서 모델을 여러 번 호출합니다.
@@ -135,17 +135,17 @@ $$
 
 ```sh
 python -B -m unittest discover -s tests -v
-python -B -m prompt_router.evaluate
+python -B -m decision_router.evaluate
 ```
 
-오프라인 테스트와 평가 하네스는 공급자 요청·응답 형식, 외부 전송 범위·숨은 유니코드 차단, 부정어 처리, 하이브리드 BM25+RRF·리랭커 기권, 등단조 보정(ECE)·표면 난이도 대조군, 검증 캐시·서킷브레이커, 호스트 이벤트와 패키지 선언을 검사합니다. [GitHub Actions 실행 기록](https://github.com/Technoetic/agentic-vault-prompt-router/actions/workflows/test.yml) · [v0.3.0 릴리스 노트](docs/releases/v0.3.0.md) · [참고 문헌](docs/references.md)
+오프라인 테스트와 평가 하네스는 공급자 요청·응답 형식, 외부 전송 범위·숨은 유니코드 차단, 부정어 처리, 하이브리드 BM25+RRF·리랭커 기권, 등단조 보정(ECE)·표면 난이도 대조군, 검증 캐시·서킷브레이커, 호스트 이벤트와 패키지 선언을 검사합니다. [GitHub Actions 실행 기록](https://github.com/Technoetic/agentic-vault-decision-router/actions/workflows/test.yml) · [v0.4.0 릴리스 노트](docs/releases/v0.4.0.md) · [참고 문헌](docs/references.md)
 
 <details>
 <summary><strong>라우터 소스와 파일별 역할</strong></summary>
 
 <!-- md-viz:start:repo-tree -->
 ```text
-prompt_router/      ← 라우터 패키지 (Python 3.10+ 표준 라이브러리 전용)
+decision_router/    ← 라우터 패키지 (Python 3.10+ 표준 라이브러리 전용)
 ├── __init__.py     ← 파이썬 패키지 선언
 ├── cache.py        ← 검증형 결정 캐시, 서킷브레이커, 비민감 원격계측
 ├── calibration.py  ← 마진·엔트로피, PAVA 등단조 보정, 캐스케이드 합의 중재

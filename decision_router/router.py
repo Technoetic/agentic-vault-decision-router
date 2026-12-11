@@ -315,7 +315,7 @@ def route(prompt):
             meta["circuit_open"] = True
             meta["failed"] = True
             meta["error_code"] = "circuit_open"
-            return Outcome(warning + "Prompt Router circuit open (cooldown active); continuing without remote call.", True)
+            return Outcome(warning + "Decision Router circuit open (cooldown active); continuing without remote call.", True)
 
         client = Client(started + 6.0, keep_alive=True) if Client is _REAL_CLIENT else Client(started + 6.0)
         try:
@@ -349,7 +349,7 @@ def route(prompt):
                     cooldown=policy.circuit_cooldown_seconds,
                 )
             return Outcome(
-                warning + "Prompt Router request failed: "
+                warning + "Decision Router request failed: "
                 + _failure(getattr(client, "requested_model", None) or "provider", error),
                 True,
             )

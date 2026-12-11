@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="920" height="206" viewBox="0 0 920 206" role="img" aria-labelledby="title desc">
-  <title id="title">Agentic Vault Prompt Router</title>
+  <title id="title">Agentic Vault Decision Router</title>
   <desc id="desc">A local hook routes a prompt to a decision model or a tool search.</desc>
   <defs>
     <linearGradient id="heroGlow" x1="0%" y1="100%" x2="100%" y2="0%">
@@ -15,7 +15,7 @@
   <rect width="917" height="203" rx="13" fill="url(#heroGlow)" x="1.5" y="1.5" />
   <rect x="474" y="18" width="429" height="170" rx="9" fill="url(#dots)" opacity=".38" />
   <text x="78" y="76" fill="#73DBD3" font-family="Consolas, Liberation Mono, monospace" font-size="17" font-weight="700" letter-spacing="2.6">AGENTIC VAULT</text>
-  <text x="37" y="143" fill="#F3FAFE" font-family="Segoe UI, Helvetica Neue, Arial, sans-serif" font-size="61" font-weight="700" letter-spacing="-2.4" textLength="383" lengthAdjust="spacingAndGlyphs">Prompt Router</text>
+  <text x="37" y="143" fill="#F3FAFE" font-family="Segoe UI, Helvetica Neue, Arial, sans-serif" font-size="56" font-weight="700" letter-spacing="-2.0" textLength="408" lengthAdjust="spacingAndGlyphs">Decision Router</text>
   <g fill="none" stroke="#56E4DC" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">
     <path d="M41 75 H47 Q50 75 53 72 L60 65 H66" />
     <path d="M41 66 H48 Q51 66 54 69 L61 76 H66" stroke="#84C7FA" />
