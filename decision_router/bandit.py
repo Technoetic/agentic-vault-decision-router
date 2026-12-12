@@ -1,20 +1,16 @@
 """Online model selection as a multi-armed bandit (MetaLLM, arXiv:2407.10834).
 
-The router's first decision model is an arm. Feedback the router already
-records (cascade agreement as a proxy for correctness) is the reward signal:
-an escalated review that agrees with the first answer, or a first answer
-strong enough not to escalate, rewards the chosen arm; a conflict does not.
-A cost term keeps the bandit from always pulling the strongest arm.
-
-Only the standard library is used. State lives in a private SQLite ledger
-next to the decision cache, so arm statistics survive restarts. The bandit is
-opt-in (`"bandit": {"enabled": true}`); with it off, routing is exactly the
-deterministic v0.4.0 policy.
+An opt-in first decision can issue a single-use receipt. Only independently
+checked feedback trains the router. The local SQLite ledger stores aggregate
+rewards and pending receipt digests without prompts, answers or host IDs.
 """
 
 from contextlib import closing
+import hashlib
 import math
 import random
+import re
+import secrets
 import sqlite3
 import time
 
@@ -25,10 +21,13 @@ ARMS = (JEV, GEMINI)
 DEFAULT_PRIOR_ALPHA = 1.0
 DEFAULT_PRIOR_BETA = 1.0
 DEFAULT_COST_WEIGHT = 0.1
+MAX_PENDING = 4096
+RECEIPT_TTL = 30 * 24 * 60 * 60
+_LEDGER_ERRORS = (sqlite3.Error, OSError, ValueError, TypeError, OverflowError)
 
 
 def _valid_prob(value) -> bool:
-    return type(value) in (int, float) and math.isfinite(value) and 0.0 <= float(value) <= 1.0
+    return type(value) in (int, float) and 0 <= value <= 1
 
 
 def load_config(settings: dict):
@@ -49,9 +48,9 @@ def load_config(settings: dict):
         raise ValueError("invalid bandit cost_weight")
     prior_alpha = raw.get("prior_alpha", DEFAULT_PRIOR_ALPHA)
     prior_beta = raw.get("prior_beta", DEFAULT_PRIOR_BETA)
-    if (type(prior_alpha) not in (int, float) or type(prior_beta) not in (int, float)
-            or not math.isfinite(prior_alpha) or not math.isfinite(prior_beta)
-            or float(prior_alpha) <= 0.0 or float(prior_beta) <= 0.0):
+    # Extremely large, finite shape parameters overflow the beta sampler's
+    # intermediate products and can leave its rejection loop running forever.
+    if any(type(p) not in (int, float) or not 0 < p <= 1e100 for p in (prior_alpha, prior_beta)):
         raise ValueError("invalid bandit prior")
     return BanditConfig(cost_weight=float(cost_weight), prior_alpha=float(prior_alpha),
                         prior_beta=float(prior_beta))
@@ -69,13 +68,7 @@ class BanditConfig:
 
 
 def bandit_reward(*, agreed: bool, escalated: bool, first_model: str, cost_weight: float) -> float:
-    """Reward in [0, 1]: agreement proxy minus a cost term for the strong arm.
-
-    No escalation means the first answer stood on its own (reward 1). After an
-    escalation, agreement rewards the first arm and conflict does not. Pulling
-    the strong model first always pays the cost term, so the bandit only prefers
-    it when its agreement advantage outweighs the price.
-    """
+    """Legacy v0.5 agreement metric for callers replaying earlier experiments."""
     base = 1.0 if (agreed or not escalated) else 0.0
     cost = cost_weight if first_model == GEMINI else 0.0
     return max(0.0, min(1.0, base - cost))
@@ -86,15 +79,20 @@ class Bandit:
 
     def __init__(self, config: BanditConfig | None = None):
         self.config = config or BanditConfig()
-        self._state: dict[str, list[float]] | None = None
 
-    def _open(self):
-        db = sqlite3.connect(state_db_path("bandit.sqlite3"), timeout=0.15)
+    def _open(self, *, timeout=0.15):
+        db = sqlite3.connect(state_db_path("bandit.sqlite3"), timeout=timeout)
         try:
+            # Preserve the v0.5 'bandit' table for rollback. Its agreement-based
+            # rewards cannot be converted into independent correctness labels.
             db.execute(
-                "CREATE TABLE IF NOT EXISTS bandit ("
-                "arm TEXT PRIMARY KEY, alpha REAL NOT NULL, beta REAL NOT NULL,"
-                " pulls INTEGER NOT NULL, updated REAL NOT NULL)"
+                "CREATE TABLE IF NOT EXISTS arm_feedback ("
+                "arm TEXT PRIMARY KEY, reward REAL NOT NULL, pulls INTEGER NOT NULL)"
+            )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS pending_feedback ("
+                "digest BLOB PRIMARY KEY, arm TEXT NOT NULL, cost_weight REAL NOT NULL,"
+                "issued INTEGER NOT NULL)"
             )
         except sqlite3.Error:
             db.close()
@@ -102,19 +100,16 @@ class Bandit:
         return db
 
     def _load(self) -> dict[str, list[float]]:
-        if self._state is not None:
-            return self._state
         state = {arm: [self.config.prior_alpha, self.config.prior_beta, 0]
                  for arm in self.config.arms}
         try:
             with closing(self._open()) as db:
-                for arm, alpha, beta, pulls in db.execute(
-                        "SELECT arm, alpha, beta, pulls FROM bandit"):
-                    if arm in state and alpha > 0.0 and beta > 0.0 and pulls >= 0:
-                        state[arm] = [float(alpha), float(beta), int(pulls)]
-        except (sqlite3.Error, OSError, ValueError, TypeError):
+                for arm, reward, pulls in db.execute("SELECT arm, reward, pulls FROM arm_feedback"):
+                    if arm in state and type(pulls) is int and 0 <= reward <= pulls:
+                        state[arm] = [self.config.prior_alpha + reward,
+                                      self.config.prior_beta + (pulls - reward), pulls]
+        except _LEDGER_ERRORS:
             pass
-        self._state = state
         return state
 
     def select(self, rng: random.Random | None = None) -> str:
@@ -131,28 +126,77 @@ class Bandit:
                 best_arm = arm
         return best_arm
 
+    @staticmethod
+    def _increment(db, arm, reward):
+        # Increment inside SQLite so stale snapshots cannot overwrite other turns.
+        db.execute(
+            "INSERT INTO arm_feedback(arm, reward, pulls) VALUES (?, ?, 1) "
+            "ON CONFLICT(arm) DO UPDATE SET reward=reward+excluded.reward, pulls=pulls+1",
+            (arm, reward),
+        )
+
     def record(self, arm: str, reward: float) -> bool:
-        """Update the arm's Beta posterior with a reward in [0, 1]."""
+        """Compatibility API for direct, caller-supplied numeric rewards."""
         if arm not in self.config.arms or not _valid_prob(reward):
             return False
-        state = self._load()
-        entry = state[arm]
-        entry[0] += float(reward)
-        entry[1] += 1.0 - float(reward)
-        entry[2] += 1
         try:
+            with closing(self._open(timeout=3)) as db, db:
+                self._increment(db, arm, float(reward))
+        except _LEDGER_ERRORS:
+            return False
+        return True
+
+    def issue_receipt(self, arm: str) -> str | None:
+        """Issue after a fresh first-arm success. This does not count a pull."""
+        if arm not in self.config.arms or not _valid_prob(self.config.cost_weight):
+            return None
+        try:
+            receipt = secrets.token_hex(16)
+            digest = hashlib.sha256(receipt.encode("ascii")).digest()
             with closing(self._open()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                now = int(time.time())
+                db.execute("DELETE FROM pending_feedback WHERE issued <= ?", (now - RECEIPT_TTL,))
                 db.execute(
-                    "INSERT OR REPLACE INTO bandit(arm, alpha, beta, pulls, updated)"
-                    " VALUES (?, ?, ?, ?, ?)",
-                    (arm, entry[0], entry[1], entry[2], time.time()),
+                    "INSERT INTO pending_feedback(digest, arm, cost_weight, issued) VALUES (?, ?, ?, ?)",
+                    (digest, arm, self.config.cost_weight, now),
                 )
-        except (sqlite3.Error, OSError, ValueError, TypeError):
+                db.execute(
+                    "DELETE FROM pending_feedback WHERE rowid IN "
+                    "(SELECT rowid FROM pending_feedback ORDER BY rowid DESC LIMIT -1 OFFSET ?)",
+                    (MAX_PENDING,),
+                )
+        except _LEDGER_ERRORS:
+            return None
+        return receipt
+
+    def submit_feedback(self, receipt: str, *, correct: bool) -> bool:
+        """Consume an unexpired receipt and apply its independent label atomically."""
+        if (type(correct) is not bool or not isinstance(receipt, str)
+                or not re.fullmatch(r"[0-9a-f]{32}", receipt)):
+            return False
+        digest = hashlib.sha256(receipt.encode("ascii")).digest()
+        try:
+            with closing(self._open(timeout=3)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute(
+                    "SELECT arm, cost_weight FROM pending_feedback WHERE digest=? AND issued>?",
+                    (digest, int(time.time()) - RECEIPT_TTL),
+                ).fetchone()
+                if row is None:
+                    return False
+                arm, weight = row
+                if arm not in self.config.arms or not _valid_prob(weight):
+                    return False
+                db.execute("DELETE FROM pending_feedback WHERE digest=?", (digest,))
+                reward = 1.0 - (weight if arm == GEMINI else 0.0) if correct else 0.0
+                self._increment(db, arm, reward)
+        except _LEDGER_ERRORS:
             return False
         return True
 
     def stats(self) -> dict:
-        """Per-arm posterior mean, pulls, and prior — safe to log (no prompt data)."""
+        """Per-arm posterior means and counts of applied rewards."""
         state = self._load()
         return {
             arm: {

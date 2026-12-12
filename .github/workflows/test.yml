@@ -1,5 +1,13 @@
 name: Plugin tests
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      verify_hosts:
+        type: boolean
+        description: "Install pinned host CLIs and verify isolated plugin registration without model calls"
+        default: false
 permissions:
   contents: read
 jobs:
@@ -11,8 +19,39 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
       - run: python -B -m unittest discover -s tests -v
       - run: python -B -m decision_router.evaluate
+
+  native-hosts:
+    if: github.event_name == 'workflow_dispatch' && inputs.verify_hosts
+    needs: unittest
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install host CLIs outside the checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/router-hosts"
+          mkdir -p "$tools/agy"
+          npm install --prefix "$tools" --no-audit --no-fund @anthropic-ai/claude-code@2.1.330 @openai/codex@0.150.1
+          echo "$tools/node_modules/.bin" >> "$GITHUB_PATH"
+          curl -fsSL https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.25/agy_cli_linux_x64.tar.gz -o "$tools/agy.tar.gz"
+          echo "1b46028b579c9e14ddff352caa5d921a4e9c6bd81cdfa936ab4c48ec5c217210  $tools/agy.tar.gz" | sha256sum --check -
+          tar -xzf "$tools/agy.tar.gz" -C "$tools/agy"
+          exe="$(find "$tools/agy" -type f \( -name agy -o -name antigravity \) -print -quit)"
+          test -n "$exe"
+          chmod +x "$exe"
+          echo "AGY_BIN=$exe" >> "$GITHUB_ENV"
+      - run: python -B scripts/verify_hosts.py --agy "$AGY_BIN"

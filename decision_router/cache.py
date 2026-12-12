@@ -17,6 +17,7 @@ TELEMETRY_ALLOWLIST = frozenset({
     "ts", "route", "model", "latency_ms", "usage", "strength", "margin",
     "escalated", "agreed", "abstained", "cache_hit", "circuit_open", "failed", "error_code",
     "cost_usd", "bandit_arm", "fallback", "meta_verified", "quality_dial",
+    "budget_stop", "cost_incomplete", "fallback_error", "requested_model",
 })
 
 
@@ -28,7 +29,9 @@ def _strict_float(value):
 
 
 def _cache_key(model: str, state: str, questions: dict, cal_tag: str) -> str:
-    payload = json.dumps([model, state, questions, cal_tag], ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    # Older rows may contain fallback replies filed under the requested model.
+    payload = json.dumps(["origin-v2", model, state, questions, cal_tag],
+                         ensure_ascii=True, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 

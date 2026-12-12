@@ -1,7 +1,7 @@
 # Agentic Vault Decision Router
 
 <div align="center">
-  <a href="https://github.com/Technoetic/agentic-vault-decision-router/releases/tag/v0.5.0"><img src="docs/art/release.svg" alt="v0.5.0 릴리스"></a>
+  <a href="https://github.com/Technoetic/agentic-vault-decision-router/releases/tag/v0.6.0"><img src="docs/art/release.svg" alt="v0.6.0 릴리스"></a>
   <a href="docs/installation.md"><img src="docs/art/python.svg" alt="Python 3.10 이상 설치 안내"></a>
   <a href="https://github.com/Technoetic/agentic-vault-decision-router/actions/workflows/test.yml"><img src="docs/art/checks.svg" alt="GitHub Actions 테스트 결과"></a>
 </div>
@@ -52,7 +52,7 @@ flowchart TD
 |:---:|:---:|
 | <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/art/search.png"><img src="docs/art/search.gif" alt="검색 예시. 질의를 임베딩해 후보를 찾고, 후보가 둘 이상이면 재정렬합니다."></picture> | <img src="docs/art/review.svg" alt="Jev 판단 강도가 0.8 미만이면 Gemini에 같은 문항을 보냅니다. 0.8 이상이면 Jev 판정을 사용합니다."> |
 
-시연용 예시입니다. 검색 후보는 최대 25개이며, 오른쪽 눈금은 재검토 기준을 나타냅니다.
+일반 검색은 최대 25개 후보를 고릅니다. `calendar.list`처럼 구분자가 있는 등록 도구를 직접 지정하면 해당 후보만 재정렬합니다. 오른쪽 그림은 기본 재검토 기준입니다.
 
 </details>
 
@@ -80,7 +80,7 @@ $$
 
 | 기능 | BizRouter로 보내는 내용 |
 |---|---|
-| 도구 검색·재정렬 | 기본 질의는 의도 표지입니다. 아래 조건에 맞는 선택 구간이 있으면 그 원문을 질의로 보냅니다. 도구 이름·설명은 벡터를 만들거나 후보를 재정렬할 때 전송합니다. 도구 벡터는 내용 해시로 로컬에 캐시하고, 새 검색 질의는 매번 임베딩합니다. |
+| 도구 검색·재정렬 | 기본 질의는 의도 표지입니다. 아래 조건에 맞는 선택 구간이 있으면 그 원문을 질의로 보냅니다. 일반 검색은 매번 질의를 임베딩하고 도구 벡터를 로컬에 캐시합니다. 지정한 후보를 바로 재정렬할 때는 임베딩을 생략합니다. 도구 이름과 설명은 벡터 생성과 재정렬에 사용합니다. |
 | 사용자 분류표 | `labels`의 이름·설명. 선택 구간 전송 설정과 별개로 분류 기준에 포함됩니다. |
 | 선택 구간을 사용한 요청 | 개인 설정에서 `allow_selected_text`를 켠 뒤 해당 제출에서 `<route-input>공개 가능한 문장</route-input>`으로 지정한 구간 하나. 앞뒤 공백을 뺀 길이가 1~1,600자일 때만 사용합니다. |
 
@@ -102,6 +102,7 @@ $$
   "rerank_min_score": null,
   "rerank_min_gap_ratio": null,
   "rerank_max_results": 5,
+  "require_model_attempt": true,
   "decision_cache_ttl": 0,
   "decision_cache_delta": 0.05,
   "circuit_failure_threshold": 0,
@@ -112,8 +113,6 @@ $$
   "bandit": {"enabled": false},
   "calibration": {
     "quality_dial": "balanced",
-    "threshold": 0.8,
-    "max_escalations": 1,
     "cost_budget": null,
     "escalation_thresholds": {}
   },
@@ -130,9 +129,23 @@ $$
 }
 ```
 
-위 설정에서 `allow_selected_text`를 `true`로 바꾸고 `저비용 태깅 <route-input>택배가 언제 도착하나요?</route-input>`를 제출하면 Wiz가 `shipping`, `billing`, `other` 중 하나를 반환합니다. `sanitize_selected_text`를 함께 켜면 이메일·전화번호·경로·주소·연락처 등 맥락 PII만 유형 태그(`<EMAIL>`, `<PHONE>`, `<PATH>`, `<URL>`, `<ADDRESS>`, `<CONTACT>`)로 치환하고, 암호화 비밀·Luhn 카드·주민번호·숨은 유니코드(`Cf`/`Cc`/BiDi/VS/Tag)는 여전히 원천 차단합니다. `calibration` 블록(`threshold`, `min_margin`, 모델별 단조 보정 프로파일)과 `rerank_min_score` 기권 컷오프, 유한 의도 표지 전용 검증 캐시(`decision_cache_ttl`), 실패 서킷브레이커(`circuit_failure_threshold`), 프롬프트 비포함 로컬 원격계측(`telemetry`)도 선택적으로 켤 수 있습니다. 선택 구간을 포함한 `예/아니오`는 Noul, `명확도 점수`는 0–2점 루브릭을 사용합니다.
+### 매 제출 호출과 복구
 
-v0.5.0의 라우팅 개선은 모두 선택 설정으로 켭니다. `calibration.quality_dial`은 `cost`·`balanced`·`quality` 중 하나로, 임계값과 에스컬레이션 횟수를 함께 움직입니다(기본값 `balanced`는 v0.4.0과 동일). `calibration.escalation_thresholds`는 모델별 임계값, `max_escalations`는 한 제출당 강한 모델 호출 상한, `cost_budget`은 에스컬레이션을 멈추는 누적 예상 지출 상한입니다. `fallback_models`는 일시적 실패 시 시도할 판단 모델 순서(기본값은 Jev→Gemini, Gemini→Jev), `circuit_allowed_fails`는 서킷이 열리기까지 허용하는 연속 실패 횟수입니다. `cost_prices`는 모델별 100만 토큰당 입·출력 단가(`{"input": …, "output": …}`)로, 원격계측의 `cost_usd`를 계산합니다. 라우터는 가격표를 내장하지 않으므로 설정하지 않으면 비용을 보고하지 않습니다. `bandit.enabled`를 `true`로 바꾸면 첫 판단 모델을 Thompson 샘플링 밴딧이 고르고, 캐스케이드 합의 여부를 보상 신호로 씁니다. 어느 설정도 기본 라우팅을 바꾸지 않습니다.
+- 기본값 `require_model_attempt: true`는 새 제출마다 모델을 한 번 이상 시도합니다. 같은 제출 ID를 다시 받으면 중복 호출을 생략합니다. 첫 모델이 실패해도 대체 모델로 복구할 수 있으면 실패 이유와 실제 응답 모델을 함께 알립니다.
+- 이전처럼 캐시 적중이나 장애 대기 시간에 호출을 생략하려면 `require_model_attempt`를 `false`로 바꾸고 `decision_cache_ttl` 또는 `circuit_failure_threshold`를 양수로 설정하세요. 선택 원문은 판단 캐시에 저장하지 않습니다. v0.5의 판단 캐시는 재사용하지 않습니다.
+- `fallback_models`로 일시적 실패 시 대체 모델 순서를 정합니다. 기본적으로 Jev와 Gemini가 서로 대체합니다. 대체 응답을 같은 모델로 다시 검토하지 않습니다.
+
+### 판단 기준과 비용
+
+- `calibration.quality_dial`은 `cost`, `balanced`, `quality` 중 하나입니다. `threshold`와 `max_escalations`를 직접 지정하면 해당 값이 우선합니다. `escalation_thresholds`에서 모델별 기준도 정할 수 있습니다.
+- `cost_prices`는 모델 이름을 키로, 입력과 출력 각각 100만 토큰당 달러 단가를 `{"input": 1, "output": 3}`처럼 지정합니다. 예시는 가상 단가입니다. `telemetry`를 켜면 로컬에 사용량과 산출 가능한 비용을 기록합니다. `cost_incomplete`가 참이면 일부 비용을 확인할 수 없다는 뜻입니다.
+- `calibration.cost_budget`은 **추가 판단의 예상 비용**을 제한합니다. 첫 판단 비용에 같은 토큰 수를 다음 모델 단가로 계산한 값을 더합니다. 예산을 넘거나 단가·사용량을 모르면 추가 판단을 생략합니다. 첫 시도와 도구 검색은 이 제한 밖에 있고, 실제 토큰 수도 달라질 수 있습니다.
+
+### 태깅과 피드백
+
+위 분류표가 있으면 `저비용 태깅 배송 요청`에서 배송에 해당하는 의도 표지와 분류 기준을 Wiz에 보냅니다. 원문을 보내려면 `allow_selected_text`를 켜고 `저비용 태깅 <route-input>택배가 언제 도착하나요?</route-input>`처럼 지정합니다. `sanitize_selected_text`를 함께 켜면 감지한 이메일이나 전화번호 등을 유형 태그로 대체합니다. 비밀키·숨은 유니코드 등 차단 대상이 있으면 선택 원문을 보내지 않습니다.
+
+`bandit.enabled`를 켜면 첫 판단 모델을 Thompson 샘플링으로 고릅니다. 첫 판단을 직접 확인한 경우에만 `[feedback: …]`의 코드를 사용하세요. 저장소에서 `python -B -m decision_router.feedback RECEIPT correct` 또는 `python -B -m decision_router.feedback RECEIPT incorrect`를 실행합니다. 코드는 한 번만 쓰며 최대 30일, 최근 미처리 4,096건까지 유지합니다. 모델 간 합의나 검토 생략으로 자동 보상하지 않습니다.
 
 > [!TIP]
 > 카탈로그가 크면 체크아웃한 저장소에서 `python -B -m decision_router.index`를 실행해 벡터를 미리 준비하세요. 바뀐 정의만 전송합니다. 사전 준비를 생략하면 첫 검색에 이 작업의 비용과 지연이 포함됩니다.
@@ -151,7 +164,17 @@ python -B -m unittest discover -s tests -v
 python -B -m decision_router.evaluate
 ```
 
-오프라인 테스트와 평가 하네스는 공급자 요청·응답 형식, 외부 전송 범위·숨은 유니코드 차단, 부정어 처리, 하이브리드 BM25+RRF·리랭커 기권, 등단조 보정(ECE)·표면 난이도 대조군, 검증 캐시·서킷브레이커, 호스트 이벤트와 패키지 선언을 검사합니다. [GitHub Actions 실행 기록](https://github.com/Technoetic/agentic-vault-decision-router/actions/workflows/test.yml) · [v0.5.0 릴리스 노트](docs/releases/v0.5.0.md) · [참고 문헌](docs/references.md)
+| 검사 | 확인하는 내용 |
+|---|---|
+| `runtime` | 실제 라우터에 모의 응답을 넣는 13건. 부정 표현, 응답 불일치 시 양쪽 선택, 실패 복구를 포함합니다. |
+| `runtime_shortlist` | 기존 6개 예문의 임베딩 순위를 고정한 뒤 재정렬 직전 후보 위치를 확인합니다. 5건에는 등록 도구명이 들어 있습니다. |
+| `component_simulations` | 원문과 의도 표지의 BM25 비교, 미리 지정한 정오표를 이용한 승급 실험 등 개별 진단입니다. 실제 요청의 정확도는 여기서 추정할 수 없습니다. |
+
+설치된 CLI가 있으면 `python -B scripts/verify_hosts.py`로 [임시 프로필에서 설치와 훅을 확인](docs/installation.md#임시-프로필에서-설치-검증)합니다. GitHub Actions에서 **Run workflow**의 `verify_hosts`를 선택해 Ubuntu에서도 검사할 수 있습니다.
+
+**유료 API 검사**는 `python -B -m decision_router.evaluate --live`로 따로 실행합니다. 개인 설정과 저장 상태를 격리하고 고정된 공개 예문 8건에 최대 20회 요청합니다. 종료 코드 0은 측정 완료를 뜻하며, 기대 결과와 일치했는지는 `all_pass`와 각 문항의 `passed`로 확인합니다.
+
+[GitHub Actions 실행 기록](https://github.com/Technoetic/agentic-vault-decision-router/actions/workflows/test.yml) · [v0.6.0 릴리스 노트](docs/releases/v0.6.0.md) · [참고 문헌](docs/references.md)
 
 <details>
 <summary><strong>라우터 소스와 파일별 역할</strong></summary>
@@ -160,10 +183,12 @@ python -B -m decision_router.evaluate
 ```text
 decision_router/    ← 라우터 패키지 (Python 3.10+ 표준 라이브러리 전용)
 ├── __init__.py     ← 파이썬 패키지 선언
+├── bandit.py       ← 첫 모델 선택과 검증된 피드백 집계
 ├── cache.py        ← 검증형 결정 캐시, 서킷브레이커, 비민감 원격계측
 ├── calibration.py  ← 마진·엔트로피, PAVA 등단조 보정, 캐스케이드 합의 중재
 ├── catalog.py      ← 도구 카탈로그, TDWA·BM25+RRF 검색, float32 BLOB 캐시, 리랭커 기권
-├── evaluate.py     ← 오프라인 라우팅·보안·보정 평가 하네스 (eval/dataset.json)
+├── evaluate.py     ← 오프라인 회귀 검사와 선택적 실모델 평가
+├── feedback.py     ← 일회용 확인 코드로 첫 판단의 정오 기록
 ├── host.py         ← 호스트 이벤트와 중복 제출 처리
 ├── index.py        ← 도구 벡터 사전 생성 명령
 ├── inputs.py       ← NFKC/UTS #39 정규화, 부정어 가드, 3단 최소화·의도 표지 추출

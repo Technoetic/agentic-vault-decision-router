@@ -1,16 +1,203 @@
-"""Offline evaluation harness for intent/negation, privacy/Unicode, hybrid RRF, abstention, and UCCI/CAUC calibration."""
+"""Offline component simulations and route regressions. Only --live may contact BizRouter."""
 
+import argparse
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
-import sys
+import re
 import tempfile
 from unittest.mock import patch
 
-from . import cache, calibration, catalog, inputs
+from . import cache, calibration, catalog, inputs, providers, router
+from .providers import EMBED, GEMINI, JEV, RERANK, WIZ
 
 
 DEFAULT_DATASET = Path(__file__).resolve().parents[1] / "eval" / "dataset.json"
+MAX_LIVE_REQUESTS = 20
+
+
+@dataclass(frozen=True)
+class _Case:
+    id: str
+    prompt: str
+    descriptors: str
+    first: str
+    expected: str
+    preferred: str = ""
+
+
+# Fixed public inputs. The live path has no user prompt, dataset or config argument.
+_PUBLIC_CASES = (
+    _Case("draft-ko", "회의 공지문을 써 줘", "calendar or meetings, draft or rewrite", JEV, "write"),
+    _Case("code-en", "Implement a function and add tests", "code or tests", JEV, "code"),
+    _Case("no-review-ko", "정밀 검토 말고 공지문 초안을 작성해 줘", "draft or rewrite", JEV, "write"),
+    _Case("no-rerank-en", "Don't rerank the tools, just say hello", "greeting or conversation", JEV, "answer"),
+    _Case("review-en", "Precision review: implement a function", "code or tests", GEMINI, "code"),
+    _Case("tag-ko", "저비용 태깅 배송 요청", "shipping or delivery", WIZ, "shipping"),
+    _Case("calendar-ko", "내일 오전 회의 일정을 찾아 줘",
+          "calendar or meetings, find tools or information, morning, tomorrow", EMBED, "calendar.list"),
+    _Case("orders-en", "Look up pending purchase orders",
+          "find tools or information, orders or stock", EMBED, "orders.lookup"),
+)
+_OFFLINE_ONLY = (
+    _Case("no-tag-ko", "저비용 태깅 말고 그냥 안내문을 작성해줘", "draft or rewrite", JEV, "write"),
+    _Case("rerank-en", "Rerank calendar candidates for meetings",
+          "calendar or meetings, compare or rank candidates", RERANK, "calendar.list"),
+    _Case("prefer-first", "버그를 수정하고 테스트를 구현해 줘", "code or tests", JEV, "code", JEV),
+    _Case("prefer-review", "Draft a notice", "draft or rewrite", JEV, "write", GEMINI),
+    _Case("fallback", "Hello", "greeting or conversation", JEV, "answer"),
+)
+_SETTINGS = {
+    "labels": {"shipping": "Delivery status", "billing": "Billing or payment", "other": "Other topic"},
+    "catalog": [
+        {"name": "invoice.refund", "description": "Review billing and refunds."},
+        {"name": "orders.lookup", "description": "Check purchase orders and stock."},
+        {"name": "calendar.list", "description": "List calendar meetings by date."},
+        {"name": "vault-recall", "description": "Search vault notes and find evidence."},
+    ],
+}
+
+
+def _features(text):
+    # A small deterministic stand-in for embedding and reranking. Never use the gold label.
+    words = set(re.findall("[a-z]+", text.casefold()))
+    return [1] + [int(word in words) for word in
+                  ("calendar", "meetings", "orders", "stock", "vault", "notes", "billing", "refunds")]
+
+
+def _simulate(case_id, model, payload):
+    """Return wire-shaped synthetic responses, leaving validation and arbitration to the plugin."""
+    if model in (EMBED, RERANK):
+        rows = []
+        if model == EMBED:
+            for idx, text in enumerate(payload["input"]):
+                vector = _features(text)
+                rows.append({"index": idx, "embedding": vector + [0] * (providers.DIMENSIONS - len(vector))})
+        else:
+            query = _features(payload["query"])
+            for idx, doc in enumerate(payload["documents"]):
+                overlap = sum(a * b for a, b in zip(query, _features(doc))) - 1
+                rows.append({"index": idx, "relevance_score": min(1, overlap / 2)})
+        return {"model": model, "object": "list", "data": rows,
+                "usage": {"prompt_tokens": 10, "total_tokens": 10}}
+
+    if case_id == "fallback" and model == JEV:
+        raise providers.ProviderError("timeout")
+    qid, question = next(iter(payload["questions"].items()))
+    labels = question["criteria"]
+    state = payload["state"]
+    choice = next((name for hint, name in (("code or tests", "code"), ("draft or rewrite", "write"),
+                                           ("shipping or delivery", "shipping")) if hint in state), "answer")
+    confidence = 0.95
+    if case_id == "prefer-first":
+        choice, confidence = ("code", 0.79) if model == JEV else ("write", 0.51)
+    elif case_id == "prefer-review":
+        choice, confidence = ("code", 0.51) if model == JEV else ("write", 0.97)
+    answer = {"type": "choice", "choice": choice, "confidence": confidence,
+              "probabilities": {k: confidence if k == choice else (1 - confidence) / (len(labels) - 1)
+                                for k in labels}}
+    return {"model": model, "answers": {qid: answer}, "usage": {"input_tokens": 10, "output_tokens": 2}}
+
+
+def _advisory(message):
+    """Grade the host-visible recommendation, including conflicts favoring the first answer."""
+    if "as data: " in message:
+        rows, _ = json.JSONDecoder().raw_decode(message.split("as data: ", 1)[1])
+        names = {r["name"] for r in _SETTINGS["catalog"]}
+        return (rows[0]["name"] if rows and rows[0]["name"] in names else None), ""
+    first = re.search(r"\| (?:task|label): ([\w.-]+)", message)
+    conflict = re.search(r"\[conflict; prefer ([^\]]+)\]", message)
+    preferred = conflict[1] if conflict and conflict[1] in (JEV, GEMINI) else ""
+    if preferred == GEMINI:
+        first = re.search(re.escape(GEMINI) + r" review: ([\w.-]+)", message)
+    allowed = router.TASKS.keys() | _SETTINGS["labels"].keys()
+    return (first[1] if first and first[1] in allowed else None), preferred
+
+
+def _run_case(case, transport, remaining):
+    calls = []
+    errors = []
+    states = []
+    candidates = []
+    public_docs = set(catalog.entries(_SETTINGS).values())
+
+    def post(client, model, path, payload):
+        if len(calls) >= remaining:
+            errors.append("request_limit")
+            raise providers.ProviderError("invalid_input")
+        calls.append(model)
+        if model == EMBED:
+            if payload["input_type"] == "query":
+                states.extend(payload["input"])
+            elif not set(payload["input"]) <= public_docs:
+                raise providers.ProviderError("sensitive_input")
+        elif model == RERANK:
+            if not set(payload["documents"]) <= public_docs:
+                raise providers.ProviderError("sensitive_input")
+            states.append(payload["query"])
+            candidates.extend(json.loads(doc)["name"] for doc in payload["documents"])
+        else:
+            states.append(payload["state"])
+        expected_state = ("The request concerns " + case.descriptors + "." if case.first == WIZ
+                          else "Local intent descriptors: " + case.descriptors)
+        if any(state != expected_state for state in states):
+            errors.append("unexpected_input")
+            raise providers.ProviderError("sensitive_input")
+        try:
+            return transport(client, model, path, payload) if transport else _simulate(case.id, model, payload)
+        except providers.ProviderError as error:
+            errors.append(error.code)
+            raise
+
+    with patch.object(providers.Client, "_post", post):
+        outcome = router.route(case.prompt)
+    actual, preferred = _advisory(outcome.message)
+    correct_path = bool(states) and calls[:1] == [case.first]
+    if case.first == EMBED:
+        correct_path &= calls[-1:] == [RERANK] and case.expected in candidates
+        if transport is None:
+            correct_path &= candidates[:1] == [case.expected]
+    elif transport is None and not case.preferred and case.id != "fallback":
+        correct_path &= calls == [case.first]
+    if case.preferred:
+        correct_path &= calls == [JEV, GEMINI] and preferred == case.preferred
+    if case.id == "fallback":
+        correct_path &= (calls == [JEV, GEMINI] and outcome.message.startswith(GEMINI)
+                         and bool(outcome.notice) and errors == ["timeout"])
+    complete = not outcome.failed and actual is not None and "request_limit" not in errors
+    return {"id": case.id, "expected": case.expected, "actual": actual, "models": calls,
+            "candidate_rank": candidates.index(case.expected) + 1 if case.expected in candidates else None,
+            "preferred": preferred or None, "path_ok": correct_path, "completed": complete,
+            "error": errors[-1] if errors else ("route_failure" if not complete else None),
+            "passed": complete and correct_path and actual == case.expected}
+
+
+def run_runtime(*, live=False):
+    """Run the real router in private temporary state. Only the explicit live CLI uses real transport."""
+    if live and not os.environ.get("BIZROUTER_API_KEY"):
+        return {"mode": "live", "completed": False, "all_pass": False, "requests": 0,
+                "total": len(_PUBLIC_CASES), "passed": 0, "error": "missing_api_key", "cases": []}
+    cases = _PUBLIC_CASES if live else _PUBLIC_CASES + _OFFLINE_ONLY
+    results = []
+    requests = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp).absolute()
+        config = path / "public.json"
+        config.write_text(json.dumps(_SETTINGS), encoding="utf-8")
+        with patch.dict(os.environ, {"AVDR_CONFIG": str(config), "AVDR_STATE_DIR": str(path / "state")}):
+            for case in cases:
+                row = _run_case(case, providers.Client._post if live else None,
+                                MAX_LIVE_REQUESTS - requests if live else 10)
+                requests += len(row["models"])
+                results.append(row)
+                if live and (requests >= MAX_LIVE_REQUESTS or row["error"] in ("authentication", "rate_limit")):
+                    break
+    return {"mode": "live" if live else "offline_route_simulated_provider",
+            "total": len(cases), "passed": sum(row["passed"] for row in results),
+            "completed": len(results) == len(cases) and all(row["completed"] for row in results),
+            "all_pass": len(results) == len(cases) and all(row["passed"] for row in results),
+            "requests": requests, "cases": results}
 
 
 def _eval_intent_negation(cases: list[dict]) -> dict:
@@ -68,21 +255,62 @@ def _mrr_at_k(order: list[str], target: str, k: int = 3) -> float:
     return 0.0
 
 
+def _eval_runtime_shortlist(section: dict) -> dict:
+    """Replay the same dense order through the default router, before reranking."""
+    settings = {"catalog": section["catalog"]}
+    records = catalog.entries(settings)
+    ranks = []
+    for case in section["hybrid_cases"]:
+        candidates = []
+        # The query is [1, 0]. Increasing the second component decreases
+        # cosine similarity, exactly reproducing the fixture's dense order.
+        docs = [[1.0, case["dense_rank"].index(name)] for name in records]
+
+        def post(client, model, path, payload):
+            if model == RERANK:
+                candidates.extend(json.loads(doc)["name"] for doc in payload["documents"])
+            return _simulate("shortlist", model, payload)
+
+        with patch.object(catalog, "config", return_value=settings), \
+                patch.object(catalog, "document_vectors", return_value=docs), \
+                patch.object(providers.Client, "embed", return_value=[[1.0, 0.0]]), \
+                patch.object(providers.Client, "_post", post):
+            result = router.route(case["query"])
+        target = case["expected"]
+        ranks.append(candidates.index(target) + 1 if not result.failed and target in candidates else None)
+    hits = sum(rank is not None and rank <= 3 for rank in ranks)
+    return {
+        "scope": "Default routing with supplied dense ranks. Candidate positions before simulated reranking.",
+        "total": len(ranks), "hits_at_3": hits, "ranks": ranks,
+        "recall_at_3": round(hits / max(1, len(ranks)), 4),
+        "mrr_at_3": round(sum(1 / r for r in ranks if r and r <= 3) / max(1, len(ranks)), 4),
+        "all_pass": bool(ranks) and hits == len(ranks),
+    }
+
+
 def _eval_tool_retrieval(section: dict) -> dict:
     records, examples = catalog.entries_with_examples({"catalog": section["catalog"]})
     names = list(records.keys())
     dense_mrr = 0.0
     hybrid_mrr = 0.0
+    descriptor_mrr = 0.0
     dense_r3 = 0
     hybrid_r3 = 0
+    descriptor_r3 = 0
     for case in section["hybrid_cases"]:
         dense_order = case["dense_rank"]
         lex = catalog.bm25_scores(case["query"], records, examples=examples)
         hybrid_order = catalog.reciprocal_rank_fusion(dense_order, lex, rrf_k=60)
+        # Hold the synthetic dense ranks constant to isolate the change in lexical input.
+        state = inputs.prepare(case["query"]).state
+        descriptors = catalog.bm25_scores(state, records, examples=examples)
+        descriptor_order = catalog.reciprocal_rank_fusion(dense_order, descriptors, rrf_k=60)
         dense_mrr += _mrr_at_k(dense_order, case["expected"], 3)
         hybrid_mrr += _mrr_at_k(hybrid_order, case["expected"], 3)
+        descriptor_mrr += _mrr_at_k(descriptor_order, case["expected"], 3)
         dense_r3 += int(case["expected"] in dense_order[:3])
         hybrid_r3 += int(case["expected"] in hybrid_order[:3])
+        descriptor_r3 += int(case["expected"] in descriptor_order[:3])
     n_h = max(1, len(section["hybrid_cases"]))
 
     tp_abs = fp_abs = fn_abs = tn_abs = 0
@@ -110,6 +338,15 @@ def _eval_tool_retrieval(section: dict) -> dict:
         "hybrid_rrf_mrr_at_3": round(hybrid_mrr / n_h, 4),
         "dense_recall_at_3": round(dense_r3 / n_h, 4),
         "hybrid_rrf_recall_at_3": round(hybrid_r3 / n_h, 4),
+        "fixed_dense_query_diagnostic": {
+            "scope": "Same supplied dense ranks, only BM25 input varies. No routing, embedding or reranking.",
+            "total": len(section["hybrid_cases"]),
+            "queries_naming_expected": sum(c["expected"] in c["query"] for c in section["hybrid_cases"]),
+            "raw_query": {"hits_at_3": hybrid_r3, "recall_at_3": round(hybrid_r3 / n_h, 4),
+                          "mrr_at_3": round(hybrid_mrr / n_h, 4)},
+            "default_descriptors": {"hits_at_3": descriptor_r3, "recall_at_3": round(descriptor_r3 / n_h, 4),
+                                    "mrr_at_3": round(descriptor_mrr / n_h, 4)},
+        },
         "abstention_precision": round(prec, 4),
         "abstention_recall": round(rec, 4),
         "abstention_confusion": {"tp": tp_abs, "fp": fp_abs, "fn": fn_abs, "tn": tn_abs},
@@ -238,7 +475,9 @@ def run_evaluation(dataset_path: Path = DEFAULT_DATASET) -> dict:
     cal = _eval_calibration_cascade(data["calibration_cascade"])
     dial = _eval_quality_dial(data["calibration_cascade"])
     vcache = _eval_verified_cache()
-    all_pass = (
+    runtime = run_runtime()
+    shortlist = _eval_runtime_shortlist(data["tool_retrieval"])
+    simulation_pass = (
         intent["passed"] == intent["total"]
         and intent["negation_false_positives"] == 0
         and privacy["passed"] == privacy["total"]
@@ -255,7 +494,17 @@ def run_evaluation(dataset_path: Path = DEFAULT_DATASET) -> dict:
     )
     return {
         "schema_version": data["schema_version"],
-        "all_pass": all_pass,
+        "all_pass": simulation_pass and runtime["all_pass"] and shortlist["all_pass"],
+        "runtime": runtime,
+        "runtime_shortlist": shortlist,
+        "component_simulations": {
+            "all_pass": simulation_pass,
+            "scope": "Frozen v0.5.0 fixtures. No live model performance measurements.",
+            "tool_retrieval": "Supplied dense ranks and abstention scores. The gate uses raw queries. "
+                              "The descriptor comparison is diagnostic only.",
+            "calibration_cascade": "Supplied correctness flags. Escalations use strong_ok without conflict arbitration.",
+            "quality_dial": "Same synthetic calibration profile and flags. Runtime defaults omit the fitted profile.",
+        },
         "intent_negation": intent,
         "privacy_unicode": privacy,
         "tool_retrieval": tools,
@@ -265,10 +514,15 @@ def run_evaluation(dataset_path: Path = DEFAULT_DATASET) -> dict:
     }
 
 
-def main() -> int:
-    report = run_evaluation()
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--live", action="store_true",
+                        help="Send only the fixed public cases to BizRouter (up to 20 paid provider requests).")
+    args = parser.parse_args(argv)
+    report = run_runtime(live=True) if args.live else run_evaluation()
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0 if report["all_pass"] else 1
+    # Live label misses are observations. An incomplete measurement is an execution failure.
+    return 0 if report["completed" if args.live else "all_pass"] else 1
 
 
 if __name__ == "__main__":
