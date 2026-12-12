@@ -136,14 +136,14 @@ def _is_negated(text: str, start: int, end: int) -> bool:
     return False
 
 
+def requested(command: str, pattern: str) -> bool:
+    """Apply the same negation check to intent descriptors and routing controls."""
+    return any(not _is_negated(command, match.start(), match.end())
+               for match in re.finditer(pattern, command, re.I))
+
+
 def _match_signals(command: str) -> frozenset:
-    found = set()
-    for label, pattern in SIGNALS.items():
-        for match in re.finditer(pattern, command, re.I):
-            if not _is_negated(command, match.start(), match.end()):
-                found.add(label)
-                break
-    return frozenset(found)
+    return frozenset(label for label, pattern in SIGNALS.items() if requested(command, pattern))
 
 
 def sanitize_excerpt_text(text: str) -> tuple[str | None, bool]:

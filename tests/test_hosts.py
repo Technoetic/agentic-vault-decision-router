@@ -117,6 +117,41 @@ class HostHooks(unittest.TestCase):
             handle("agy", event, self.route)
         self.assertEqual(len(self.calls), 2)
 
+    def test_agy_reused_steps_after_idle_route_new_text_and_ignore_delayed_duplicates(self):
+        first = invocation(0, 1)
+        second = dict(first, lastUserInput="Other PRIVATE-PROMPT")
+        for event in (first, stop(False), second, stop(True), second, second, stop(True),
+                      first, second, invocation(1, 4)):
+            handle("agy", event, self.route)
+        self.assertEqual(self.calls, [first["lastUserInput"], second["lastUserInput"]])
+        self.assert_private_state()
+
+    def test_agy_new_adapter_id_after_missed_stop_survives_reused_steps(self):
+        for index, steps in enumerate((3, 3, 2, 4)):
+            event = dict(invocation(0, steps), submissionId=f"private-session-{index}")
+            self.assertTrue(handle("agy", event, self.route))
+            self.assertEqual(handle("agy", event, self.route), {})
+        self.assertEqual(len(self.calls), 4)
+        self.assert_private_state()
+
+    def test_agy_stable_adapter_id_identifies_an_identical_new_submission(self):
+        first = dict(invocation(0, 1), submissionId="private-session-first")
+        second = dict(first, submissionId="private-session-second")
+        for event in (first, second):
+            self.assertTrue(handle("agy", event, self.route))
+            handle("agy", stop(True), self.route)
+        for replay in (dict(first, initialNumSteps=8), dict(second, lastUserInput="edited redelivery")):
+            self.assertEqual(handle("agy", replay, self.route), {})
+        self.assertEqual(self.calls, [first["lastUserInput"]] * 2)
+        self.assert_private_state()
+
+    def test_agy_identical_no_id_idle_event_is_indistinguishable_from_redelivery(self):
+        event = invocation(0, 1)
+        handle("agy", event, self.route)
+        handle("agy", stop(True), self.route)
+        self.assertEqual(handle("agy", event, self.route), {})
+        self.assertEqual(len(self.calls), 1)
+
     def test_unrelated_events_ignore_tool_arguments(self):
         for host in ("claude", "codex", "agy"):
             payload = {"hook_event_name": "PostToolUse", "hookEventName": "PostToolUse",
@@ -148,6 +183,20 @@ class HostHooks(unittest.TestCase):
         result = handle("codex", submit("codex"), unexpected)
         self.assertTrue(result["systemMessage"])
         self.assertNotIn("KEY-FIXTURE", repr(result))
+
+    def test_recovered_router_notice_is_visible_and_keeps_the_successful_result(self):
+        def recovered(_prompt):
+            return SimpleNamespace(message="Recovered decision", failed=False, notice="Fallback used")
+        for host in ("claude", "codex", "agy"):
+            payload = invocation(0, 1) if host == "agy" else submit(host)
+            result = handle(host, payload, recovered)
+            if host == "agy":
+                text = result["injectSteps"][0]["systemMessage"]["systemMessage"]
+                self.assertIn("Fallback used", text)
+                self.assertIn("Recovered decision", text)
+            else:
+                self.assertIn("Fallback used", result["systemMessage"])
+                self.assertEqual(result["hookSpecificOutput"]["additionalContext"], "Recovered decision")
 
     def test_broken_state_still_attempts_submission_with_visible_warning(self):
         self.state.write_text("untouched", encoding="utf-8")

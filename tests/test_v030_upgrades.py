@@ -261,6 +261,7 @@ class KeepAliveAndResilienceTests(unittest.TestCase):
         self.config.write_text(json.dumps({
             "allow_selected_text": True,
             "sanitize_selected_text": True,
+            "require_model_attempt": False,  # Explicitly allow cached replies and cooldown.
             "decision_cache_ttl": 300,
             "decision_cache_delta": 0.05,
             "circuit_failure_threshold": 2,
@@ -379,6 +380,7 @@ class KeepAliveAndResilienceTests(unittest.TestCase):
 
     def test_corrupt_cache_row_ignored_and_cascade_disagreement_evicts_cached_entry(self):
         self.config.write_text(json.dumps({
+            "require_model_attempt": False,
             "decision_cache_ttl": 300,
             "decision_cache_delta": 0.05,
             "telemetry": True,

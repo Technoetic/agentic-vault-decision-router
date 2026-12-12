@@ -10,7 +10,9 @@
 python -c "import os; print('configured' if os.getenv('BIZROUTER_API_KEY', '').strip() else 'missing')"
 ```
 
-플러그인을 활성화하면 일반 프롬프트를 제출할 때마다 로컬에서 추출한 의도 표지로 외부 요청을 시도하며, BizRouter 요금이 발생할 수 있습니다. [모델 선택 및 전송 범위](../README.md)
+기본 설정에서는 호스트가 훅으로 전달한 새 일반 프롬프트마다 모델 호출을 시도합니다. 로컬에서 추출한 의도 표지가 전송되며 BizRouter 요금이 발생할 수 있습니다. [모델 선택 및 전송 범위](../README.md)
+
+v0.6.0의 기본값은 `"require_model_attempt": true`입니다. 기존 설정에 판단 캐시나 장애 대기 시간이 있어도 새 제출의 첫 호출을 생략하지 않습니다. 비용 절감을 위해 첫 호출을 건너뛰려면 사용자 설정 파일에서 `require_model_attempt`를 `false`로 지정하고 `decision_cache_ttl` 또는 `circuit_failure_threshold`를 양수로 지정하세요. 그러면 유효한 캐시가 있거나 연속 장애로 대기 중일 때 첫 요청이 생략될 수 있습니다.
 
 ## Claude Code
 
@@ -61,15 +63,35 @@ agy plugin validate --strict .
 agy plugin install .
 ```
 
-Antigravity는 설치 폴더를 기준으로 `./hook.py`를 실행합니다. 매 모델 호출 전에 `PreInvocation`이 발생합니다. 라우터는 첫 호출(`invocationNum=0`)에서 대화 식별자와 시작 단계 수의 조합을 예약하고, 도구 실행 뒤의 후속 호출은 건너뜁니다. 완전히 유휴 상태인 `Stop`을 받으면 턴을 닫습니다. 이 이벤트를 놓쳐도 새 첫 호출의 단계 수가 증가하면 다시 처리합니다. Antigravity에는 전용 제출 ID가 없어 압축 뒤 시작 단계 수가 이전 값과 겹치거나 다른 훅이 실행을 강제로 이어 가면 턴 판별이 달라질 수 있습니다. 제거 명령은 `agy plugin uninstall agentic-vault-decision-router`입니다. [Antigravity 플러그인 구성](https://antigravity.google/docs/build-plugins/) · [Antigravity 훅](https://antigravity.google/docs/hooks/)
+Antigravity는 설치 폴더를 기준으로 `./hook.py`를 실행합니다. 매 모델 호출 전에 `PreInvocation`이 발생합니다. 라우터는 첫 호출(`invocationNum=0`)을 처리하고 도구 실행 뒤의 후속 호출은 건너뜁니다. `Stop`의 `fullyIdle`이 참이면 턴을 닫습니다. 이 이벤트가 누락돼도 다음 첫 호출의 시작 단계 수가 증가하면 다시 처리합니다.
+
+v0.6.0부터 턴이 닫힌 후 같은 대화에서 시작 단계 수가 재사용돼도 새 문장이면 처리합니다. [Antigravity 훅](https://antigravity.google/docs/hooks/)의 기본 입력에는 전용 제출 ID가 없어 대화 식별자, 시작 단계 수, 입력 문장의 조합을 구분합니다. 로컬 SQLite에 키와 HMAC 지문을 보관하며 중복 확인용 기록은 30일이 지나면 다음 처리 때 정리합니다. 입력 원문은 이 기록에 저장하지 않습니다.
+
+**같은 대화에서 단계 수와 문장까지 똑같으면** 새 제출과 지연된 재전달을 구분할 수 없어 한 번만 처리합니다. 별도 어댑터가 제출마다 고유한 `submissionId` 문자열을 제공하면 대화 식별자와 해당 ID로 구분합니다. 같은 제출을 재전달할 때는 이 ID를 유지하세요.
+
+제거 명령은 `agy plugin uninstall agentic-vault-decision-router`입니다. [Antigravity 플러그인 구성](https://antigravity.google/docs/build-plugins/)
 
 ## 제출과 오류 처리
 
-Claude Code는 `prompt_id`, Codex는 `turn_id`를 세션 식별자와 함께 사용합니다. 같은 문장을 다시 제출하면 별도의 제출로 처리합니다. `prompt_id`가 없는 이전 Claude Code에서는 각 제출 훅을 개별 처리하므로 훅 재전달 시 요청이 반복될 수 있습니다. 실패하면 두 호스트에 한 줄 상태와 모델용 문맥을 반환합니다. Antigravity는 원래 작업을 계속하고 실패를 사용자에게 알려 달라는 시스템 메시지를 턴에 추가합니다.
+Claude Code는 `prompt_id`, Codex는 `turn_id`를 세션 식별자와 함께 사용합니다. 같은 문장을 다시 제출해도 새 ID가 있으면 별도 제출로 처리합니다. ID가 없거나 상태 저장에 실패하면 제출 훅마다 요청을 시도하므로 재전달 시 호출이 반복될 수 있습니다.
+
+첫 모델이 실패해 다른 모델로 복구한 경우에도 실패와 복구 사실을 호스트에 알리고 원래 작업을 계속합니다. Claude Code와 Codex에는 상태 메시지와 모델용 문맥을 반환합니다. Antigravity에는 사용자에게 알림을 전달해 달라는 시스템 메시지를 추가하므로 실제 문구는 호스트 응답에 따라 달라집니다.
 
 라우터가 `missing_api_key`를 알리면 위의 키 확인 명령을 호스트를 실행할 환경에서 다시 실행하고 새 세션을 여세요. 제출 처리와 요청 형식을 오프라인으로 검증하려면 이 저장소에서 `python -B -m unittest discover -s tests -v`를 실행합니다.
 
-v0.2.0은 Windows의 Claude Code 2.1.330, Codex CLI 0.150.1, Antigravity CLI 1.5.28에서 각각 임시 프로필에 설치하고 훅 등록을 확인했습니다. 설치된 훅에 키 없이 예제 제출 이벤트를 전달했을 때 세 호스트용 훅 모두 `missing_api_key`를 반환하고 종료 코드 0으로 끝났습니다.
+## 임시 프로필에서 설치 검증
+
+호스트 CLI가 설치된 환경에서 저장소 루트의 검증 스크립트를 실행합니다. 첫 명령은 세 호스트를 모두 검사합니다. 개별 호스트를 고르거나 실행 파일 경로를 지정할 수도 있습니다.
+
+```sh
+python -B scripts/verify_hosts.py
+python -B scripts/verify_hosts.py --host codex
+python -B scripts/verify_hosts.py --host agy --agy /path/to/antigravity
+```
+
+스크립트는 임시 홈에 복사한 패키지를 설치하고 호스트에 등록된 훅과 설치 파일을 확인한 뒤 제거합니다. 설치본의 `hook.py`에 키 없이 합성 이벤트를 직접 전달해 `missing_api_key`, 종료 코드 0, 중복 억제와 다음 제출 처리를 확인합니다. 실제 모델 대화는 시작하지 않으며 사용자의 훅 신뢰 설정도 변경하지 않습니다. Codex에서 `hook_trust`가 `untrusted`이면 실제 사용 전에 위의 `/hooks` 절차를 따르세요.
+
+GitHub Actions의 **Plugin tests**에서 **Run workflow**를 열어 `verify_hosts`를 선택하면 Ubuntu 임시 실행기에 지정 버전의 CLI를 내려받아 같은 검사를 실행합니다. 일반 푸시와 풀 리퀘스트에서는 모델 호출과 CLI 설치 없이 테스트와 평가를 실행합니다.
 
 ### v0.3.0 (`agentic-vault-prompt-router`)에서 업그레이드할 때
 

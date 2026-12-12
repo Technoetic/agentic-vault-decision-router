@@ -339,11 +339,15 @@ def estimate_cost(model: str, usage: dict | None, prices: dict | None) -> float 
     if (type(input_price) not in (int, float) or type(output_price) not in (int, float)
             or input_price < 0 or output_price < 0):
         return None
-    in_tokens = usage.get("input_tokens", usage.get("prompt_tokens", 0))
-    out_tokens = usage.get("output_tokens", usage.get("total_tokens", 0) - in_tokens)
+    if model in (EMBED, RERANK):
+        in_tokens, out_tokens = usage.get("total_tokens", usage.get("prompt_tokens")), 0
+    else:
+        in_tokens, out_tokens = usage.get("input_tokens"), usage.get("output_tokens")
     if type(in_tokens) is not int or type(out_tokens) is not int or in_tokens < 0 or out_tokens < 0:
         return None
-    return round((in_tokens * input_price + out_tokens * output_price) / 1_000_000, 6)
+    cost = (in_tokens * input_price + out_tokens * output_price) / 1_000_000
+    # Do not round a small charge to zero before a budget comparison.
+    return cost if math.isfinite(cost) else None
 
 
 def _usage(reply, *token_fields):
@@ -416,12 +420,15 @@ class Client:
         self.requested_model: str | None = None
         self.last_usage: dict | None = None
         self.total_usage: dict[str, int] = {}
+        self.usage_by_model: dict[str, dict[str, int]] = {}
         self._pool = _ConnPool() if keep_alive else None
 
     def _record_usage(self, usage: dict) -> None:
         self.last_usage = usage
+        per_model = self.usage_by_model.setdefault(self.last_model, {})
         for key, value in usage.items():
             self.total_usage[key] = self.total_usage.get(key, 0) + value
+            per_model[key] = per_model.get(key, 0) + value
 
     def close(self) -> None:
         if self._pool is not None:

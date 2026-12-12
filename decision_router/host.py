@@ -2,6 +2,7 @@
 
 from contextlib import closing
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -91,6 +92,15 @@ def _claim(db, key, now):
     return db.execute("INSERT OR IGNORE INTO submissions VALUES (?, ?)", (key, now)).rowcount == 1
 
 
+def _agy_receipt(db, conversation, steps, payload):
+    # Compaction can reuse a step count. Keep a local keyed fingerprint of the
+    # exact event, never its text. The writer transaction serializes key creation.
+    db.execute("CREATE TABLE IF NOT EXISTS agy_key (id INTEGER PRIMARY KEY, value BLOB NOT NULL)")
+    db.execute("INSERT OR IGNORE INTO agy_key VALUES (1, randomblob(32))")
+    key, = db.execute("SELECT value FROM agy_key WHERE id=1").fetchone()
+    return hmac.digest(key, _digest("agy", conversation, steps, payload["lastUserInput"]), "sha256")
+
+
 def _agy_reserve(db, payload, now):
     conversation = _identity(payload.get("conversationId"))
     session = _digest("agy", conversation)
@@ -109,12 +119,16 @@ def _agy_reserve(db, payload, now):
         db.execute("UPDATE agy SET last_steps=max(last_steps, ?), touched=? WHERE session=? AND active=1",
                    (steps, now, session))
         return False
-    row = db.execute("SELECT active, last_steps FROM agy WHERE session=?", (session,)).fetchone()
-    if row and row[0] and steps <= row[1]:
-        return False
-    # A fresh invocation zero with an advancing trajectory can recover a missed
-    # Stop. Keep its receipt across subsequent turns to reject delayed redelivery.
-    if not _claim(db, _digest("agy", conversation, steps), now):
+    # A stable bridge ID survives both a missed Stop and step compaction.
+    identity = payload.get("submissionId")
+    if isinstance(identity, str) and 0 < len(identity) <= 1024:
+        key = _digest("agy-submission", conversation, identity)
+    else:
+        row = db.execute("SELECT active, last_steps FROM agy WHERE session=?", (session,)).fetchone()
+        if row and row[0] and steps <= row[1]:
+            return False
+        key = _agy_receipt(db, conversation, steps, payload)
+    if not _claim(db, key, now):
         return False
     db.execute("INSERT OR REPLACE INTO agy(session,active,last_steps,touched) VALUES (?,1,?,?)",
                (session, steps, now))
@@ -176,6 +190,7 @@ def handle(host, payload, route):
         warning = "Decision router could not track this submission. A redelivery may repeat the call."
     try:
         outcome = route(prompt)
+        warning = " ".join(filter(None, (warning, getattr(outcome, "notice", ""))))
         return output(host, outcome.message, outcome.failed, warning)
     except Exception:
         # Exception text can contain the user's prompt or a provider credential.
