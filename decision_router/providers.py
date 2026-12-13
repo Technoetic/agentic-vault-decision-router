@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import contextvars
 import http.client
 import json
@@ -440,6 +441,20 @@ class Client:
     def __exit__(self, exc_type, exc, tb):
         self.close()
         return False
+
+    @contextmanager
+    def time_slice(self, seconds: float):
+        """Bound operations inside the block to `seconds` from now, never past the absolute deadline.
+
+        A timed-out exchange is cancelled like any other, and the outer deadline
+        is restored on exit so a later call still has the time that is left.
+        """
+        outer = self.deadline
+        self.deadline = min(outer, time.monotonic() + seconds)
+        try:
+            yield self
+        finally:
+            self.deadline = outer
 
     def _post(self, model, path, payload):
         self.requested_model = model

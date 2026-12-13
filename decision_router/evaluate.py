@@ -3,8 +3,10 @@
 import argparse
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
+import random
 import re
 import tempfile
 from unittest.mock import patch
@@ -15,6 +17,9 @@ from .providers import EMBED, GEMINI, JEV, RERANK, WIZ
 
 DEFAULT_DATASET = Path(__file__).resolve().parents[1] / "eval" / "dataset.json"
 MAX_LIVE_REQUESTS = 20
+# Fixed seeds keep every resampled figure identical from run to run.
+BOOTSTRAP_SEED = 20261213
+BOOTSTRAP_RESAMPLES = 1000
 
 
 @dataclass(frozen=True)
@@ -313,6 +318,18 @@ def _eval_tool_retrieval(section: dict) -> dict:
         descriptor_r3 += int(case["expected"] in descriptor_order[:3])
     n_h = max(1, len(section["hybrid_cases"]))
 
+    # Convex fusion needs dense scores, and the fixture supplies ranks only. Use
+    # the cosine the runtime shortlist replay assigns to the same ranks.
+    convex_mrr = 0.0
+    convex_r3 = 0
+    for case in section["hybrid_cases"]:
+        dense_order = case["dense_rank"]
+        cosine = {name: 1.0 / math.sqrt(1.0 + idx * idx) for idx, name in enumerate(dense_order)}
+        lex = catalog.bm25_scores(case["query"], records, examples=examples)
+        order = catalog.convex_fusion(dense_order, cosine, lex, alpha=0.5)
+        convex_mrr += _mrr_at_k(order, case["expected"], 3)
+        convex_r3 += int(case["expected"] in order[:3])
+
     tp_abs = fp_abs = fn_abs = tn_abs = 0
     for case in section["abstention_cases"]:
         scored = [(idx, sc) for idx, sc in case["scored"]]
@@ -346,6 +363,11 @@ def _eval_tool_retrieval(section: dict) -> dict:
                           "mrr_at_3": round(hybrid_mrr / n_h, 4)},
             "default_descriptors": {"hits_at_3": descriptor_r3, "recall_at_3": round(descriptor_r3 / n_h, 4),
                                     "mrr_at_3": round(descriptor_mrr / n_h, 4)},
+        },
+        "convex_fusion_diagnostic": {
+            "scope": "Same ranks with stand-in cosine scores, alpha 0.5. Not gated; six cases cannot rank the two fusions.",
+            "hits_at_3": convex_r3, "recall_at_3": round(convex_r3 / n_h, 4),
+            "mrr_at_3": round(convex_mrr / n_h, 4),
         },
         "abstention_precision": round(prec, 4),
         "abstention_recall": round(rec, 4),
@@ -385,6 +407,29 @@ def _eval_calibration_cascade(section: dict, threshold: float = 0.8) -> dict:
     # Expected accuracy of uniform random escalation at exact budget k
     rand_acc = weak_acc + (k / n) * (strong_acc - weak_acc)
 
+    # Resample test rows to show how far 24 rows can move each figure. The
+    # escalation rule and the fitted profile stay fixed; only the rows vary.
+    cal_set = set(cal_esc)
+    row_cal = [r["strong_ok"] if i in cal_set else r["weak_ok"] for i, r in enumerate(test)]
+    row_surf = [r["strong_ok"] if i in surf_esc else r["weak_ok"] for i, r in enumerate(test)]
+    row_rand = [r["weak_ok"] + (k / n) * (r["strong_ok"] - r["weak_ok"]) for r in test]
+    rng = random.Random(BOOTSTRAP_SEED)
+    acc_draws, surf_draws, rand_draws = [], [], []
+    for _ in range(BOOTSTRAP_RESAMPLES):
+        picks = [int(rng.random() * n) for _ in range(n)]
+        acc = math.fsum(row_cal[i] for i in picks) / n
+        acc_draws.append(acc)
+        surf_draws.append(acc - math.fsum(row_surf[i] for i in picks) / n)
+        rand_draws.append(acc - math.fsum(row_rand[i] for i in picks) / n)
+
+    def interval(draws):
+        ordered = sorted(draws)
+        low = ordered[int(0.025 * (len(ordered) - 1))]
+        high = ordered[int(math.ceil(0.975 * (len(ordered) - 1)))]
+        return [round(low, 4), round(high, 4)]
+
+    surf_ci, rand_ci = interval(surf_draws), interval(rand_draws)
+
     return {
         "validation_size": len(val),
         "test_size": n,
@@ -403,6 +448,15 @@ def _eval_calibration_cascade(section: dict, threshold: float = 0.8) -> dict:
         "random_control_acc_at_same_k": round(rand_acc, 4),
         "beats_surface_control": cal_acc > surf_acc,
         "beats_random_control": cal_acc > rand_acc,
+        "bootstrap": {
+            "scope": "Percentile intervals over resampled test rows. Reported, not gated.",
+            "resamples": BOOTSTRAP_RESAMPLES, "seed": BOOTSTRAP_SEED,
+            "calibrated_cascade_acc_ci95": interval(acc_draws),
+            "gain_over_surface_control_ci95": surf_ci,
+            "gain_over_random_control_ci95": rand_ci,
+            "gain_over_surface_control_excludes_zero": surf_ci[0] > 0.0,
+            "gain_over_random_control_excludes_zero": rand_ci[0] > 0.0,
+        },
     }
 
 
@@ -467,6 +521,83 @@ def _eval_verified_cache() -> dict:
             }
 
 
+def _eval_certified_threshold(params: dict, section: dict) -> dict:
+    """Certified acceptance threshold: the fixture result and a coverage check of the procedure.
+
+    The fixture is far too small for a bound, and the report says so instead of
+    naming a threshold. The simulation draws labelled samples from a population
+    whose true error rate at each threshold is known, and counts how often the
+    procedure returns a threshold whose true error rate exceeds alpha. That
+    share must stay within delta. The first invalid threshold sits just above
+    alpha, which is the hardest case for the procedure.
+    """
+    alpha, delta = params["alpha"], params["delta"]
+    profile = calibration.fit_isotonic([(row["raw_conf"], row["weak_ok"]) for row in section["validation"]])
+    fixture_pairs = [(calibration.calibrate_score(row["raw_conf"], profile), bool(row["weak_ok"]))
+                     for row in section["test"]]
+    fixture = calibration.certify_threshold(fixture_pairs, alpha=alpha, delta=delta)
+
+    levels = params["simulation"]["levels"]
+    grid = tuple(level["score"] for level in levels)
+    true_risk = {}
+    for idx, level in enumerate(levels):
+        accepted = levels[:idx + 1]
+        true_risk[level["score"]] = math.fsum(1.0 - row["accuracy"] for row in accepted) / len(accepted)
+    rng = random.Random(params["simulation"]["seed"])
+    trials = params["simulation"]["trials"]
+    size = params["simulation"]["sample_size"]
+    violations = certified = 0
+    coverage = 0.0
+    for _ in range(trials):
+        pairs = []
+        for _ in range(size):
+            level = levels[int(rng.random() * len(levels))]
+            pairs.append((level["score"], rng.random() < level["accuracy"]))
+        result = calibration.certify_threshold(pairs, alpha=alpha, delta=delta, grid=grid)
+        if result["certified"]:
+            certified += 1
+            coverage += result["coverage"]
+            violations += true_risk[result["threshold"]] > alpha
+    rate = violations / trials
+    return {
+        "alpha": alpha, "delta": delta,
+        "fixture": {key: fixture[key] for key in
+                    ("certified", "threshold", "samples", "stopped_at", "stopped_with", "reason")},
+        "simulation": {
+            "scope": "Synthetic population with known error rates. Checks the procedure, not any model.",
+            "trials": trials, "sample_size": size,
+            "valid_thresholds": [score for score in grid if true_risk[score] <= alpha],
+            "true_error_rate_by_threshold": {str(score): round(true_risk[score], 4) for score in grid},
+            "certified_trials": certified,
+            "mean_coverage_when_certified": round(coverage / certified, 4) if certified else None,
+            "violations": violations, "violation_rate": round(rate, 4),
+            "within_delta": rate <= delta,
+        },
+    }
+
+
+def _eval_description_lint(section: dict, catalogs: list) -> dict:
+    """Regression fixtures for the description lint. Not a benchmark of real attacks."""
+    benign = list(section["benign"])
+    for entries in catalogs:
+        benign.extend(item["description"] for item in entries)
+    false_flags = [text for text in benign if catalog.lint_description(text)]
+    missed = []
+    for case in section["manipulated"]:
+        kinds = catalog.lint_description(case["text"])
+        if not set(case["expect"]) <= set(kinds):
+            missed.append({"id": case["id"], "got": list(kinds)})
+    return {
+        "scope": "Hand-written wording in the style ToolTweak and ToolHijacker describe. "
+                 "Optimized or paraphrased attacks are out of scope and can pass.",
+        "benign_total": len(benign), "benign_flagged": len(false_flags),
+        "manipulated_total": len(section["manipulated"]),
+        "manipulated_flagged": len(section["manipulated"]) - len(missed),
+        "missed": missed,
+        "all_pass": not false_flags and not missed,
+    }
+
+
 def run_evaluation(dataset_path: Path = DEFAULT_DATASET) -> dict:
     data = json.loads(Path(dataset_path).read_text(encoding="utf-8"))
     intent = _eval_intent_negation(data["intent_negation"])
@@ -475,6 +606,9 @@ def run_evaluation(dataset_path: Path = DEFAULT_DATASET) -> dict:
     cal = _eval_calibration_cascade(data["calibration_cascade"])
     dial = _eval_quality_dial(data["calibration_cascade"])
     vcache = _eval_verified_cache()
+    certified = _eval_certified_threshold(data["certified_threshold"], data["calibration_cascade"])
+    lint = _eval_description_lint(
+        data["description_lint"], [catalog.BUILTIN, _SETTINGS["catalog"], data["tool_retrieval"]["catalog"]])
     runtime = run_runtime()
     shortlist = _eval_runtime_shortlist(data["tool_retrieval"])
     simulation_pass = (
@@ -491,6 +625,8 @@ def run_evaluation(dataset_path: Path = DEFAULT_DATASET) -> dict:
         and dial["escalations_monotone"]
         and vcache["cache_hit_ok"]
         and vcache["evicted_on_budget_breach"]
+        and certified["simulation"]["within_delta"]
+        and lint["all_pass"]
     )
     return {
         "schema_version": data["schema_version"],
@@ -499,11 +635,15 @@ def run_evaluation(dataset_path: Path = DEFAULT_DATASET) -> dict:
         "runtime_shortlist": shortlist,
         "component_simulations": {
             "all_pass": simulation_pass,
-            "scope": "Frozen v0.5.0 fixtures. No live model performance measurements.",
+            "scope": "Frozen fixtures (v0.5.0 sets plus v0.7.0 lint and certification sets). "
+                     "No live model performance measurements.",
             "tool_retrieval": "Supplied dense ranks and abstention scores. The gate uses raw queries. "
                               "The descriptor comparison is diagnostic only.",
             "calibration_cascade": "Supplied correctness flags. Escalations use strong_ok without conflict arbitration.",
             "quality_dial": "Same synthetic calibration profile and flags. Runtime defaults omit the fitted profile.",
+            "certified_threshold": "The fixture is too small to certify anything. The gate is the coverage "
+                                   "simulation on a synthetic population.",
+            "description_lint": "Hand-written regression wording. No claim about real attack detection rates.",
         },
         "intent_negation": intent,
         "privacy_unicode": privacy,
@@ -511,14 +651,22 @@ def run_evaluation(dataset_path: Path = DEFAULT_DATASET) -> dict:
         "calibration_cascade": cal,
         "quality_dial": dial,
         "verified_cache": vcache,
+        "certified_threshold": certified,
+        "description_lint": lint,
     }
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--live", action="store_true",
-                        help="Send only the fixed public cases to BizRouter (up to 20 paid provider requests).")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--live", action="store_true",
+                      help="Send only the fixed public cases to BizRouter (up to 20 paid provider requests).")
+    mode.add_argument("--telemetry", choices=("script", "route", "model", "quality_dial", "threshold_source"),
+                      help="Summarize this machine's opt-in telemetry by one field. Sends nothing.")
     args = parser.parse_args(argv)
+    if args.telemetry:
+        print(json.dumps(cache.telemetry_summary(args.telemetry), ensure_ascii=False, indent=2))
+        return 0
     report = run_runtime(live=True) if args.live else run_evaluation()
     print(json.dumps(report, ensure_ascii=False, indent=2))
     # Live label misses are observations. An incomplete measurement is an execution failure.

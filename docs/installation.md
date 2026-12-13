@@ -14,6 +14,8 @@ python -c "import os; print('configured' if os.getenv('BIZROUTER_API_KEY', '').s
 
 v0.6.0의 기본값은 `"require_model_attempt": true`입니다. 기존 설정에 판단 캐시나 장애 대기 시간이 있어도 새 제출의 첫 호출을 생략하지 않습니다. 비용 절감을 위해 첫 호출을 건너뛰려면 사용자 설정 파일에서 `require_model_attempt`를 `false`로 지정하고 `decision_cache_ttl` 또는 `circuit_failure_threshold`를 양수로 지정하세요. 그러면 유효한 캐시가 있거나 연속 장애로 대기 중일 때 첫 요청이 생략될 수 있습니다.
 
+v0.7.0에서 추가한 설정(`first_attempt_seconds`, `fusion`, `tool_provenance`, `catalog_lint`, `bandit.discount`, 카탈로그 `body`)은 지정하지 않으면 v0.6.0과 같게 동작합니다. [설정별 동작](../README.md#선택-설정)
+
 ## Claude Code
 
 ```sh

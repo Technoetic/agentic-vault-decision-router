@@ -1,4 +1,5 @@
-"""Post-hoc isotonic calibration (UCCI), unified cascade reliability (CAUC), and agreement arbitration."""
+"""Post-hoc isotonic calibration (UCCI), unified cascade reliability (CAUC), agreement arbitration,
+and finite-sample certification of an acceptance threshold."""
 
 from dataclasses import dataclass, field
 import math
@@ -7,6 +8,11 @@ import math
 DEFAULT_THRESHOLD = 0.8
 MAX_BINS = 64
 MAX_ESCALATIONS = 4
+# Certification inputs are local labelled samples. Both limits bound hook-free CLI work.
+MAX_CERTIFY_PAIRS = 20000
+MAX_CERTIFY_GRID = 200
+# The sequence must be fixed before any label is seen: 0.99, 0.98, ..., 0.50.
+DEFAULT_CERTIFY_GRID = tuple(round(0.99 - 0.01 * step, 2) for step in range(50))
 
 # Hybrid LLM quality dial (arXiv:2404.14618): a named cost/quality posture that moves
 # the escalation threshold and the cascade budget together. "balanced" preserves
@@ -245,6 +251,15 @@ def threshold_for(model: str, cal: CalibrationConfig) -> float:
     return cal.escalation_thresholds.get(model, cal.threshold)
 
 
+def threshold_source(model: str, cal: CalibrationConfig) -> str:
+    """Name where the applied threshold came from, so a result can carry it with the value."""
+    if model in cal.escalation_thresholds:
+        return "per_model"
+    if cal.threshold != QUALITY_DIALS[cal.quality_dial]["threshold"]:
+        return "explicit"
+    return "dial:" + cal.quality_dial
+
+
 def should_escalate(answer: dict, *, model: str, cal: CalibrationConfig,
                     spent: float = 0.0, next_cost: float = 0.0) -> bool:
     """Return True when reliability falls below threshold or margin falls below min_margin.
@@ -320,3 +335,110 @@ def arbitrate_cascade(first: dict, second: dict, *, first_model: str, second_mod
         "meta_verified": verified,
         "preferred": preferred,
     }
+
+
+def binomial_cdf(k: int, n: int, p: float) -> float:
+    """P(Bin(n, p) <= k), summed in log space so a large n cannot overflow."""
+    if k < 0:
+        return 0.0
+    if k >= n or p <= 0.0:
+        return 1.0
+    if p >= 1.0:
+        return 0.0
+    log_p = math.log(p)
+    log_q = math.log1p(-p)
+    log_n = math.lgamma(n + 1)
+    terms = [log_n - math.lgamma(i + 1) - math.lgamma(n - i + 1) + i * log_p + (n - i) * log_q
+             for i in range(k + 1)]
+    peak = max(terms)
+    return min(1.0, math.exp(peak) * math.fsum(math.exp(term - peak) for term in terms))
+
+
+def binomial_upper_bound(errors: int, n: int, delta: float) -> float:
+    """Exact one-sided (1 - delta) upper confidence bound on a binomial error rate."""
+    if n <= 0 or errors >= n:
+        return 1.0
+    low, high = errors / n, 1.0
+    for _ in range(60):
+        mid = (low + high) / 2.0
+        if binomial_cdf(errors, n, mid) >= delta:
+            low = mid
+        else:
+            high = mid
+    return high
+
+
+def _certify_inputs(pairs, alpha, delta, grid):
+    if type(alpha) not in (int, float) or not 0.0 < alpha < 1.0:
+        raise ValueError("alpha must be in (0, 1)")
+    # delta < 0.5 keeps the early stop below exact: at or above n*alpha errors
+    # the binomial tail is at least one half, so the test cannot pass.
+    if type(delta) not in (int, float) or not 0.0 < delta < 0.5:
+        raise ValueError("delta must be in (0, 0.5)")
+    sequence = DEFAULT_CERTIFY_GRID if grid is None else tuple(grid)
+    if not 1 <= len(sequence) <= MAX_CERTIFY_GRID:
+        raise ValueError("invalid certification grid")
+    previous = math.inf
+    for value in sequence:
+        if type(value) not in (int, float) or not 0.0 < value <= 1.0 or value >= previous:
+            raise ValueError("certification grid must be strictly descending in (0, 1]")
+        previous = value
+    rows = []
+    for row in pairs:
+        if not isinstance(row, (list, tuple)) or len(row) != 2:
+            raise ValueError("certification pairs must be (score, correct)")
+        score, correct = row
+        if type(score) not in (int, float) or not math.isfinite(score) or not 0.0 <= score <= 1.0:
+            raise ValueError("certification scores must be in [0, 1]")
+        if type(correct) is not bool and (type(correct) is not int or correct not in (0, 1)):
+            raise ValueError("certification labels must be true/false or 1/0")
+        rows.append((float(score), bool(correct)))
+        if len(rows) > MAX_CERTIFY_PAIRS:
+            raise ValueError("too many certification pairs")
+    return float(alpha), float(delta), sequence, rows
+
+
+def certify_threshold(pairs, *, alpha: float, delta: float, grid=None) -> dict:
+    """Choose an acceptance threshold whose error rate among accepted answers is bounded.
+
+    Follows the selective-evaluation procedure of Trust or Escalate
+    (arXiv:2407.18370): fixed-sequence testing from the highest threshold down,
+    each step passing only when the exact binomial upper bound on the error rate
+    of the answers scored at or above it stays within `alpha`. The first failing
+    step stops the walk, and the last passing threshold is returned.
+
+    `pairs` are (score, correct) for the first model, where `score` is the same
+    number the router compares with its threshold (calibrated when a profile is
+    configured). The statement "P(wrong | score >= threshold) <= alpha" then
+    holds with probability at least 1 - delta over the draw of the sample, and
+    only for inputs drawn like that sample. The grid must be chosen before the
+    labels are looked at. A heuristic threshold does not control the error among
+    accepted answers by itself, and an empirical selection rule can miss its
+    population target (arXiv:2611.21384), which is why nothing is certified when
+    the sample is too small for the bound.
+    """
+    alpha, delta, sequence, rows = _certify_inputs(pairs, alpha, delta, grid)
+    rows.sort(key=lambda row: row[0], reverse=True)
+    result = {
+        "certified": False, "threshold": None, "alpha": alpha, "delta": delta,
+        "samples": len(rows), "accepted": 0, "errors": 0, "coverage": 0.0,
+        "upper_bound": None, "tested": 0, "stopped_at": None, "stopped_with": None, "reason": None,
+    }
+    taken = errors = 0
+    for step in sequence:
+        while taken < len(rows) and rows[taken][0] >= step:
+            errors += not rows[taken][1]
+            taken += 1
+        result["tested"] += 1
+        passed = taken > 0 and errors < taken * alpha and binomial_cdf(errors, taken, alpha) <= delta
+        if not passed:
+            result["stopped_at"] = step
+            result["stopped_with"] = {"accepted": taken, "errors": errors}
+            if not result["certified"]:
+                result["reason"] = "no_samples_at_grid_top" if taken == 0 else "bound_above_alpha_at_grid_top"
+            break
+        result.update(certified=True, threshold=step, accepted=taken, errors=errors)
+    if result["certified"]:
+        result["coverage"] = round(result["accepted"] / len(rows), 4)
+        result["upper_bound"] = round(binomial_upper_bound(result["errors"], result["accepted"], delta), 6)
+    return result

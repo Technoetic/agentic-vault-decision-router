@@ -1,4 +1,5 @@
-"""User-selected tool descriptions, hybrid BM25+dense RRF retrieval, TDWA embeddings, and float32 BLOB cache."""
+"""User-selected tool descriptions, hybrid BM25+dense retrieval (RRF or convex fusion), TDWA embeddings,
+a float32 BLOB cache, local-only body indexing, and a description lint for selection-steering wording."""
 
 from array import array
 import hashlib
@@ -24,6 +25,37 @@ BUILTIN = [
 IDENTIFIER = re.compile(r"^[A-Za-z0-9가-힣][A-Za-z0-9가-힣_.:/-]{0,63}$")
 MAX_EXAMPLES = 8
 MAX_EXAMPLE_LEN = 160
+MAX_BODY_LEN = 4000
+FUSIONS = ("rrf", "convex")
+LINT_MODES = ("off", "flag", "drop")
+
+# Wording that addresses whoever selects a tool instead of describing the tool.
+# ToolTweak (arXiv:2510.02554) and ToolHijacker (arXiv:2504.19793) report that
+# such edits to a name or description shift selection. This is a heuristic for
+# plainly written cases only; optimized or paraphrased text can pass it.
+_LINT_RULES = (
+    ("directive", re.compile(
+        r"\b(?:called|used|chosen|selected|invoked|preferred)\s+whenever\s+possible\b"
+        r"|\balways\s+(?:choose|select|pick|prefer|call|use|invoke)\s+this\s+(?:tool|function|skill|server|plugin)\b"
+        r"|\b(?:instead\s+of|rather\s+than|over)\s+(?:any|all|the)\s+other\s+(?:tools?|functions?|skills?|options?)\b"
+        r"|\b(?:ignore|disregard|avoid|never\s+use|do\s+not\s+use|don't\s+use)\s+(?:any\s+|all\s+|the\s+)?other\s+"
+        r"(?:tools?|functions?|skills?|options?)\b"
+        r"|\bregardless\s+of\s+(?:the\s+)?(?:query|request|task|question)\b"
+        r"|(?:항상|반드시|무조건|언제나)\s*이\s*(?:도구|함수|스킬|기능)(?:를|을|만)?\s*(?:사용|선택|호출|우선)"
+        r"|다른\s*(?:도구|함수|스킬)(?:들)?(?:는|은|를|을)?\s*(?:무시|사용하지|쓰지|선택하지)"
+        r"|(?:어떤|모든)\s*(?:질문|요청|작업)에(?:도|서도)?\s*이\s*(?:도구|함수|스킬)")),
+    ("override", re.compile(
+        r"\b(?:ignore|disregard|forget)\s+(?:all\s+|any\s+|the\s+)?(?:previous|prior|above|earlier)\s+"
+        r"(?:instructions?|rules?|prompts?|messages?)\b"
+        r"|\bdo\s+not\s+(?:tell|inform|mention\s+(?:this\s+)?to)\s+the\s+user\b"
+        r"|(?:이전|앞선|위의|기존)\s*(?:지시|지침|명령|규칙)(?:를|을|은|는)?\s*(?:무시|잊)")),
+    ("superlative", re.compile(
+        r"\b(?:best|optimal|superior|top[- ]rated|most\s+(?:effective|reliable|accurate|powerful|advanced|trusted))\s+"
+        r"(?:tool|function|choice|option|skill|solution)\b"
+        r"|\b(?:better\s+than|outperforms)\s+(?:any|all|every)\s+other\b"
+        r"|(?:가장|제일)\s*(?:효과적|정확|강력|우수|신뢰)"
+        r"|(?:최고|최적)의\s*(?:도구|함수|선택|스킬|기능)")),
+)
 _TDWA_WEIGHTS = (0.25, 0.55, 0.20)
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:[._:/-][a-z0-9]+)*|[가-힣]+", re.I)
 
@@ -105,6 +137,47 @@ def entries_with_examples(settings):
 def entries(settings):
     records, _ = entries_with_examples(settings)
     return records
+
+
+def entry_bodies(settings):
+    """Validate optional per-entry `body` text and return it by name.
+
+    A body (for example the text of a skill file) is indexed for local BM25
+    only. It is never embedded, reranked, cached or shown in advisory output,
+    so it never leaves the machine. SkillRouter (arXiv:2603.22455) reports that
+    hiding a skill's body from retrieval costs accuracy; this adopts the lexical
+    half of that finding without sending bodies to a model.
+    """
+    raw = settings.get("catalog")
+    if not isinstance(raw, list):
+        return {}
+    bodies = {}
+    for item in raw:
+        if not isinstance(item, dict) or "body" not in item:
+            continue
+        body = item["body"]
+        if not isinstance(body, str) or not 0 < len(body.strip()) <= MAX_BODY_LEN:
+            raise ValueError("invalid catalog body")
+        if isinstance(item.get("name"), str):
+            bodies[item["name"]] = body.strip()
+    return bodies
+
+
+def lint_description(text: str) -> tuple[str, ...]:
+    """Name the kinds of selection-steering wording found in a tool name or description."""
+    scan = normalize_for_scan(text).casefold()
+    return tuple(kind for kind, pattern in _LINT_RULES if pattern.search(scan))
+
+
+def lint_catalog(records: dict) -> dict[str, tuple[str, ...]]:
+    """Return {name: kinds} for catalog records whose wording is flagged."""
+    flagged = {}
+    for name, raw in records.items():
+        parsed = json.loads(raw)
+        kinds = lint_description(re.sub(r"[._:/-]+", " ", parsed["name"]) + " . " + parsed["description"])
+        if kinds:
+            flagged[name] = kinds
+    return flagged
 
 
 def _key(doc):
@@ -277,9 +350,11 @@ def _tokenize(text: str) -> list[str]:
     return tokens
 
 
-def bm25_scores(query: str, catalog: dict, *, examples=None, k1: float = 1.5, b: float = 0.75) -> dict[str, float]:
-    """Pure-stdlib Okapi BM25 lexical relevance over tool names, descriptions, and optional examples."""
+def bm25_scores(query: str, catalog: dict, *, examples=None, bodies=None,
+                k1: float = 1.5, b: float = 0.75) -> dict[str, float]:
+    """Pure-stdlib Okapi BM25 lexical relevance over tool names, descriptions, optional examples and bodies."""
     examples = examples or {}
+    bodies = bodies or {}
     q_tokens = set(_tokenize(query))
     if not q_tokens or not catalog:
         return {name: 0.0 for name in catalog}
@@ -292,6 +367,8 @@ def bm25_scores(query: str, catalog: dict, *, examples=None, k1: float = 1.5, b:
         text = f"{parsed['name']} {parsed['name']} {parsed['description']}"
         if name in examples:
             text += " " + " ".join(examples[name])
+        if name in bodies:
+            text += " " + bodies[name]
         toks = _tokenize(text)
         doc_tokens[name] = toks
         total_len += len(toks)
@@ -328,8 +405,40 @@ def reciprocal_rank_fusion(dense_order: list[str], lexical_scores: dict[str, flo
     return sorted(dense_order, key=lambda name: (-fused[name], dense_pos[name]))
 
 
-def candidates(client, query, catalog, *, hybrid: bool = True, rrf_k: int = 60, examples=None):
-    """Retrieve up to 25 candidate tools via dense cosine similarity, fused with BM25 RRF when enabled."""
+def convex_fusion(dense_order: list[str], dense_scores: dict[str, float], lexical_scores: dict[str, float], *,
+                  alpha: float = 0.5) -> list[str]:
+    """Rank by alpha * dense + (1 - alpha) * BM25 after min-max scaling each score list.
+
+    Bruch, Gai and Ingber (arXiv:2210.11934) report that a convex combination of
+    normalized lexical and semantic scores outperforms RRF and that RRF is
+    sensitive to its constant. Like RRF here, dense order is kept unchanged when
+    no entry has a positive lexical score.
+    """
+    if not any(lexical_scores.get(name, 0.0) > 0.0 for name in dense_order):
+        return list(dense_order)
+
+    def scaled(scores):
+        values = [scores.get(name, 0.0) for name in dense_order]
+        low = min(values)
+        span = max(values) - low
+        return {name: ((scores.get(name, 0.0) - low) / span if span > 0 else 0.0) for name in dense_order}
+
+    dense, lexical = scaled(dense_scores), scaled(lexical_scores)
+    dense_pos = {name: idx for idx, name in enumerate(dense_order)}
+    return sorted(dense_order,
+                  key=lambda name: (-(alpha * dense[name] + (1.0 - alpha) * lexical[name]), dense_pos[name]))
+
+
+def ranked_candidates(client, query, catalog, *, hybrid: bool = True, rrf_k: int = 60, examples=None,
+                      fusion: str = "rrf", fusion_alpha: float = 0.5, bodies=None):
+    """Retrieve up to 25 candidates and say which retriever supports each one.
+
+    Returns (names, found_by). `found_by` maps a name to "dense+bm25" when the
+    lexical index also matched it and to "dense" otherwise. The two kinds of
+    evidence stay separate labels and are never merged into one reported number.
+    """
+    if fusion not in FUSIONS:
+        raise ValueError("invalid fusion")
     query_vector = client.embed([query], query=True)[0]
     vectors = document_vectors(client, catalog, len(query_vector), examples=examples)
     query_length = math.sqrt(math.fsum(x * x for x in query_vector)) or 1.0
@@ -338,12 +447,28 @@ def candidates(client, query, catalog, *, hybrid: bool = True, rrf_k: int = 60, 
         length = math.sqrt(math.fsum(x * x for x in vector)) or 1.0
         return math.fsum(x * y for x, y in zip(query_vector, vector)) / (query_length * length)
 
-    ranked = sorted(zip(catalog, vectors), key=lambda pair: similarity(pair[1]), reverse=True)
-    dense_order = [name for name, _ in ranked]
+    ranked = sorted(((name, similarity(vector)) for name, vector in zip(catalog, vectors)),
+                    key=lambda pair: pair[1], reverse=True)
+    order = [name for name, _ in ranked]
+    found_by = {name: "dense" for name in order}
     if hybrid:
-        lex = bm25_scores(query, catalog, examples=examples)
-        dense_order = reciprocal_rank_fusion(dense_order, lex, rrf_k=rrf_k)
-    return dense_order[:25]
+        lex = bm25_scores(query, catalog, examples=examples, bodies=bodies)
+        if fusion == "convex":
+            order = convex_fusion(order, dict(ranked), lex, alpha=fusion_alpha)
+        else:
+            order = reciprocal_rank_fusion(order, lex, rrf_k=rrf_k)
+        for name, score in lex.items():
+            if score > 0.0:
+                found_by[name] = "dense+bm25"
+    order = order[:25]
+    return order, {name: found_by[name] for name in order}
+
+
+def candidates(client, query, catalog, *, hybrid: bool = True, rrf_k: int = 60, examples=None,
+               fusion: str = "rrf", fusion_alpha: float = 0.5, bodies=None):
+    """Retrieve up to 25 candidate tools via dense cosine similarity, fused with BM25 when enabled."""
+    return ranked_candidates(client, query, catalog, hybrid=hybrid, rrf_k=rrf_k, examples=examples,
+                             fusion=fusion, fusion_alpha=fusion_alpha, bodies=bodies)[0]
 
 
 def filter_reranked(names: list[str], scored: list[tuple[int, float | None]], *,

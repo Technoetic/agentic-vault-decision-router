@@ -18,6 +18,7 @@ TELEMETRY_ALLOWLIST = frozenset({
     "escalated", "agreed", "abstained", "cache_hit", "circuit_open", "failed", "error_code",
     "cost_usd", "bandit_arm", "fallback", "meta_verified", "quality_dial",
     "budget_stop", "cost_incomplete", "fallback_error", "requested_model",
+    "threshold", "threshold_source", "script", "lint_flagged",
 })
 
 
@@ -240,3 +241,41 @@ def record_telemetry(event: dict) -> None:
                 fp.write(line)
     except (OSError, ValueError, TypeError):
         pass
+
+
+def telemetry_summary(group_by: str = "script") -> dict:
+    """Group local telemetry rows and report how often each group escalated, fell back or failed.
+
+    Reads only the local telemetry.jsonl this plugin wrote. Meant for checking
+    whether one confidence threshold escalates some groups (for example Hangul
+    versus Latin prompts) much more often than others.
+    """
+    if group_by not in ("script", "route", "model", "quality_dial", "threshold_source"):
+        raise ValueError("invalid group_by")
+    groups: dict[str, dict[str, int]] = {}
+    rows = 0
+    try:
+        path = state_db_path("telemetry.jsonl")
+        text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    except (OSError, ValueError):
+        text = ""
+    for line in text.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        rows += 1
+        key = event.get(group_by)
+        key = key if isinstance(key, str) and key else "unknown"
+        bucket = groups.setdefault(key, {"total": 0, "decisions": 0, "escalated": 0,
+                                         "fallback": 0, "abstained": 0, "failed": 0})
+        bucket["total"] += 1
+        bucket["decisions"] += event.get("route") in ("decision", "decision_to_tool")
+        for field in ("escalated", "fallback", "abstained", "failed"):
+            bucket[field] += event.get(field) is True
+    for bucket in groups.values():
+        bucket["escalation_rate"] = (round(bucket["escalated"] / bucket["decisions"], 4)
+                                     if bucket["decisions"] else None)
+    return {"group_by": group_by, "rows": rows, "groups": dict(sorted(groups.items()))}
