@@ -16,6 +16,8 @@ v0.6.0의 기본값은 `"require_model_attempt": true`입니다. 기존 설정�
 
 v0.7.0에서 추가한 설정(`first_attempt_seconds`, `fusion`, `tool_provenance`, `catalog_lint`, `bandit.discount`, 카탈로그 `body`)은 지정하지 않으면 v0.6.0과 같게 동작합니다. [설정별 동작](../README.md#선택-설정)
 
+v0.8.0은 훅과 설치 파일, 라우팅 동작을 바꾸지 않았습니다. 바뀐 것은 재평가 기준을 계산하는 `certify` 명령의 출력과 저장소 검증 절차입니다. [v0.8.0 릴리스 노트](releases/v0.8.0.md)
+
 ## Claude Code
 
 ```sh

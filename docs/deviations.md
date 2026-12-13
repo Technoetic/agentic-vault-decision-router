@@ -1,0 +1,214 @@
+# Deviations from cited sources
+
+[`docs/references.md`](references.md) says which papers, standards and projects this plugin adopted something from. This document says, source by source, **where the code differs from what the source describes**. A reader who knows a cited paper should not assume the plugin does what the paper does: in most rows only one idea was taken, and it was changed to fit a six-second hook that uses the Python standard library only.
+
+Every row of `references.md` whose role starts with "Adopted" or "Partial adoption" has an entry here, under a heading that carries the same link. `tests/test_v080_upgrades.py` (`DeviationDocTests`) fails when a row has no entry or an entry has no row. Rows with another role ("design background", "threat model", "caveat", "evaluation reference") implement nothing from their source, so there is nothing to compare.
+
+## How this document was produced, and how far to trust it
+
+- **The repository side** of each entry was written from the code at v0.8.0, read line by line. Where a statement about the code is covered by a test, the entry names it.
+- **The source side** of each entry was read through an automated page-fetch tool that answers questions about a page with a small language model. Those answers are summaries. No sentence below is a quotation, and no entry was checked against the source by a person. An entry can therefore misdescribe its source. Treat the source side as a reading aid and read the paper before relying on it.
+- Two pages did not open through that tool: the ACM page for the Reciprocal Rank Fusion paper and the Unicode page for UTS #39. Their entries rest on the widely known content of those sources and are marked.
+- Of arXiv:2612.11578, only the abstract was read. The verification practices were taken from the accompanying repository's own documents.
+
+Each entry uses three labels:
+
+- **Same**: the part of the source's method that the code follows.
+- **Differs**: the code does something else in the place where the source does this.
+- **Not implemented**: part of the source's method that has no counterpart in the code.
+
+## 1. Certified escalation threshold
+
+### [Trust or Escalate: LLM Judges with Provable Guarantees for Human Agreement (arXiv:2407.18370)](https://arxiv.org/abs/2407.18370)
+
+This is the only place where the plugin prints a statistical statement, so it gets the longest entry.
+
+**The statement.** If the first judgment is kept whenever its strength is at least the certified threshold, the error rate among kept judgments is at most `alpha`. The procedure that produced the threshold gives a true statement of this kind with probability at least `1 - delta` over the draw of the labelled records.
+
+**Same**
+
+- Thresholds are tested in a fixed order from the highest step down, and testing stops at the first step that fails (fixed-sequence testing). No correction for multiple tests is applied, because the order is fixed and nothing below a failing step is examined.
+- Each step is tested with the exact binomial distribution of the number of errors among the kept judgments.
+- The certified threshold is the lowest step reached with every higher step passing.
+
+**Differs**
+
+| Point | Source (as read) | This repository |
+|---|---|---|
+| Form of the test | Computes an upper confidence bound on the error rate at each threshold and accepts while the bound is at most `alpha`. | Tests `P(Bin(kept, alpha) <= errors) <= delta` directly. The two forms can disagree only when the tail equals `delta` exactly; the checker counts equality as a pass. |
+| Threshold set | A set of confidence thresholds scanned downward. | A finite grid fixed before the labels are read: 0.99 down to 0.50 in steps of 0.01 by default, at most 200 steps. The tool cannot see when the grid was chosen. |
+| Confidence signal | "Simulated Annotators": several prompts with different in-context examples, averaged. | The strength the model reports for its own answer (`max(p, 1 - p)` or `confidence`), after the isotonic profile when one is configured. |
+| What is judged | Agreement of an LLM judge with human annotation. | Correctness of the first routing judgment, as labelled by the user. |
+| Cascade | Each judge has its own threshold, calibrated on the cases earlier judges abstained on, with `delta` divided among the judges. | One threshold per run of the command, for one model's first judgment. Nothing divides `delta`. Running the command for several models and applying every result gives a weaker joint statement than each result alone. |
+| Low confidence | The last judge abstains. | A judgment below the threshold goes to another model for re-evaluation. The final answer is returned even when its strength is low. |
+| Arithmetic | Not examined. | A floating-point search (`calibration.certify_threshold`) proposes a threshold. An exact integer checker (`decision_router/spec.py`) then decides, and a result the checker rejects is reported as not certified. `alpha` and `delta` are read as plain decimal strings, so `0.1` means one tenth. |
+| Limits | Not examined. | At most 20,000 records, `delta` below one half, `alpha` and `delta` at most 40 characters. With no errors at all, at least 22 kept judgments are needed at `alpha = delta = 0.1`. |
+
+**Not implemented**
+
+- Simulated Annotators, per-judge calibration and abstention.
+- Any claim that the threshold is the lowest one that could be certified. The checker confirms that a stated threshold is valid for the records. A more cautious threshold from the same grid also passes.
+- Judgments whose re-evaluation was skipped because of `cost_budget` are outside the statement.
+
+**What the statement rests on**
+
+The Lean project this practice was taken from sorts its trust base into three parts. The same sorting applies here.
+
+| Part | Contents |
+|---|---|
+| **Trusted.** If one of these is wrong, the statement can be wrong and nothing in this repository will notice. | `decision_router/spec.py`, which is the whole definition of "certified". Python's integer and `fractions.Fraction` arithmetic. The paper's argument that the binomial test gives the stated guarantee, which is not re-derived here. The labels being right. The records being an independent sample of the inputs the threshold will later be applied to. The grid having been fixed before the labels were read. `decision_router/gate.py` and SHA-256, for what the gate reports. |
+| **Checked.** A failure here is reported. | Every result of the search, by the exact checker (`certify.checked`). A certificate from elsewhere, by `python -B -m decision_router.certify pairs.json --check certificate.json`. The bytes of the three locked files, against `SPEC_LOCK.sha256`. What the specification imports and which modules it loads, by `python -B -m decision_router.gate`. The checker's arithmetic against the textbook sum on every small case, in `tests/test_spec_sanity.py`. The 300-trial simulation in `decision_router.evaluate`, counted after the checker. |
+| **Not trusted.** These may be wrong without affecting the statement. | The floating-point search and `binomial_cdf`. Any certificate file. Comments and docstrings outside `spec.py`. |
+
+The lock is a review aid, not a seal. Anyone who can edit `spec.py` can also write a new lock. What the lock gives is that a change to the definition cannot pass unnoticed: the tests fail until the lock is rewritten, and the rewritten lock shows up as its own line in the diff.
+
+## 2. Verification practices
+
+### [google-research/symmetric-q-stability-lean (Apache-2.0)](https://github.com/google-research/symmetric-q-stability-lean)
+
+The repository accompanies [arXiv:2612.11578](https://arxiv.org/abs/2612.11578), a Lean 4 proof about Boolean functions. Its mathematics has no bearing on routing. Four working practices were taken from it.
+
+| Practice | Source | This repository |
+|---|---|---|
+| Locked specification | The statements to be proved live in specification files that import only the standard library, and a digest file pins their bytes. | `decision_router/spec.py` imports only `fractions.Fraction`. `SPEC_LOCK.sha256` pins it, the gate and the sanity tests. |
+| Checker apart from data | Numerical certificates are produced by programs outside the proof and accepted only by a small checker, with a theorem that the checker is sound. | The threshold is produced by a floating-point search and accepted only by the exact checker. **There is no soundness theorem.** The checker is short, has no branch on floating-point values, and is compared with the textbook sum in tests. |
+| Deviations document | Lists where the formal proof differs from the manuscript. | This document. It compares code with cited sources, and its source side comes from summarised reading. |
+| Two gates | A text scan with comments and strings removed, and a second gate over what the proof kernel reports the theorems depend on. The second is the authoritative one. | A scan of the syntax tree of `spec.py` (imports, forbidden names, calls to `float`, true division, fractional literals), and a second gate that starts a clean interpreter, imports the specification, runs three sample certificates and lists the modules that were loaded. |
+
+**Differs**
+
+- Nothing here is proved. A Lean kernel checks every step of a proof. Here a test compares outputs on finitely many cases.
+- The second gate sees what importing the specification and running three certificates loads. It is not a dependency analysis of every path through the code. The syntax scan covers the rest: an `import` anywhere in the file is reported, including inside a function.
+- The Python interpreter and its standard library are in the trust base. Lean's kernel is far smaller.
+
+**Not implemented**: Lean, Mathlib, the paper's mathematics, and the exact rational and interval cross-checks of its certificates.
+
+## 3. Calibration, cascading and model selection
+
+### [UCCI: Calibrated Uncertainty for Cost-Optimal LLM Cascade Routing (arXiv:2605.18796)](https://arxiv.org/abs/2605.18796)
+
+- **Same**: isotonic regression maps a raw confidence to a calibrated one, and a top-1 minus top-2 margin is used as an uncertainty signal.
+- **Differs**: the source computes the margin from token-level probabilities, averaged over the tokens of an answer. `calibration.margin` uses the label probabilities the judgment API returns for one answer, and is `None` when the answer has no distribution. `fit_isotonic` pools tied scores first and merges bins down to at most 64.
+- **Not implemented**: choosing the threshold by minimising cost under an accuracy constraint on a validation set. Thresholds here come from a named dial, a user setting, or the certification command.
+
+### [Calibration-Aware Uncertainty Cascades for Efficient Heterogeneous Model Collaboration (arXiv:2609.11446)](https://arxiv.org/abs/2609.11446)
+
+- **Same**: each model's confidence is calibrated separately after the fact, so that two models can be compared on one scale, and a small model's answer is kept when its calibrated confidence reaches a threshold.
+- **Differs**: the source calibrates with temperature scaling. `calibration.reliability` uses a per-model isotonic profile supplied in the settings, and returns the raw strength when no profile is configured. The source sets the threshold from the large model's accuracy on calibration data. Here the threshold is a setting.
+- **Not implemented**: fusing the two models' outputs with confidence-weighted logits. `arbitrate_cascade` reports agreement or names a preferred answer and leaves the decision to the host.
+
+### [Agreement-Based Cascading for Efficient Inference (arXiv:2407.02348)](https://arxiv.org/abs/2407.02348)
+
+- **Same**: agreement between models is treated as evidence that an answer can be relied on, with no training.
+- **Differs**: in the source, agreement within an ensemble of models at the same tier **decides** whether to defer to the next tier. Here escalation is decided by the confidence threshold. Agreement is computed afterwards between the first answer and the re-evaluation, and appears in the output as `[agreed]` or `[conflict; prefer X]`. It also feeds the decision cache's error ledger.
+- **Not implemented**: same-tier ensembles and a voting threshold.
+
+### [FrugalGPT: How to Use Large Language Models While Reducing Cost and Improving Performance (arXiv:2305.05176)](https://arxiv.org/abs/2305.05176)
+
+- **Same**: a cheaper model answers first, and a more expensive one is called only when a score for the first answer is below a threshold.
+- **Differs**: the source trains a scoring model and optimises the model order and thresholds under an average cost budget. Here the score is the model's own strength, the order and thresholds are settings, and `cost_budget` is a hard cap on one submission's projected spend that refuses the extra call.
+- **Not implemented**: the learned scorer, the optimiser, prompt adaptation and LLM approximation.
+
+### [MetaLLM: Let the Language Models (Meta-LLM) Choose (arXiv:2407.10834)](https://arxiv.org/abs/2407.10834)
+
+- **Same**: choosing which model to call is treated as a multi-armed bandit that trades accuracy against cost.
+- **Differs**: the source uses a contextual linear bandit over sentence embeddings of the query, with a reward of accuracy minus a cost term computed from ground-truth labels. `bandit.Bandit` has no context: it runs Thompson sampling over one Beta distribution per model. A reward is applied only when the user confirms or rejects a first judgment with a one-time receipt code. `bandit_reward`, an agreement-based reward from v0.5, remains in the module and is not used for learning.
+- **Not implemented**: query embeddings and the linear model.
+
+### [AutoMix: Automatically Mixing Language Models (arXiv:2310.12963)](https://arxiv.org/abs/2310.12963)
+
+- **Same**: a first signal about an answer is treated as noisy and is checked a second time before it is relied on.
+- **Differs**: the source asks the small model to verify its own answer several times with a few-shot prompt, then passes that estimate to a meta-verifier (a threshold or a POMDP) that decides routing. Here no verification call is made. `meta_score` is a fixed formula, reliability plus a quarter of the margin minus a quarter of the normalised entropy. It is used only after an escalation whose two answers disagree, to name a preferred answer and to say whether the gap is at least 0.1.
+- **Not implemented**: self-verification prompts and the POMDP meta-verifier.
+
+### [Hybrid LLM: Cost-Efficient and Quality-Aware Query Routing (arXiv:2404.14618)](https://arxiv.org/abs/2404.14618)
+
+- **Same**: one setting moves the balance between cost and quality at run time.
+- **Differs**: the source trains a router that predicts, before any model is called, whether the small model's answer would be good enough, and tunes a threshold on that prediction. `QUALITY_DIALS` is three named presets (`cost`, `balanced`, `quality`) that set the escalation threshold and the number of allowed escalations together. The decision is made after the first model has answered.
+- **Not implemented**: the trained router.
+
+### [ParetoBandit: Budget-Paced Adaptive Routing for Non-Stationary LLM Serving (arXiv:2604.00136)](https://arxiv.org/abs/2604.00136)
+
+- **Same**: older feedback is forgotten geometrically so that recent results count for more.
+- **Differs**: the source forgets on the statistics of a contextual linear bandit, for the arm that was pulled, with an exponent that counts the requests since that arm was last updated. Here the statistics are Beta counts, and every arm's counts are multiplied by `discount` each time a reward is applied. `discount` is limited to 0.5 through 1, and 1 keeps the earlier behaviour.
+- **Not implemented**: the budget pacer and the contextual model.
+
+## 4. Tool retrieval, reranking and abstention
+
+### [Reciprocal Rank Fusion outperforms Condorcet and individual Rank Learning Methods (doi:10.1145/1571941.1572114)](https://doi.org/10.1145/1571941.1572114)
+
+The source page did not open; this entry rests on the commonly cited formula, a sum of `1 / (k + rank)` over the rankings with `k = 60`.
+
+- **Same**: `reciprocal_rank_fusion` uses that formula with `k = 60` by default (`rrf_k`).
+- **Differs**: only entries with a positive BM25 score get a lexical rank. An entry with no lexical match receives its embedding-rank term alone. When no entry has a lexical match, the embedding order is returned unchanged. Ties are broken by embedding position.
+
+### [Towards Trustworthy Reranking: A Simple yet Effective Abstention Mechanism (arXiv:2402.12997)](https://arxiv.org/abs/2402.12997)
+
+- **Same**: reranker scores are used to decide not to answer, without access to the model's internals.
+- **Differs**: the source makes one decision per query, abstain or return the list, from statistics of the score list or from a regression fitted on labelled reference queries. `filter_reranked` drops individual candidates below `rerank_min_score`, abstains when none remain, and can prune candidates far below the best one (`rerank_min_gap_ratio`). Both settings are off by default.
+- **Not implemented**: the reference-based regression.
+
+### [ScaleMCP: Dynamic and Auto-Synchronizing Model Context Protocol Tools for LLM Agents (arXiv:2505.06416)](https://arxiv.org/abs/2505.06416)
+
+- **Same**: a tool's vector is a weighted average of vectors for separate parts of its document.
+- **Differs**: the source's parts are name, description, parameters and synthetic questions, with several weightings tried and none recommended. Here the parts are name (0.25), description (0.55) and user-written examples (0.20). Each part is normalised before weighting and the sum is normalised again.
+- **Not implemented**: parameter text, generated questions, and automatic synchronisation with MCP servers.
+
+### [Search Engines Never Say No: How Frozen Agents React When the Retrieval Tool Refuses (arXiv:2610.05348)](https://arxiv.org/abs/2610.05348)
+
+- **Same**: when retrieval finds nothing suitable, the agent is told so in words, with an instruction not to invent a tool call.
+- **Differs**: the source measures how agents react to different refusal wordings and placements, and finds that placement matters by model. The router emits one fixed sentence in the hook output. Its effect on the three supported hosts has not been measured here.
+
+### [An Analysis of Fusion Functions for Hybrid Retrieval (arXiv:2210.11934)](https://arxiv.org/abs/2210.11934)
+
+- **Same**: an opt-in convex combination of a normalised semantic score and a normalised lexical score.
+- **Differs**: the source normalises with theoretical bounds of each scoring function and tunes the weight on in-domain validation data. `convex_fusion` uses the plain minimum and maximum over the current candidate list, and `fusion_alpha` defaults to 0.5 without tuning. Rank fusion stays the default, although the source reports the convex combination as the stronger of the two.
+
+### [SkillRouter: Skill Routing for LLM Agents at Scale (arXiv:2603.22455)](https://arxiv.org/abs/2603.22455)
+
+- **Same**: the full body of an entry is treated as useful retrieval evidence, beyond its name and description.
+- **Differs**: the source uses the body in both the embedding and the reranking stage, with a retriever and a reranker fine-tuned for it. Here an entry's `body` feeds the local BM25 index only. It is never sent to the embedding or reranking API and never shown to the host.
+
+## 5. Caching, privacy and input handling
+
+### [vCache: Verified Semantic Prompt Caching (arXiv:2502.03771)](https://arxiv.org/abs/2502.03771)
+
+- **Same**: a cached answer is reused only while its observed error stays within a bound `delta`.
+- **Differs**: the source is a semantic cache. It matches by embedding similarity, fits a correctness model per cached entry, and explores with a probability derived from confidence bounds to keep a stated guarantee. The decision cache here is exact-match: the key is a SHA-256 hash over the model, the request state, the questions and the calibration tag. The bound is the plain ratio `errors / verified` per entry, with no confidence interval and no guarantee. Feedback comes from whether a later re-evaluation agreed with the cached answer.
+- **Not implemented**: similarity matching, the per-entry model and exploration.
+
+### [Semantic Caches for LLM Web Services Leave Their Error Budget Unspent (arXiv:2611.02498)](https://arxiv.org/abs/2611.02498)
+
+- **Same**: realised errors are counted against a budget rather than assumed.
+- **Differs**: the source keeps a ledger that compares realised errors with the budget accrued so far and tightens the reuse threshold when the budget is overspent. As read, it does not describe deleting entries. Here the ledger is per entry, and an entry is deleted when its error ratio exceeds `delta`. That deletion rule is this repository's own.
+- **Not implemented**: budget accrual over time and threshold adjustment.
+
+### [Minim: Privacy-Aware Minimal View for Agents via Trusted Local Sanitization (arXiv:2606.13949)](https://arxiv.org/abs/2606.13949)
+
+- **Same**: content is reduced on the local machine before anything is sent out, with three outcomes: keep, replace with a placeholder, or withhold.
+- **Differs**: the source scores each element with a learned model for sensitivity and for how much the task needs it, and decides from the two scores. Here the decision is made by fixed patterns with no notion of task need: a secret pattern or a card number blocks the selected text, known contact patterns are replaced with type placeholders when `sanitize_selected_text` is on, and everything else is kept. A pattern cannot find sensitive content it was not written for.
+- **Not implemented**: the learned scorer and task-conditioned necessity.
+
+### [Unicode Technical Standard #39: Unicode Security Mechanisms](https://www.unicode.org/reports/tr39/)
+
+The source page did not open; this entry rests on the standard's widely known structure.
+
+- **Same**: text is checked for characters that are invisible or that change how neighbouring text is displayed, before any pattern is applied.
+- **Differs**: the standard's own mechanisms are identifier profiles, confusable detection with skeletons, restriction levels and mixed-script detection. NFKC is defined by Unicode Standard Annex #15, not by this standard. `inputs.py` applies NFKC and then rejects or strips a fixed list of ranges (format and control characters, bidirectional overrides, variation selectors, tag characters, Hangul fillers).
+- **Not implemented**: confusable skeletons, restriction levels and mixed-script detection. `script_class` groups telemetry by script and is not a security check.
+
+### [Defending Against Indirect Prompt Injection Attacks With Spotlighting (arXiv:2403.14720)](https://arxiv.org/abs/2403.14720)
+
+- **Same**: untrusted text is marked off from instructions, and the model is told to treat it as data.
+- **Differs**: of the source's three variants, only delimiting has a counterpart, and the source calls it the weakest because an attacker who knows the delimiter can include it. The router adds a step the source does not describe: selected text that contains anything resembling the `<route-input>` delimiter is rejected and the request falls back to intent tokens.
+- **Not implemented**: datamarking and encoding.
+
+## 6. Open-source patterns
+
+### [BerriAI/litellm (MIT)](https://github.com/BerriAI/litellm)
+
+Only the project's README was read, and it does not name the settings below. The pattern was taken from the project as generally known, with no code copied and no dependency.
+
+- **Same**: a transient failure moves to another model, repeated failures open a cooldown window, and cost is estimated per call from token usage.
+- **Differs**: the fallback table has three fixed entries and at most one fallback per model unless `fallback_models` is set. `circuit_allowed_fails` opens the circuit after that many consecutive transient failures plus one. No price table is bundled, so cost is reported only when the user supplies `cost_prices`.
+- **Not implemented**: load balancing across deployments, provider adapters, and spend tracking per key or team.
