@@ -11,7 +11,7 @@ import re
 import tempfile
 from unittest.mock import patch
 
-from . import cache, calibration, catalog, inputs, providers, router
+from . import cache, calibration, catalog, certify, inputs, providers, router
 from .providers import EMBED, GEMINI, JEV, RERANK, WIZ
 
 
@@ -546,7 +546,7 @@ def _eval_certified_threshold(params: dict, section: dict) -> dict:
     rng = random.Random(params["simulation"]["seed"])
     trials = params["simulation"]["trials"]
     size = params["simulation"]["sample_size"]
-    violations = certified = 0
+    violations = certified = searched = rejected = 0
     coverage = 0.0
     for _ in range(trials):
         pairs = []
@@ -554,6 +554,10 @@ def _eval_certified_threshold(params: dict, section: dict) -> dict:
             level = levels[int(rng.random() * len(levels))]
             pairs.append((level["score"], rng.random() < level["accuracy"]))
         result = calibration.certify_threshold(pairs, alpha=alpha, delta=delta, grid=grid)
+        searched += result["certified"]
+        # The search is not trusted. Only what the exact checker accepts counts as certified.
+        result = certify.checked(result, pairs, grid)
+        rejected += result["checker"]["verdict"] == "rejected"
         if result["certified"]:
             certified += 1
             coverage += result["coverage"]
@@ -572,6 +576,11 @@ def _eval_certified_threshold(params: dict, section: dict) -> dict:
             "mean_coverage_when_certified": round(coverage / certified, 4) if certified else None,
             "violations": violations, "violation_rate": round(rate, 4),
             "within_delta": rate <= delta,
+            "exact_checker": {
+                "scope": "Every threshold the floating-point search certified was checked again against "
+                         "the same rows with the integer arithmetic of decision_router/spec.py.",
+                "search_certified": searched, "accepted": certified, "rejected": rejected,
+            },
         },
     }
 
@@ -626,6 +635,7 @@ def run_evaluation(dataset_path: Path = DEFAULT_DATASET) -> dict:
         and vcache["cache_hit_ok"]
         and vcache["evicted_on_budget_breach"]
         and certified["simulation"]["within_delta"]
+        and certified["simulation"]["exact_checker"]["rejected"] == 0
         and lint["all_pass"]
     )
     return {
@@ -635,14 +645,15 @@ def run_evaluation(dataset_path: Path = DEFAULT_DATASET) -> dict:
         "runtime_shortlist": shortlist,
         "component_simulations": {
             "all_pass": simulation_pass,
-            "scope": "Frozen fixtures (v0.5.0 sets plus v0.7.0 lint and certification sets). "
+            "scope": "Frozen fixtures (v0.5.0 sets plus v0.7.0 lint and certification sets; v0.8.0 adds "
+                     "the exact checker to the certification simulation). "
                      "No live model performance measurements.",
             "tool_retrieval": "Supplied dense ranks and abstention scores. The gate uses raw queries. "
                               "The descriptor comparison is diagnostic only.",
             "calibration_cascade": "Supplied correctness flags. Escalations use strong_ok without conflict arbitration.",
             "quality_dial": "Same synthetic calibration profile and flags. Runtime defaults omit the fitted profile.",
             "certified_threshold": "The fixture is too small to certify anything. The gate is the coverage "
-                                   "simulation on a synthetic population.",
+                                   "simulation on a synthetic population, counted after the exact checker.",
             "description_lint": "Hand-written regression wording. No claim about real attack detection rates.",
         },
         "intent_negation": intent,

@@ -1,7 +1,7 @@
 # Agentic Vault Decision Router
 
 <div align="center">
-  <a href="https://github.com/Technoetic/agentic-vault-decision-router/releases/tag/v0.7.0"><img src="docs/art/release.svg" alt="v0.7.0 릴리스"></a>
+  <a href="https://github.com/Technoetic/agentic-vault-decision-router/releases/tag/v0.8.0"><img src="docs/art/release.svg" alt="v0.8.0 릴리스"></a>
   <a href="docs/installation.md"><img src="docs/art/python.svg" alt="Python 3.10 이상 설치 안내"></a>
   <a href="https://github.com/Technoetic/agentic-vault-decision-router/actions/workflows/test.yml"><img src="docs/art/checks.svg" alt="GitHub Actions 테스트 결과"></a>
 </div>
@@ -146,7 +146,7 @@ $$
 
 - `calibration.quality_dial`은 `cost`, `balanced`, `quality` 중 하나입니다. `threshold`와 `max_escalations`를 직접 지정하면 해당 값이 우선합니다. `escalation_thresholds`에서 모델별 기준도 정할 수 있습니다.
 - `cost_prices`는 모델 이름을 키로, 입력과 출력 각각 100만 토큰당 달러 단가를 `{"input": 1, "output": 3}`처럼 지정합니다. 예시는 가상 단가입니다. `telemetry`를 켜면 로컬에 사용량과 산출 가능한 비용을 기록합니다. `cost_incomplete`가 참이면 일부 비용을 확인할 수 없다는 뜻입니다.
-- `python -B -m decision_router.certify pairs.json --alpha 0.1 --delta 0.1`은 직접 정답을 확인한 첫 판단 기록에서 재평가 기준을 계산합니다. 입력은 `[판단 강도, 정답 여부]` 목록이고, 파일을 읽기만 하며 외부로 보내지 않습니다. 판단 강도에는 라우터가 기준과 비교하는 값을 넣으세요. 보정 프로필을 쓴다면 보정한 뒤의 값입니다. 결과의 `apply`를 설정에 옮기면 판단 강도가 그 기준 이상인 첫 판단의 오류율이 `alpha` 이하라는 진술이 `1 - delta` 이상의 확률로 성립합니다. 이 진술은 기록과 같은 분포의 입력에만 해당하고, 시험할 기준 목록을 정답을 보기 전에 정했을 때만 성립합니다. `cost_budget` 때문에 재평가를 생략한 판단은 포함하지 않습니다. 표본이 부족하면 기준을 내지 않고 `certified: false`와 멈춘 지점을 출력합니다. `telemetry`에는 적용한 기준(`threshold`)과 출처(`threshold_source`: `per_model`, `explicit`, `dial:<이름>`)가 남습니다.
+- `python -B -m decision_router.certify pairs.json --alpha 0.1 --delta 0.1`은 직접 정답을 확인한 첫 판단 기록에서 재평가 기준을 계산합니다. 입력은 `[판단 강도, 정답 여부]` 목록이고, 파일을 읽기만 하며 외부로 보내지 않습니다. 판단 강도에는 라우터가 기준과 비교하는 값을 넣으세요. 보정 프로필을 쓴다면 보정한 뒤의 값입니다. 결과의 `apply`를 설정에 옮기면 판단 강도가 그 기준 이상인 첫 판단의 오류율이 `alpha` 이하라는 진술이 `1 - delta` 이상의 확률로 성립합니다. 이 진술은 기록과 같은 분포의 입력에만 해당하고, 시험할 기준 목록을 정답을 보기 전에 정했을 때만 성립합니다. `cost_budget` 때문에 재평가를 생략한 판단은 포함하지 않습니다. 표본이 부족하면 기준을 내지 않고 `certified: false`와 멈춘 지점을 출력합니다. 계산한 기준은 정확한 정수 연산을 쓰는 별도 검사기(`decision_router/spec.py`)를 통과해야 인증으로 출력하며, 검사기가 거부하면 `checker_rejected`로 보고합니다. 통과한 결과의 `certificate`를 파일로 저장해 두면 `python -B -m decision_router.certify pairs.json --check certificate.json`으로 같은 기록에 대해 나중에 다시 확인할 수 있습니다. 검사기는 그 기준이 기록에 대해 유효한지만 확인하고, 더 낮은 기준이 가능한지는 확인하지 않습니다. `telemetry`에는 적용한 기준(`threshold`)과 출처(`threshold_source`: `per_model`, `explicit`, `dial:<이름>`)가 남습니다.
 - `calibration.cost_budget`은 **추가 판단의 예상 비용**을 제한합니다. 첫 판단 비용에 같은 토큰 수를 다음 모델 단가로 계산한 값을 더합니다. 예산을 넘거나 단가·사용량을 모르면 추가 판단을 생략합니다. 첫 시도와 도구 검색은 이 제한 밖에 있고, 실제 토큰 수도 달라질 수 있습니다.
 
 ### 태깅과 피드백
@@ -182,6 +182,7 @@ $$
 ```sh
 python -B -m unittest discover -s tests -v
 python -B -m decision_router.evaluate
+python -B -m decision_router.gate
 ```
 
 | 검사 | 확인하는 내용 |
@@ -189,7 +190,8 @@ python -B -m decision_router.evaluate
 | `runtime` | 실제 라우터에 모의 응답을 넣는 13건. 부정 표현, 응답 불일치 시 양쪽 선택, 실패 복구를 포함합니다. |
 | `runtime_shortlist` | 기존 6개 예문의 임베딩 순위를 고정한 뒤 재정렬 직전 후보 위치를 확인합니다. 5건에는 등록 도구명이 들어 있습니다. |
 | `component_simulations` | 원문과 의도 표지의 BM25 비교, 미리 지정한 정오표를 이용한 승급 실험 등 개별 진단입니다. 실제 요청의 정확도는 여기서 추정할 수 없습니다. |
-| `certified_threshold` | 고정 표본 24건으로는 기준을 인증할 수 없다는 결과를 그대로 보고합니다. 별도 모의 실험 300회에서는 인증한 기준이 실제 오류율 한도를 넘은 비율이 `delta` 이하인지 확인합니다. |
+| `certified_threshold` | 고정 표본 24건으로는 기준을 인증할 수 없다는 결과를 그대로 보고합니다. 별도 모의 실험 300회에서는 인증한 기준이 실제 오류율 한도를 넘은 비율이 `delta` 이하인지 확인합니다. 탐색이 낸 기준은 모두 정확 검사기를 거치며, 검사기가 거부한 건수(`exact_checker.rejected`)가 0이어야 통과합니다. |
+| `decision_router.gate` | 인증의 정의가 담긴 `spec.py`, 게이트, 기본 검증 테스트의 SHA-256이 `SPEC_LOCK.sha256`과 같은지, `spec.py`가 `fractions.Fraction` 외에는 가져오지 않는지, 깨끗한 인터프리터에서 실제로 적재되는 모듈이 예상한 두 개뿐인지 확인합니다. 정적 검사와 적재 검사가 다르면 적재 검사를 따릅니다. |
 | `description_lint` | 정상 설명 26건이 표시되지 않고, 조작 문구를 넣은 설명 12건이 모두 표시되는지 확인합니다. |
 
 `calibration_cascade.bootstrap`의 구간과 `tool_retrieval.convex_fusion_diagnostic`은 보고만 하고 통과 여부에는 반영하지 않습니다. `telemetry`를 켠 뒤 `python -B -m decision_router.evaluate --telemetry script`를 실행하면 로컬 기록의 재평가 비율을 문자 종류별(`hangul`, `latin`, `mixed`, `other`)로 묶어 봅니다. `route`, `model`, `quality_dial`, `threshold_source`로도 묶을 수 있고, 외부 요청은 하지 않습니다.
@@ -198,7 +200,7 @@ python -B -m decision_router.evaluate
 
 **유료 API 검사**는 `python -B -m decision_router.evaluate --live`로 따로 실행합니다. 개인 설정과 저장 상태를 격리하고 고정된 공개 예문 8건에 최대 20회 요청합니다. 종료 코드 0은 측정 완료를 뜻하며, 기대 결과와 일치했는지는 `all_pass`와 각 문항의 `passed`로 확인합니다.
 
-[GitHub Actions 실행 기록](https://github.com/Technoetic/agentic-vault-decision-router/actions/workflows/test.yml) · [v0.7.0 릴리스 노트](docs/releases/v0.7.0.md) · [참고 문헌](docs/references.md)
+[GitHub Actions 실행 기록](https://github.com/Technoetic/agentic-vault-decision-router/actions/workflows/test.yml) · [v0.8.0 릴리스 노트](docs/releases/v0.8.0.md) · [참고 문헌](docs/references.md) · [참고 문헌과 다른 점](docs/deviations.md)
 
 <details>
 <summary><strong>라우터 소스와 파일별 역할</strong></summary>
@@ -211,14 +213,17 @@ decision_router/    ← 라우터 패키지 (Python 3.10+ 표준 라이브러리
 ├── cache.py        ← 검증형 결정 캐시, 서킷브레이커, 비민감 원격계측과 그룹별 요약
 ├── calibration.py  ← 마진·엔트로피, PAVA 등단조 보정, 캐스케이드 합의 중재, 재평가 기준 인증
 ├── catalog.py      ← 도구 카탈로그, TDWA·BM25 융합 검색, 설명 문구 점검, float32 BLOB 캐시, 리랭커 기권
-├── certify.py      ← 라벨링한 판단 기록에서 재평가 기준을 계산하는 명령
+├── certify.py      ← 라벨링한 판단 기록에서 재평가 기준을 계산하고 인증서를 다시 확인하는 명령
 ├── evaluate.py     ← 오프라인 회귀 검사, 원격계측 요약, 선택적 실모델 평가
 ├── feedback.py     ← 일회용 확인 코드로 첫 판단의 정오 기록
+├── gate.py         ← 명세 잠금 대조, 구문 트리 검사, 실제 적재 모듈 검사
 ├── host.py         ← 호스트 이벤트와 중복 제출 처리
 ├── index.py        ← 도구 벡터 사전 생성 명령
 ├── inputs.py       ← NFKC/UTS #39 정규화, 부정어 가드, 3단 최소화·의도 표지 추출
 ├── providers.py    ← BizRouter Keep-Alive 요청, 점수 보존 리랭크, 응답 검증, 단계별 시간 배분
-└── router.py       ← 모델 선택, 보정 기반 재평가, 합의 표기
+├── router.py       ← 모델 선택, 보정 기반 재평가, 합의 표기
+└── spec.py         ← 잠긴 명세: 인증의 정의와 정확 정수 검사기 (fractions.Fraction만 사용)
+SPEC_LOCK.sha256    ← spec.py, gate.py, tests/test_spec_sanity.py의 SHA-256 기록
 ```
 <!-- md-viz:end:repo-tree -->
 
