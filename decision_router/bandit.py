@@ -3,6 +3,10 @@
 An opt-in first decision can issue a single-use receipt. Only independently
 checked feedback trains the router. The local SQLite ledger stores aggregate
 rewards and pending receipt digests without prompts, answers or host IDs.
+
+An optional `discount` below 1 applies geometric forgetting to each arm's
+sufficient statistics (the pattern ParetoBandit uses for drifting model
+quality), so old feedback fades instead of outweighing recent feedback forever.
 """
 
 from contextlib import closing
@@ -21,6 +25,8 @@ ARMS = (JEV, GEMINI)
 DEFAULT_PRIOR_ALPHA = 1.0
 DEFAULT_PRIOR_BETA = 1.0
 DEFAULT_COST_WEIGHT = 0.1
+DEFAULT_DISCOUNT = 1.0
+MIN_DISCOUNT = 0.5
 MAX_PENDING = 4096
 RECEIPT_TTL = 30 * 24 * 60 * 60
 _LEDGER_ERRORS = (sqlite3.Error, OSError, ValueError, TypeError, OverflowError)
@@ -37,7 +43,7 @@ def load_config(settings: dict):
         return None
     if not isinstance(raw, dict):
         raise ValueError("invalid bandit")
-    if set(raw) - {"enabled", "cost_weight", "prior_alpha", "prior_beta"}:
+    if set(raw) - {"enabled", "cost_weight", "prior_alpha", "prior_beta", "discount"}:
         raise ValueError("invalid bandit keys")
     if type(raw.get("enabled", False)) is not bool:
         raise ValueError("invalid bandit enabled")
@@ -52,18 +58,24 @@ def load_config(settings: dict):
     # intermediate products and can leave its rejection loop running forever.
     if any(type(p) not in (int, float) or not 0 < p <= 1e100 for p in (prior_alpha, prior_beta)):
         raise ValueError("invalid bandit prior")
+    discount = raw.get("discount", DEFAULT_DISCOUNT)
+    if type(discount) not in (int, float) or not MIN_DISCOUNT <= discount <= 1:
+        raise ValueError("invalid bandit discount")
     return BanditConfig(cost_weight=float(cost_weight), prior_alpha=float(prior_alpha),
-                        prior_beta=float(prior_beta))
+                        prior_beta=float(prior_beta), discount=float(discount))
 
 
 class BanditConfig:
     """Validated bandit settings; the arms are the two decision models."""
 
     def __init__(self, *, cost_weight: float = DEFAULT_COST_WEIGHT,
-                 prior_alpha: float = DEFAULT_PRIOR_ALPHA, prior_beta: float = DEFAULT_PRIOR_BETA):
+                 prior_alpha: float = DEFAULT_PRIOR_ALPHA, prior_beta: float = DEFAULT_PRIOR_BETA,
+                 discount: float = DEFAULT_DISCOUNT):
         self.cost_weight = cost_weight
         self.prior_alpha = prior_alpha
         self.prior_beta = prior_beta
+        # 1.0 keeps every applied reward at full weight (the v0.6.0 behaviour).
+        self.discount = discount
         self.arms = ARMS
 
 
@@ -80,6 +92,10 @@ class Bandit:
     def __init__(self, config: BanditConfig | None = None):
         self.config = config or BanditConfig()
 
+    @property
+    def _forgetting(self) -> bool:
+        return self.config.discount < 1.0
+
     def _open(self, *, timeout=0.15):
         db = sqlite3.connect(state_db_path("bandit.sqlite3"), timeout=timeout)
         try:
@@ -94,6 +110,12 @@ class Bandit:
                 "digest BLOB PRIMARY KEY, arm TEXT NOT NULL, cost_weight REAL NOT NULL,"
                 "issued INTEGER NOT NULL)"
             )
+            if self._forgetting:
+                # Kept beside arm_feedback, which stays the undiscounted record.
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS arm_discounted ("
+                    "arm TEXT PRIMARY KEY, reward REAL NOT NULL, weight REAL NOT NULL)"
+                )
         except sqlite3.Error:
             db.close()
             raise
@@ -108,6 +130,14 @@ class Bandit:
                     if arm in state and type(pulls) is int and 0 <= reward <= pulls:
                         state[arm] = [self.config.prior_alpha + reward,
                                       self.config.prior_beta + (pulls - reward), pulls]
+                if self._forgetting:
+                    # An arm without a discounted row yet keeps its full-weight
+                    # history; the first applied reward seeds the row from it.
+                    for arm, reward, weight in db.execute("SELECT arm, reward, weight FROM arm_discounted"):
+                        if (arm in state and type(reward) is float and type(weight) is float
+                                and math.isfinite(weight) and 0 <= reward <= weight):
+                            state[arm] = [self.config.prior_alpha + reward,
+                                          self.config.prior_beta + (weight - reward), state[arm][2]]
         except _LEDGER_ERRORS:
             pass
         return state
@@ -135,13 +165,37 @@ class Bandit:
             (arm, reward),
         )
 
+    def _apply(self, db, arm, reward):
+        if self._forgetting:
+            marks = ",".join("?" for _ in self.config.arms)
+            db.execute(
+                "INSERT OR IGNORE INTO arm_discounted(arm, reward, weight) "
+                "SELECT arm, CAST(reward AS REAL), CAST(pulls AS REAL) FROM arm_feedback "
+                f"WHERE arm IN ({marks}) AND typeof(pulls)='integer' AND reward>=0 AND reward<=pulls",
+                self.config.arms,
+            )
+            # One applied reward is one time step: every arm's evidence fades.
+            db.execute("UPDATE arm_discounted SET reward=reward*?, weight=weight*?",
+                       (self.config.discount, self.config.discount))
+            db.execute(
+                "INSERT INTO arm_discounted(arm, reward, weight) VALUES (?, ?, 1.0) "
+                "ON CONFLICT(arm) DO UPDATE SET reward=reward+excluded.reward, weight=weight+1.0",
+                (arm, float(reward)),
+            )
+        elif db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='arm_discounted'").fetchone():
+            # A reward applied with forgetting off is missing from the discounted
+            # rows. Drop them so that turning forgetting on again reseeds from
+            # arm_feedback instead of resuming from stale evidence.
+            db.execute("DELETE FROM arm_discounted")
+        self._increment(db, arm, reward)
+
     def record(self, arm: str, reward: float) -> bool:
         """Compatibility API for direct, caller-supplied numeric rewards."""
         if arm not in self.config.arms or not _valid_prob(reward):
             return False
         try:
             with closing(self._open(timeout=3)) as db, db:
-                self._increment(db, arm, float(reward))
+                self._apply(db, arm, float(reward))
         except _LEDGER_ERRORS:
             return False
         return True
@@ -190,18 +244,22 @@ class Bandit:
                     return False
                 db.execute("DELETE FROM pending_feedback WHERE digest=?", (digest,))
                 reward = 1.0 - (weight if arm == GEMINI else 0.0) if correct else 0.0
-                self._increment(db, arm, reward)
+                self._apply(db, arm, reward)
         except _LEDGER_ERRORS:
             return False
         return True
 
     def stats(self) -> dict:
-        """Per-arm posterior means and counts of applied rewards."""
+        """Per-arm posterior means and counts of applied rewards.
+
+        With forgetting on, `mean` reflects the discounted evidence and
+        `effective_pulls` is its remaining weight; `pulls` stays the plain count.
+        """
         state = self._load()
-        return {
-            arm: {
-                "mean": round(alpha / (alpha + beta), 4),
-                "pulls": pulls,
-            }
-            for arm, (alpha, beta, pulls) in state.items()
-        }
+        result = {}
+        for arm, (alpha, beta, pulls) in state.items():
+            result[arm] = {"mean": round(alpha / (alpha + beta), 4), "pulls": pulls}
+            if self._forgetting:
+                weight = (alpha - self.config.prior_alpha) + (beta - self.config.prior_beta)
+                result[arm]["effective_pulls"] = round(max(0.0, weight), 4)
+        return result

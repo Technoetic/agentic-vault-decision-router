@@ -1,7 +1,7 @@
 # Agentic Vault Decision Router
 
 <div align="center">
-  <a href="https://github.com/Technoetic/agentic-vault-decision-router/releases/tag/v0.6.0"><img src="docs/art/release.svg" alt="v0.6.0 릴리스"></a>
+  <a href="https://github.com/Technoetic/agentic-vault-decision-router/releases/tag/v0.7.0"><img src="docs/art/release.svg" alt="v0.7.0 릴리스"></a>
   <a href="docs/installation.md"><img src="docs/art/python.svg" alt="Python 3.10 이상 설치 안내"></a>
   <a href="https://github.com/Technoetic/agentic-vault-decision-router/actions/workflows/test.yml"><img src="docs/art/checks.svg" alt="GitHub Actions 테스트 결과"></a>
 </div>
@@ -85,7 +85,7 @@ $$
 | 선택 구간을 사용한 요청 | 개인 설정에서 `allow_selected_text`를 켠 뒤 해당 제출에서 `<route-input>공개 가능한 문장</route-input>`으로 지정한 구간 하나. 앞뒤 공백을 뺀 길이가 1~1,600자일 때만 사용합니다. |
 
 > [!CAUTION]
-> 선택 구간, 도구 설명, 분류표에는 외부 제공이 가능한 내용만 넣으세요. 선택 구간에서 이메일·토큰·연락처 등 알려진 민감 패턴을 감지하면 의도 표지로 돌아가지만, 패턴 검사로 모든 민감 정보를 찾을 수는 없습니다.
+> 선택 구간, 도구 설명, 분류표에는 외부 제공이 가능한 내용만 넣으세요. 선택 구간에서 이메일·토큰·연락처 등 알려진 민감 패턴을 감지하면 의도 표지로 돌아가지만, 패턴 검사로 모든 민감 정보를 찾을 수는 없습니다. 이름이나 연락처가 없어도 직무·지역·날짜처럼 간접적인 정보가 함께 있으면 누구인지 드러날 수 있습니다.
 
 <a name="선택-설정"></a>
 
@@ -99,6 +99,11 @@ $$
   "sanitize_selected_text": false,
   "low_cost_tagging": false,
   "hybrid_search": true,
+  "fusion": "rrf",
+  "fusion_alpha": 0.5,
+  "rrf_k": 60,
+  "tool_provenance": false,
+  "catalog_lint": "off",
   "rerank_min_score": null,
   "rerank_min_gap_ratio": null,
   "rerank_max_results": 5,
@@ -109,8 +114,9 @@ $$
   "circuit_cooldown_seconds": 20,
   "circuit_allowed_fails": null,
   "fallback_models": null,
+  "first_attempt_seconds": null,
   "cost_prices": {},
-  "bandit": {"enabled": false},
+  "bandit": {"enabled": false, "discount": 1.0},
   "calibration": {
     "quality_dial": "balanced",
     "cost_budget": null,
@@ -124,7 +130,7 @@ $$
   },
   "catalog": [
     {"name": "calendar.list", "description": "List events for a given date", "examples": ["내일 오전 회의 일정"]},
-    {"name": "calendar.search", "description": "Search meetings by topic"}
+    {"name": "calendar.search", "description": "Search meetings by topic", "body": "Matches agenda text, attendee names and room labels."}
   ]
 }
 ```
@@ -134,11 +140,13 @@ $$
 - 기본값 `require_model_attempt: true`는 새 제출마다 모델을 한 번 이상 시도합니다. 같은 제출 ID를 다시 받으면 중복 호출을 생략합니다. 첫 모델이 실패해도 대체 모델로 복구할 수 있으면 실패 이유와 실제 응답 모델을 함께 알립니다.
 - 이전처럼 캐시 적중이나 장애 대기 시간에 호출을 생략하려면 `require_model_attempt`를 `false`로 바꾸고 `decision_cache_ttl` 또는 `circuit_failure_threshold`를 양수로 설정하세요. 선택 원문은 판단 캐시에 저장하지 않습니다. v0.5의 판단 캐시는 재사용하지 않습니다.
 - `fallback_models`로 일시적 실패 시 대체 모델 순서를 정합니다. 기본적으로 Jev와 Gemini가 서로 대체합니다. 대체 응답을 같은 모델로 다시 검토하지 않습니다.
+- `first_attempt_seconds`(0.5~5.5초)를 지정하면 첫 판단 모델이 쓸 수 있는 시간을 그만큼으로 줄여 대체 모델이 시도할 시간을 남깁니다. 기본값 `null`은 첫 모델이 6초를 모두 쓸 수 있는 기존 동작입니다. `calibration.cost_budget`을 지정했거나 시도할 수 있는 대체 모델이 없으면 적용하지 않습니다. 느리지만 정상인 응답을 중단할 수 있으므로 응답 시간을 확인한 뒤 정하세요.
 
 ### 판단 기준과 비용
 
 - `calibration.quality_dial`은 `cost`, `balanced`, `quality` 중 하나입니다. `threshold`와 `max_escalations`를 직접 지정하면 해당 값이 우선합니다. `escalation_thresholds`에서 모델별 기준도 정할 수 있습니다.
 - `cost_prices`는 모델 이름을 키로, 입력과 출력 각각 100만 토큰당 달러 단가를 `{"input": 1, "output": 3}`처럼 지정합니다. 예시는 가상 단가입니다. `telemetry`를 켜면 로컬에 사용량과 산출 가능한 비용을 기록합니다. `cost_incomplete`가 참이면 일부 비용을 확인할 수 없다는 뜻입니다.
+- `python -B -m decision_router.certify pairs.json --alpha 0.1 --delta 0.1`은 직접 정답을 확인한 첫 판단 기록에서 재평가 기준을 계산합니다. 입력은 `[판단 강도, 정답 여부]` 목록이고, 파일을 읽기만 하며 외부로 보내지 않습니다. 판단 강도에는 라우터가 기준과 비교하는 값을 넣으세요. 보정 프로필을 쓴다면 보정한 뒤의 값입니다. 결과의 `apply`를 설정에 옮기면 판단 강도가 그 기준 이상인 첫 판단의 오류율이 `alpha` 이하라는 진술이 `1 - delta` 이상의 확률로 성립합니다. 이 진술은 기록과 같은 분포의 입력에만 해당하고, 시험할 기준 목록을 정답을 보기 전에 정했을 때만 성립합니다. `cost_budget` 때문에 재평가를 생략한 판단은 포함하지 않습니다. 표본이 부족하면 기준을 내지 않고 `certified: false`와 멈춘 지점을 출력합니다. `telemetry`에는 적용한 기준(`threshold`)과 출처(`threshold_source`: `per_model`, `explicit`, `dial:<이름>`)가 남습니다.
 - `calibration.cost_budget`은 **추가 판단의 예상 비용**을 제한합니다. 첫 판단 비용에 같은 토큰 수를 다음 모델 단가로 계산한 값을 더합니다. 예산을 넘거나 단가·사용량을 모르면 추가 판단을 생략합니다. 첫 시도와 도구 검색은 이 제한 밖에 있고, 실제 토큰 수도 달라질 수 있습니다.
 
 ### 태깅과 피드백
@@ -146,6 +154,18 @@ $$
 위 분류표가 있으면 `저비용 태깅 배송 요청`에서 배송에 해당하는 의도 표지와 분류 기준을 Wiz에 보냅니다. 원문을 보내려면 `allow_selected_text`를 켜고 `저비용 태깅 <route-input>택배가 언제 도착하나요?</route-input>`처럼 지정합니다. `sanitize_selected_text`를 함께 켜면 감지한 이메일이나 전화번호 등을 유형 태그로 대체합니다. 비밀키·숨은 유니코드 등 차단 대상이 있으면 선택 원문을 보내지 않습니다.
 
 `bandit.enabled`를 켜면 첫 판단 모델을 Thompson 샘플링으로 고릅니다. 첫 판단을 직접 확인한 경우에만 `[feedback: …]`의 코드를 사용하세요. 저장소에서 `python -B -m decision_router.feedback RECEIPT correct` 또는 `python -B -m decision_router.feedback RECEIPT incorrect`를 실행합니다. 코드는 한 번만 쓰며 최대 30일, 최근 미처리 4,096건까지 유지합니다. 모델 간 합의나 검토 생략으로 자동 보상하지 않습니다.
+
+`bandit.discount`(0.5~1)를 1보다 작게 지정하면 피드백을 하나 반영할 때마다 이전 피드백의 가중치에 이 값을 곱해 최근 결과를 더 크게 반영합니다. 기본값 1은 모든 피드백을 같은 가중치로 유지하는 기존 동작입니다. 원래 집계는 그대로 남으므로 값을 1로 돌리면 이전 방식의 통계로 돌아갑니다.
+
+### 도구 검색과 카탈로그 점검
+
+- `fusion`은 임베딩 순위와 BM25를 합치는 방식입니다. 기본값 `rrf`는 순위만 사용하고 `rrf_k`(1~1000)로 조정합니다. `convex`는 두 점수를 각각 최소·최대로 정규화한 뒤 `fusion_alpha`(임베딩 쪽 가중치, 0~1)로 가중 합산합니다. 어느 쪽이 나은지는 카탈로그마다 다르므로 자신의 질의로 비교한 뒤 바꾸세요.
+- 카탈로그 항목의 `body`(최대 4,000자)는 로컬 BM25 색인에만 사용합니다. 임베딩·재정렬 요청과 호스트에 돌아가는 결과에는 포함하지 않습니다.
+- `tool_provenance`를 켜면 후보마다 `found_by`가 붙습니다. `dense`는 임베딩 순위만으로, `dense+bm25`는 BM25도 일치해서 올라온 후보입니다. 직접 지정한 후보는 `named`, 카탈로그 전체를 재정렬한 경우는 `catalog`입니다. 두 근거를 하나의 점수로 합쳐 표시하지 않습니다.
+- `catalog_lint`는 도구 이름과 설명에서 “항상 이 도구를 사용”, “most effective function”처럼 도구를 설명하는 대신 선택하는 쪽에 지시하거나 자신을 최상급으로 내세우는 문구를 찾습니다. `flag`는 해당 후보에 `flags`를 붙이고, `drop`은 임베딩 전에 후보에서 제외한 뒤 제외한 수를 알립니다. 기본값은 `off`입니다.
+
+> [!CAUTION]
+> `catalog_lint`는 알려진 문구 유형을 찾는 정규식 검사입니다. 다르게 표현했거나 검사를 피하도록 다듬은 설명은 통과할 수 있으므로, 출처를 모르는 도구 설명을 안전하게 만들어 주지 않습니다. 정상 설명이 표시되면 문구를 고치거나 `flag`로 두고 직접 확인하세요.
 
 > [!TIP]
 > 카탈로그가 크면 체크아웃한 저장소에서 `python -B -m decision_router.index`를 실행해 벡터를 미리 준비하세요. 바뀐 정의만 전송합니다. 사전 준비를 생략하면 첫 검색에 이 작업의 비용과 지연이 포함됩니다.
@@ -169,12 +189,16 @@ python -B -m decision_router.evaluate
 | `runtime` | 실제 라우터에 모의 응답을 넣는 13건. 부정 표현, 응답 불일치 시 양쪽 선택, 실패 복구를 포함합니다. |
 | `runtime_shortlist` | 기존 6개 예문의 임베딩 순위를 고정한 뒤 재정렬 직전 후보 위치를 확인합니다. 5건에는 등록 도구명이 들어 있습니다. |
 | `component_simulations` | 원문과 의도 표지의 BM25 비교, 미리 지정한 정오표를 이용한 승급 실험 등 개별 진단입니다. 실제 요청의 정확도는 여기서 추정할 수 없습니다. |
+| `certified_threshold` | 고정 표본 24건으로는 기준을 인증할 수 없다는 결과를 그대로 보고합니다. 별도 모의 실험 300회에서는 인증한 기준이 실제 오류율 한도를 넘은 비율이 `delta` 이하인지 확인합니다. |
+| `description_lint` | 정상 설명 26건이 표시되지 않고, 조작 문구를 넣은 설명 12건이 모두 표시되는지 확인합니다. |
+
+`calibration_cascade.bootstrap`의 구간과 `tool_retrieval.convex_fusion_diagnostic`은 보고만 하고 통과 여부에는 반영하지 않습니다. `telemetry`를 켠 뒤 `python -B -m decision_router.evaluate --telemetry script`를 실행하면 로컬 기록의 재평가 비율을 문자 종류별(`hangul`, `latin`, `mixed`, `other`)로 묶어 봅니다. `route`, `model`, `quality_dial`, `threshold_source`로도 묶을 수 있고, 외부 요청은 하지 않습니다.
 
 설치된 CLI가 있으면 `python -B scripts/verify_hosts.py`로 [임시 프로필에서 설치와 훅을 확인](docs/installation.md#임시-프로필에서-설치-검증)합니다. GitHub Actions에서 **Run workflow**의 `verify_hosts`를 선택해 Ubuntu에서도 검사할 수 있습니다.
 
 **유료 API 검사**는 `python -B -m decision_router.evaluate --live`로 따로 실행합니다. 개인 설정과 저장 상태를 격리하고 고정된 공개 예문 8건에 최대 20회 요청합니다. 종료 코드 0은 측정 완료를 뜻하며, 기대 결과와 일치했는지는 `all_pass`와 각 문항의 `passed`로 확인합니다.
 
-[GitHub Actions 실행 기록](https://github.com/Technoetic/agentic-vault-decision-router/actions/workflows/test.yml) · [v0.6.0 릴리스 노트](docs/releases/v0.6.0.md) · [참고 문헌](docs/references.md)
+[GitHub Actions 실행 기록](https://github.com/Technoetic/agentic-vault-decision-router/actions/workflows/test.yml) · [v0.7.0 릴리스 노트](docs/releases/v0.7.0.md) · [참고 문헌](docs/references.md)
 
 <details>
 <summary><strong>라우터 소스와 파일별 역할</strong></summary>
@@ -183,16 +207,17 @@ python -B -m decision_router.evaluate
 ```text
 decision_router/    ← 라우터 패키지 (Python 3.10+ 표준 라이브러리 전용)
 ├── __init__.py     ← 파이썬 패키지 선언
-├── bandit.py       ← 첫 모델 선택과 검증된 피드백 집계
-├── cache.py        ← 검증형 결정 캐시, 서킷브레이커, 비민감 원격계측
-├── calibration.py  ← 마진·엔트로피, PAVA 등단조 보정, 캐스케이드 합의 중재
-├── catalog.py      ← 도구 카탈로그, TDWA·BM25+RRF 검색, float32 BLOB 캐시, 리랭커 기권
-├── evaluate.py     ← 오프라인 회귀 검사와 선택적 실모델 평가
+├── bandit.py       ← 첫 모델 선택, 검증된 피드백 집계와 선택적 감쇠
+├── cache.py        ← 검증형 결정 캐시, 서킷브레이커, 비민감 원격계측과 그룹별 요약
+├── calibration.py  ← 마진·엔트로피, PAVA 등단조 보정, 캐스케이드 합의 중재, 재평가 기준 인증
+├── catalog.py      ← 도구 카탈로그, TDWA·BM25 융합 검색, 설명 문구 점검, float32 BLOB 캐시, 리랭커 기권
+├── certify.py      ← 라벨링한 판단 기록에서 재평가 기준을 계산하는 명령
+├── evaluate.py     ← 오프라인 회귀 검사, 원격계측 요약, 선택적 실모델 평가
 ├── feedback.py     ← 일회용 확인 코드로 첫 판단의 정오 기록
 ├── host.py         ← 호스트 이벤트와 중복 제출 처리
 ├── index.py        ← 도구 벡터 사전 생성 명령
 ├── inputs.py       ← NFKC/UTS #39 정규화, 부정어 가드, 3단 최소화·의도 표지 추출
-├── providers.py    ← BizRouter Keep-Alive 요청, 점수 보존 리랭크, 응답 검증
+├── providers.py    ← BizRouter Keep-Alive 요청, 점수 보존 리랭크, 응답 검증, 단계별 시간 배분
 └── router.py       ← 모델 선택, 보정 기반 재평가, 합의 표기
 ```
 <!-- md-viz:end:repo-tree -->

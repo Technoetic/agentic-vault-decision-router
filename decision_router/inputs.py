@@ -68,6 +68,7 @@ _EN_NEG_PREFIX = re.compile(
 )
 _KO_NEG_SUFFIX = re.compile(r"^[가-힣\s]{0,6}(?:하지\s*말|하지\s*마|짜지\s*말|짜지\s*마|말고|않고|없이|제외|빼고|안\s*해도|안\s*할)")
 _DELIM_SPOOF = re.compile(r"</?\s*route-input\b", re.I)
+_DELIM_TAG = re.compile(r"</?\s*route-input\s*>", re.I)
 
 _HANGUL_FILLERS = frozenset((0x115F, 0x1160, 0x3164, 0xFFA0))
 _STEALTH_SINGLES = frozenset((0x00AD, 0x034F, 0x200B, 0x200C, 0x200D, 0x200E, 0x200F, 0x2060, 0xFEFF))
@@ -98,6 +99,30 @@ def has_stealth_unicode(text: str) -> bool:
 def normalize_for_scan(text: str) -> str:
     """NFKC-normalize and strip invisible format/control/VS/CGJ/filler/tag characters before security scanning."""
     return "".join(ch for ch in unicodedata.normalize("NFKC", text) if not _is_stealth_or_control(ch))
+
+
+def script_class(text: str) -> str:
+    """Coarse writing-system class of a prompt: "hangul", "latin", "mixed" or "other".
+
+    Recorded only in opt-in local telemetry so escalation rates can be compared
+    across language groups. Hossen et al. (arXiv:2610.23249) report that routing
+    on one global confidence threshold escalates some languages far more often
+    than others. No text, token or count leaves this function.
+    """
+    hangul = latin = 0
+    for ch in _DELIM_TAG.sub(" ", text[:8192]):
+        cp = ord(ch)
+        if 0xAC00 <= cp <= 0xD7A3 or 0x1100 <= cp <= 0x11FF or 0x3130 <= cp <= 0x318F:
+            hangul += 1
+        elif ch.isascii() and ch.isalpha():
+            latin += 1
+    if not hangul and not latin:
+        return "other"
+    # Hangul syllables carry roughly a word part each; weigh them against Latin letters.
+    weighted = hangul * 2
+    if hangul and latin and min(weighted, latin) * 4 >= max(weighted, latin):
+        return "mixed"
+    return "hangul" if weighted >= latin else "latin"
 
 
 def _has_luhn_card(text: str) -> bool:
