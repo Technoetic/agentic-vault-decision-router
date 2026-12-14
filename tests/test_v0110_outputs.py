@@ -956,10 +956,16 @@ class EgressLineTests(unittest.TestCase):
             def close(self):
                 self.closed = True
 
-        wrapped = router._SendLog(OrderOnly(0))
+        inner = OrderOnly(0)
+        wrapped = router._SendLog(inner)
         self.assertFalse(hasattr(wrapped, "rerank_scored"))
         self.assertFalse(hasattr(wrapped, "decide"))
         self.assertIsNone(wrapped.last_usage)
+        wrapped.deadline = 12.5
+        self.assertEqual(inner.deadline, 12.5)
+        self.assertEqual(wrapped.calls, [])
+        wrapped.close()
+        self.assertTrue(inner.closed)
         with tempfile.TemporaryDirectory() as tmp, \
                 patch.dict(os.environ, {"AVDR_STATE_DIR": tmp}), \
                 patch.object(router, "Client", OrderOnly), \

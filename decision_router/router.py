@@ -732,8 +732,12 @@ class _SendLog:
     """
 
     def __init__(self, client):
-        self._client = client
-        self.calls = []
+        object.__setattr__(self, "_client", client)
+        object.__setattr__(self, "calls", [])
+
+    def __setattr__(self, name, value):
+        # State set on the client (a deadline, a guard) must reach the client itself.
+        setattr(self._client, name, value)
 
     def __getattr__(self, name):
         if name in ("_client", "calls"):
