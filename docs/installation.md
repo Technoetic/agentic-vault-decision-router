@@ -22,6 +22,8 @@ v0.9.0은 라우터 코드와 설정을 바꾸지 않았습니다. 판단 기준
 
 v0.10.0은 새 설정 없이 기본 동작을 두 군데 바꿉니다. 보이지 않는 문자 판정이 유니코드 18.0의 Default_Ignorable_Code_Point 전체로 넓어져, 분류표나 도구 이름·설명·예문에 새로 판정되는 문자가 있으면 설정 전체가 무효가 되고 기본 라우팅으로 돌아갑니다. 도구 검색의 BM25는 의도 표지의 핵심어만 보므로, 카탈로그에 `find`·`tools`·`or` 같은 낱말이 든 도구가 있으면 후보 순서가 바뀔 수 있습니다. `allow_selected_text`를 켰다면 선택 구간에 토큰 형식, 주소 속 비밀번호, 드문 유니코드 검사가 더해집니다. [v0.10.0 릴리스 노트](releases/v0.10.0.md)
 
+v0.11.0에서 기본 설정의 라우팅 결과가 바뀌는 곳은 두 군데입니다. 설정이 잘못되면 알림이 `Invalid local settings (<키>: <허용 범위>); using default routing.`처럼 거부한 키와 허용 범위를 밝히고, `rerank_min_score`로 후보가 모두 빠지면 기권 문구에 최고 점수, 기준, 비교한 후보 수가 들어갑니다. `report_detail`, `report_egress`, `daily_call_cap`, `daily_cost_cap_usd`는 켜야 동작합니다. `telemetry`를 켰다면 기록 줄에 `schema`와 `stages`가 더해집니다. `certify`와 `gate`의 출력에는 키가 더해지고, `gate.py`가 바뀌어 `SPEC_LOCK.sha256`을 다시 기록했습니다. 이 판부터 MIT 라이선스로 배포합니다. [v0.11.0 릴리스 노트](releases/v0.11.0.md)
+
 ## Claude Code
 
 ```sh

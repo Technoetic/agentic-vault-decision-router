@@ -1,7 +1,7 @@
 # Agentic Vault Decision Router
 
 <div align="center">
-  <a href="https://github.com/Technoetic/agentic-vault-decision-router/releases/tag/v0.10.0"><img src="docs/art/release.svg" alt="v0.10.0 릴리스"></a>
+  <a href="https://github.com/Technoetic/agentic-vault-decision-router/releases/tag/v0.11.0"><img src="docs/art/release.svg" alt="v0.11.0 릴리스"></a>
   <a href="docs/installation.md"><img src="docs/art/python.svg" alt="Python 3.10 이상 설치 안내"></a>
   <a href="https://github.com/Technoetic/agentic-vault-decision-router/actions/workflows/test.yml"><img src="docs/art/checks.svg" alt="GitHub Actions 테스트 결과"></a>
 </div>
@@ -84,6 +84,8 @@ $$
 | 사용자 분류표 | `labels`의 이름·설명. 선택 구간 전송 설정과 별개로 분류 기준에 포함됩니다. |
 | 선택 구간을 사용한 요청 | 개인 설정에서 `allow_selected_text`를 켠 뒤 해당 제출에서 `<route-input>공개 가능한 문장</route-input>`으로 지정한 구간 하나. 앞뒤 공백을 뺀 길이가 1~1,600자일 때만 사용합니다. |
 
+`report_egress`를 켜면 제출마다 외부로 보낸 내용을 종류와 크기로만 한 줄에 적습니다. 의도 표지 이름, 요청 종류별 횟수, 질문 종류와 분류표 항목 수, 이름과 설명을 보낸 카탈로그 항목 수, 선택 구간의 글자 수와 대체 태그 수가 들어갑니다. 선택 구간 원문, 분류표 이름, 도구 이름과 설명은 적지 않습니다. 실제 전송 경로에서 기록하므로 로컬에 캐시된 벡터처럼 다시 보내지 않은 것은 세지 않습니다. 실패한 요청은 전송 전에 멈춘 것, 보낸 뒤 실패한 것, 전송 여부를 알 수 없는 것으로 나누고, 전송 여부를 알 수 없는 요청은 보냈을 수 있는 것으로 셉니다. 이 줄은 이 플러그인이 BizRouter로 보낸 요청만 다룹니다.
+
 > [!CAUTION]
 > 선택 구간, 도구 설명, 분류표에는 외부 제공이 가능한 내용만 넣으세요. 선택 구간에서 이메일·토큰·연락처 등 알려진 민감 패턴을 감지하면 의도 표지로 돌아가지만, 패턴 검사로 모든 민감 정보를 찾을 수는 없습니다. 이름이나 연락처가 없어도 직무·지역·날짜처럼 간접적인 정보가 함께 있으면 누구인지 드러날 수 있습니다.
 
@@ -107,7 +109,8 @@ $$
 |---|---|
 | 판단·태깅 | 라우터가 보낸 작업 유형 또는 `labels` 이름 중 하나, 선택 구간에 대한 ‘예’의 확률과 명확도 점수 |
 | 도구 검색·재정렬 | 카탈로그의 도구 이름과 설명 앞 160자(JSON 데이터), 재정렬 점수, 설정을 켠 경우의 `found_by`·`flags` |
-| 실패와 복구 | 모델 이름, 정해진 오류 코드와 단계 |
+| 실패와 복구 | 모델 이름, 정해진 오류 코드와 단계, 잘못된 설정의 키 이름과 허용 범위, 하루 상한의 호출 수와 예상 비용 |
+| 선택 표시(`report_detail`, `report_egress`) | 판단 강도와 비교한 기준, 보정 프로필 해시, 후보 수와 상한·정렬 규칙, 의도 표지 이름, 요청 횟수, 선택 구간 글자 수 |
 
 보낸 목록에 없는 선택지, 판단 항목 안의 추가 필드, 범위를 벗어나거나 숫자가 아닌 확률·점수는 응답 형식 오류로 처리합니다. 오류 응답의 본문은 읽지 않습니다. `labels`의 설명은 모델에 보내는 분류 기준에만 쓰고 결과에는 넣지 않습니다. 따라서 다른 사람이 쓴 글이 결과에 들어갈 수 있는 경로는 설정한 분류표 이름과 카탈로그의 도구 이름·설명뿐이며, 자유로운 문장은 도구 설명에만 들어갑니다. 출처를 모르는 도구 설명은 호스트에 그대로 전달될 수 있습니다. `tests/test_v090_closed_choice.py`는 형식은 맞지만 지시문·마크업·시스템 메시지 흉내를 담은 응답을 넣어 이 동작을 확인합니다.
 
@@ -118,7 +121,7 @@ $$
 
 ## ⚙️ 선택 설정
 
-기본 파일은 사용자 홈의 `.agentic-vault-decision-router/config.json`입니다. 다른 파일을 사용하려면 `AVDR_CONFIG`에 절대 경로를 지정하세요. 기존 `v0.3.0` 이하 경로(`.agentic-vault-prompt-router/config.json`)와 환경변수(`AVPR_CONFIG`, `AVPR_STATE_DIR`)도 하위 호환 폴백으로 자동 인식합니다. 저장소를 열어도 그 안의 설정이나 스킬은 자동으로 전송되지 않습니다.
+기본 파일은 사용자 홈의 `.agentic-vault-decision-router/config.json`입니다. 다른 파일을 사용하려면 `AVDR_CONFIG`에 절대 경로를 지정하세요. 기존 `v0.3.0` 이하 경로(`.agentic-vault-prompt-router/config.json`)와 환경변수(`AVPR_CONFIG`, `AVPR_STATE_DIR`)도 하위 호환 폴백으로 자동 인식합니다. 저장소를 열어도 그 안의 설정이나 스킬은 자동으로 전송되지 않습니다. 설정 값이 허용 범위를 벗어나면 설정 전체를 쓰지 않고 기본 라우팅으로 진행하면서, 어느 키가 어떤 값을 받는지 알립니다. 입력한 값이나 직접 적은 이름(분류표 이름, 도구 이름, 모델 이름 키)은 알림에 넣지 않습니다.
 
 ```json
 {
@@ -143,6 +146,8 @@ $$
   "fallback_models": null,
   "first_attempt_seconds": null,
   "cost_prices": {},
+  "daily_call_cap": null,
+  "daily_cost_cap_usd": null,
   "bandit": {"enabled": false, "discount": 1.0},
   "calibration": {
     "quality_dial": "balanced",
@@ -150,6 +155,8 @@ $$
     "escalation_thresholds": {}
   },
   "telemetry": false,
+  "report_detail": false,
+  "report_egress": false,
   "labels": {
     "shipping": "Delivery or shipping inquiry",
     "billing": "Payment or billing inquiry",
@@ -165,6 +172,7 @@ $$
 ### 매 제출 호출과 복구
 
 - 기본값 `require_model_attempt: true`는 새 제출마다 모델을 한 번 이상 시도합니다. 같은 제출 ID를 다시 받으면 중복 호출을 생략합니다. 첫 모델이 실패해도 대체 모델로 복구할 수 있으면 실패 이유와 실제 응답 모델을 함께 알립니다.
+- `daily_call_cap`이나 `daily_cost_cap_usd`를 설정했다면 하루 상한에 이른 뒤에는 `require_model_attempt: true`여도 모델을 시도하지 않습니다. 알림이 이 사실을 밝힙니다.
 - 이전처럼 캐시 적중이나 장애 대기 시간에 호출을 생략하려면 `require_model_attempt`를 `false`로 바꾸고 `decision_cache_ttl` 또는 `circuit_failure_threshold`를 양수로 설정하세요. 선택 원문은 판단 캐시에 저장하지 않습니다. v0.5의 판단 캐시는 재사용하지 않습니다.
 - `fallback_models`로 일시적 실패 시 대체 모델 순서를 정합니다. 기본적으로 Jev와 Gemini가 서로 대체합니다. 대체 응답을 같은 모델로 다시 검토하지 않습니다.
 - `first_attempt_seconds`(0.5~5.5초)를 지정하면 첫 판단 모델이 쓸 수 있는 시간을 그만큼으로 줄여 대체 모델이 시도할 시간을 남깁니다. 기본값 `null`은 첫 모델이 6초를 모두 쓸 수 있는 기존 동작입니다. `calibration.cost_budget`을 지정했거나 시도할 수 있는 대체 모델이 없으면 적용하지 않습니다. 느리지만 정상인 응답을 중단할 수 있으므로 응답 시간을 확인한 뒤 정하세요.
@@ -173,13 +181,18 @@ $$
 
 - `calibration.quality_dial`은 `cost`, `balanced`, `quality` 중 하나입니다. `threshold`와 `max_escalations`를 직접 지정하면 해당 값이 우선합니다. `escalation_thresholds`에서 모델별 기준도 정할 수 있습니다.
 - `cost_prices`는 모델 이름을 키로, 입력과 출력 각각 100만 토큰당 달러 단가를 `{"input": 1, "output": 3}`처럼 지정합니다. 예시는 가상 단가입니다. `telemetry`를 켜면 로컬에 사용량과 산출 가능한 비용을 기록합니다. `cost_incomplete`가 참이면 일부 비용을 확인할 수 없다는 뜻입니다.
-- `python -B -m decision_router.certify pairs.json --alpha 0.1 --delta 0.1`은 직접 정답을 확인한 첫 판단 기록에서 재평가 기준을 계산합니다. 입력은 `[판단 강도, 정답 여부]` 목록이고, 파일을 읽기만 하며 외부로 보내지 않습니다. 판단 강도에는 라우터가 기준과 비교하는 값을 넣으세요. 보정 프로필을 쓴다면 보정한 뒤의 값입니다. 결과의 `apply`를 설정에 옮기면 판단 강도가 그 기준 이상인 첫 판단의 오류율이 `alpha` 이하라는 진술이 `1 - delta` 이상의 확률로 성립합니다. 이 진술은 기록과 같은 분포의 입력에만 해당하고, 시험할 기준 목록을 정답을 보기 전에 정했을 때만 성립합니다. `cost_budget` 때문에 재평가를 생략한 판단은 포함하지 않습니다. 표본이 부족하면 기준을 내지 않고 `certified: false`와 멈춘 지점을 출력합니다. 계산한 기준은 정확한 정수 연산을 쓰는 별도 검사기(`decision_router/spec.py`)를 통과해야 인증으로 출력하며, 검사기가 거부하면 `checker_rejected`로 보고합니다. 통과한 결과의 `certificate`를 파일로 저장해 두면 `python -B -m decision_router.certify pairs.json --check certificate.json`으로 같은 기록에 대해 나중에 다시 확인할 수 있습니다. 검사기는 그 기준이 기록에 대해 유효한지만 확인하고, 더 낮은 기준이 가능한지는 확인하지 않습니다. `telemetry`에는 적용한 기준(`threshold`)과 출처(`threshold_source`: `per_model`, `explicit`, `dial:<이름>`)가 남습니다.
+- `python -B -m decision_router.certify pairs.json --alpha 0.1 --delta 0.1`은 직접 정답을 확인한 첫 판단 기록에서 재평가 기준을 계산합니다. 입력은 `[판단 강도, 정답 여부]` 목록이고, 파일을 읽기만 하며 외부로 보내지 않습니다. 판단 강도에는 라우터가 기준과 비교하는 값을 넣으세요. 보정 프로필을 쓴다면 보정한 뒤의 값입니다. 결과의 `apply`를 설정에 옮기면 판단 강도가 그 기준 이상인 첫 판단의 오류율이 `alpha` 이하라는 진술이 `1 - delta` 이상의 확률로 성립합니다. 이 진술은 기록과 같은 분포의 입력에만 해당하고, 시험할 기준 목록을 정답을 보기 전에 정했을 때만 성립합니다. `cost_budget` 때문에 재평가를 생략한 판단은 포함하지 않습니다. 표본이 부족하면 기준을 내지 않고 `certified: false`와 멈춘 지점을 출력합니다. 계산한 기준은 정확한 정수 연산을 쓰는 별도 검사기(`decision_router/spec.py`)를 통과해야 인증으로 출력하며, 검사기가 거부하면 `checker_rejected`로 보고합니다. 통과한 결과의 `certificate`를 파일로 저장해 두면 `python -B -m decision_router.certify pairs.json --check certificate.json`으로 같은 기록에 대해 나중에 다시 확인할 수 있습니다. 인증서에는 탐색이 멈춘 단계와 그 단계의 판단 수·오류 수(`stopped_at`)가 함께 적히고, 격자 끝까지 통과했으면 `"grid_exhausted"`가 적힙니다. `certify`는 명세의 `counts_at`과 `step_passes`로 그 단계가 실제로 실패하는지 다시 계산하고, 기준을 내지 못했으면 맨 위 단계가 실패하는지 확인합니다. 정확 계산으로는 통과하는 단계에서 탐색이 멈췄다면 `checker.discrepancy`에 `checker_disagrees_with_search`를 적습니다. 이때도 출력하는 기준은 탐색이 낸 더 보수적인 값입니다. `--check`의 `fixed_sequence_result`가 참이면 적힌 기준이 이 기록과 격자에서 고정 순서 시험이 멈추는 바로 그 지점이고, 거짓이면 기준은 유효하지만 더 낮은 기준도 통과할 수 있습니다. 격자 밖의 기준은 확인하지 않습니다. `telemetry`에는 적용한 기준(`threshold`)과 출처(`threshold_source`: `per_model`, `explicit`, `dial:<이름>`)가 남습니다.
+- 인증서의 `protocol`에는 `--model`로 지정한 모델, 라우터가 보내는 질문 틀의 SHA-256, 그 모델에 설정된 보정 프로필의 SHA-256(없으면 `null`)이 적힙니다. `--model`을 주지 않으면 Jev의 보정 프로필을 봅니다. `--check`에 `--model`을 함께 주면 지금 값과 비교해 `issued_under_this_protocol`과 다른 항목(`protocol_differs`)을 알려 줍니다. 거짓이면 다시 인증하세요. v0.10.0 이하에서 만든 인증서에는 이 기록이 없어 세 항목 모두 다르다고 나옵니다. `typesafe/jev-latest`는 공급자가 가리키는 모델을 바꿀 수 있는 별칭이므로 모델 이름이 같아도 같은 모델이라는 보장은 아닙니다. 사용자 분류표의 문구와 의도 표지 문장의 형식은 질문 틀 해시에 들어가지 않으므로, 분류표를 바꿨다면 해시가 같아도 다시 인증하세요. 프로토콜이 달라도 라우터가 기준 적용을 막지는 않습니다. 재평가는 Jev의 첫 판단에만 적용되므로, `--model`로 Wiz나 Gemini의 기준을 계산해 `escalation_thresholds`에 넣어도 라우터는 그 값을 쓰지 않습니다.
 - 기준 0.8은 채점 규칙으로 읽을 수 있습니다. 판단 강도가 정답일 확률과 같다면, 강도가 기준 t 이상일 때만 첫 판단을 유지하는 규칙은 ‘맞으면 +1점, 틀리면 −t/(1−t)점, 재평가하면 0점’으로 채점할 때 기대 점수가 가장 높습니다([Kalai 외, arXiv:2509.04664](https://arxiv.org/abs/2509.04664)). t = 0.8이면 틀린 판단 하나가 맞은 판단 넷만큼 감점됩니다. 이 해석은 `calibration.models`에 Jev의 보정 프로필을 넣었을 때만 맞습니다. 기본 설정에는 보정 프로필이 없어 판단 강도가 보정하지 않은 값이고, 그 값은 정답일 확률이 아닙니다. 재평가도 실제로는 0점이 아닙니다. Gemini 호출 비용이 들고, 재평가한 답도 틀릴 수 있습니다.
 - 보정 프로필은 `"models": {"typesafe/jev-latest": [{"max_x": 0.7, "p": 0.6}, {"max_x": 1.0, "p": 0.9}]}`처럼 `calibration` 안에 적습니다. `max_x`는 판단 강도 구간의 위 끝이고 `p`는 그 구간에서 직접 확인한 정답률입니다. `max_x`는 커지고 `p`는 작아지지 않게 적으며, 모델 8개와 구간 64개까지 넣을 수 있습니다. 재평가 여부는 첫 판단을 낸 Jev의 프로필로 정합니다. 프로필을 만들어 주는 명령은 없습니다.
-- 인증 도구는 **한 번만** 돌린다고 가정한 계산입니다. 기록 수를 정답을 확인하기 전에 정하고, 그만큼 모은 기록으로 한 번 실행하세요. `certified: false`가 나온 뒤 라벨을 더 모아 통과할 때까지 다시 돌리거나, 결과를 보며 실행할 때를 고르면 `1 - delta`가 성립하지 않습니다. 예를 들어 `alpha`와 `delta`가 0.1이고 시험할 기준이 하나뿐이며, 라벨을 단 첫 판단이 모두 그 기준 이상이고 실제 오류율이 0.11이라고 합시다. 기록 200건으로 한 번만 실행하면 잘못 인증될 확률은 0.039입니다. 200건이 될 때까지 라벨을 하나 달 때마다 다시 돌리고 처음 통과할 때 멈추면 0.207, 10건마다 돌리면 0.148로 오릅니다. 실제 오류율이 경계값 0.10이면 인증될 확률이 세 경우에 0.093, 0.303, 0.238이고, 0.10을 조금이라도 넘으면 잘못 인증될 확률이 이 값에 가까워집니다. 여러 번 실행할 계획이라면 횟수 m을 미리 정하고(예: 기록이 100건, 200건, 300건일 때 한 번씩이면 m = 3) 매번 `--delta`에 `delta`를 m으로 나눈 값을 넣으세요. 모델 m개에 각각 인증한 결과를 함께 믿으려면 같은 방법으로 나눕니다. 나눈 값은 올리지 말고 내림합니다(예: 0.1을 3으로 나누면 0.0333).
+- 인증 도구는 **한 번만** 돌린다고 가정한 계산입니다. 기록 수를 정답을 확인하기 전에 정하고, 그만큼 모은 기록으로 한 번 실행하세요. `certified: false`가 나온 뒤 라벨을 더 모아 통과할 때까지 다시 돌리거나, 결과를 보며 실행할 때를 고르면 `1 - delta`가 성립하지 않습니다. 예를 들어 `alpha`와 `delta`가 0.1이고 시험할 기준이 하나뿐이며, 라벨을 단 첫 판단이 모두 그 기준 이상이고 실제 오류율이 0.11이라고 합시다. 기록 200건으로 한 번만 실행하면 잘못 인증될 확률은 0.039입니다. 200건이 될 때까지 라벨을 하나 달 때마다 다시 돌리고 처음 통과할 때 멈추면 0.207, 10건마다 돌리면 0.148로 오릅니다. 실제 오류율이 경계값 0.10이면 인증될 확률이 세 경우에 0.093, 0.303, 0.238이고, 0.10을 조금이라도 넘으면 잘못 인증될 확률이 이 값에 가까워집니다. 여러 번 실행할 계획이라면 횟수 m을 미리 정하고(예: 기록이 100건, 200건, 300건일 때 한 번씩이면 m = 3) 매번 `--planned-runs m`을 주세요. `delta`를 m으로 나눈 값을 검사기가 읽는 십진수로 내림해 인증하고, 출력의 `planned_runs`에 지정한 값(`user_delta`)과 실제로 쓴 값(`effective_delta`)을 함께 적습니다(예: 0.1을 3으로 나누면 0.0333333). 모델 m개에 각각 인증한 결과를 함께 믿으려면 같은 방법으로 나눕니다. 근거는 합집합 한계(union bound)이며, 정한 횟수를 넘겨 실행하거나 정답을 보며 실행 시점을 고른 경우는 포함하지 않습니다. 나누면 필요한 기록이 늘어납니다. 오류가 하나도 없을 때 `alpha` 0.1에서 기준을 내려면 `delta`가 0.1이면 22건, 0.1을 5로 나누면 38건이 필요합니다.
 - 인증용 기록은 첫 판단 전부에 라벨을 달거나, 정답을 보기 전에 정한 일부(예: 무작위로 고른 판단)에만 다세요. 틀려 보이는 판단만 골라 확인하면 기록이 실제 입력과 다른 분포가 됩니다. 보정 프로필을 쓴다면 프로필을 맞추는 데 쓴 기록과 인증에 쓰는 기록이 겹치지 않게 나누세요. 같은 기록으로 보정하고 인증하면 보정이 그 기록의 우연한 패턴까지 맞춰 오류율을 낮게 보이게 할 수 있습니다.
-- 판단 강도는 화면과 기록에 정확한 값으로 나오지 않습니다. 훅 출력에는 Noul의 P(yes)만 소수 셋째 자리로 나오고(판단 강도는 그중 큰 쪽인 max(p, 1−p)이며 보정 전 값입니다), 선택과 점수의 강도는 나오지 않습니다. `telemetry`는 기준과 비교한 판단 강도를 소수 넷째 자리로 반올림해 남깁니다. 라우터는 반올림하지 않은 값을 기준과 비교하므로, 기준보다 0.00005 미만 낮은 강도도 기록에는 기준과 같은 값으로 보입니다. 예를 들어 실제 강도 0.79996은 재평가로 가지만 기록에는 0.8로 남습니다. 이 기록으로 인증용 기록을 만들 때는 기준과 같은 값으로 남은 판단이 실제로 재평가됐는지 `escalated`로 확인하세요.
+- 판단 강도는 화면과 기록에 정확한 값으로 나오지 않습니다. 훅 출력에는 Noul의 P(yes)만 소수 셋째 자리로 나오고(판단 강도는 그중 큰 쪽인 max(p, 1−p)이며 보정 전 값입니다), 선택과 점수의 강도는 나오지 않습니다. `report_detail`을 켜면 판단 줄의 `s`를 기준과의 비교가 뒤집히지 않는 자릿수로 보여 줍니다(예: 0.79996). `telemetry`는 기준과 비교한 판단 강도를 소수 넷째 자리로 반올림해 남깁니다. 라우터는 반올림하지 않은 값을 기준과 비교하므로, 기준보다 0.00005 미만 낮은 강도도 기록에는 기준과 같은 값으로 보입니다. 예를 들어 실제 강도 0.79996은 재평가로 가지만 기록에는 0.8로 남습니다. 이 기록으로 인증용 기록을 만들 때는 기준과 같은 값으로 남은 판단이 실제로 재평가됐는지 `escalated`로 확인하세요.
 - `calibration.cost_budget`은 **추가 판단의 예상 비용**을 제한합니다. 첫 판단 비용에 같은 토큰 수를 다음 모델 단가로 계산한 값을 더합니다. 예산을 넘거나 단가·사용량을 모르면 추가 판단을 생략합니다. 첫 시도와 도구 검색은 이 제한 밖에 있고, 실제 토큰 수도 달라질 수 있습니다.
+- `report_detail`을 켜면 판단 줄에 판단 강도 `s`와 그 근거, 비교한 기준을 붙입니다. 예: `s=0.83 (basis: model-reported, uncalibrated; review if s<0.8, dial:balanced)`. 보정 프로필이 있으면 `calibrated profile <해시 8자리>, raw 0.91 -> 0.83`처럼 프로필 해시와 보정 전 값을 함께 적습니다. 이 8자리는 `certify`가 인증서의 `protocol`에 적는 `calibration_profile_sha256`의 앞 8자리와 같습니다. 재평가할 수 없는 경로는 그 이유를 적습니다(예: `no review: recovered answer`). `s`는 모델이 보고한 값이나 보정한 값이며 오류율을 보장하지 않습니다.
+- `daily_call_cap`(1~100000 정수)과 `daily_cost_cap_usd`(0보다 크고 1000000 이하인 달러 금액)는 UTC 기준 하루의 외부 호출 시도 수와 예상 비용에 로컬 상한을 둡니다. 기본값 `null`은 아무것도 세지 않고 상태 파일도 만들지 않습니다. 설정하면 전송 직전마다 상한을 확인하고, 실패한 시도를 포함한 모든 시도를 상태 폴더(기본값 사용자 홈의 `.agentic-vault-decision-router/state`, `AVDR_STATE_DIR`로 변경)의 `daily_usage.sqlite3`에 셉니다. 상한에 이르면 00:00 UTC까지 더 보내지 않고 `Local daily cap reached (N calls, est. $X) until 00:00 UTC; nothing was sent or billed for this submission.`처럼 알립니다. 같은 제출에서 이미 보낸 호출이 있으면 그 수를 알리고, 받은 판단이나 1단계 후보는 그대로 씁니다.
+- `daily_cost_cap_usd`는 다섯 모델 모두의 `cost_prices`가 있을 때만 유효합니다. 예상 비용은 검증된 응답의 토큰 수로만 계산합니다. 실패한 시도의 비용은 들어가지 않고 알림에 `without a cost estimate`로 따로 셉니다. 비용은 응답을 받은 뒤에야 알 수 있으므로 상한을 넘기는 호출은 보내지고, 다음 호출부터 막힙니다. 실제 청구액과 다를 수 있습니다.
+- 상태 파일을 0.15초 안에 읽거나 쓸 수 없으면 아무것도 보내지 않습니다. 여러 제출이 동시에 실행되면 호출 수 상한은 지켜지지만, 비용 상한은 진행 중인 호출만큼 넘을 수 있습니다. 상한 설정이 잘못되면(단가가 빠진 `daily_cost_cap_usd` 포함) 다른 설정과 마찬가지로 설정 전체를 쓰지 않으므로 **상한 없이** 기본 라우팅으로 진행합니다. 알림에 나온 키를 고치세요.
 
 ### 태깅과 피드백
 
@@ -195,6 +208,8 @@ $$
 - 기본 모드의 BM25는 고른 의도 표지의 핵심어만 봅니다. 고정 머리말 `Local intent descriptors:`, 검색을 시작한 표지 `find tools or information`, 연결어 `or`는 BM25 질의에 넣지 않습니다. 그래서 이름·설명·예문·`body`에 `find`·`tools`·`or` 같은 낱말이 있다는 이유만으로 BM25 점수를 받는 도구는 없습니다. 임베딩과 재정렬에는 전과 같이 의도 표지 문장 전체를 보냅니다. 선택 구간을 보냈다면 BM25도 그 원문으로 계산합니다. BM25는 로컬에서만 계산합니다.
 - 카탈로그 항목의 `body`(최대 4,000자)는 로컬 BM25 색인에만 사용합니다. 임베딩·재정렬 요청과 호스트에 돌아가는 결과에는 포함하지 않습니다.
 - 재정렬한 후보에 붙는 `score`는 재정렬 모델이 매긴 관련도 점수이고 확률이 아닙니다. 0.9를 ‘90% 맞는다’로 읽지 말고, 같은 목록 안에서 순서를 비교하는 데 쓰세요. `rerank_min_score`는 이 점수와 같은 척도로 비교하므로 자신의 질의 몇 건에서 점수를 확인한 뒤 정하세요. 재정렬 모델이 바뀌면 척도도 달라질 수 있습니다. `rerank_min_gap_ratio`(0 초과 1 이하)를 지정하면 1위 점수에 이 비율을 곱한 값보다 낮은 후보를 뺍니다. 1위 점수가 0보다 클 때만 적용합니다.
+- `report_detail`을 켜면 후보 목록 JSON 뒤에 각주 한 문장을 붙입니다. 재정렬 뒤 남은 후보 중 보인 수와 상한(`rerank_max_results`), 1단계 후보 수와 25개 자리를 모두 채웠는지, `rerank_min_score`·`rerank_min_gap_ratio`로 뺀 수, 정렬 규칙(어떤 융합으로 1단계 후보를 골랐는지, 점수는 같은 목록 안에서만 비교하며 확률이 아니라는 것)을 적습니다.
+- `rerank_min_score`로 후보가 모두 빠지면 기권 문구에 최고 점수, 기준, 비교한 후보 수를 넣고, 맞는 도구가 없다는 증거가 아니라고 밝힙니다. 예: `No matching catalog tool (abstained: best 0.4 < min 0.95 over 3 candidates; not proof that no suitable tool exists); handle directly without fabricating tool calls.` 이 설정을 쓰지 않으면 문구는 그대로입니다.
 - `tool_provenance`를 켜면 후보마다 `found_by`가 붙습니다. `dense`는 임베딩 순위만으로, `dense+bm25`는 의도 표지의 핵심어나 선택 구간의 낱말이 BM25 색인에서도 일치한 후보입니다. 직접 지정한 후보는 `named`, 카탈로그 전체를 재정렬한 경우는 `catalog`입니다. 두 근거를 하나의 점수로 합쳐 표시하지 않습니다.
 - `catalog_lint`는 도구 이름과 설명에서 “항상 이 도구를 사용”, “most effective function”처럼 도구를 설명하는 대신 선택하는 쪽에 지시하거나 자신을 최상급으로 내세우는 문구를 찾습니다. `flag`는 해당 후보에 `flags`를 붙이고, `drop`은 임베딩 전에 후보에서 제외한 뒤 제외한 수를 알립니다. 기본값은 `off`입니다.
 
@@ -205,7 +220,7 @@ $$
 > 카탈로그가 크면 체크아웃한 저장소에서 `python -B -m decision_router.index`를 실행해 벡터를 미리 준비하세요. 바뀐 정의만 전송합니다. 사전 준비를 생략하면 첫 검색에 이 작업의 비용과 지연이 포함됩니다.
 
 > [!WARNING]
-> 플러그인을 활성화하면 새 제출마다 외부 요청을 시도해 과금될 수 있습니다. 검색 뒤 재정렬이나 Jev 뒤 재평가가 이어지면 한 제출에서 모델을 여러 번 호출합니다.
+> 플러그인을 활성화하면 새 제출마다 외부 요청을 시도해 과금될 수 있습니다. 검색 뒤 재정렬이나 Jev 뒤 재평가가 이어지면 한 제출에서 모델을 여러 번 호출합니다. 하루 호출 수나 예상 비용에 상한이 필요하면 `daily_call_cap` 또는 `daily_cost_cap_usd`를 설정하세요.
 
 한 제출에서 모델을 호출할 수 있는 시간은 총 **6초**입니다. 2단계 재정렬만 실패하면 1단계 후보를 사용합니다. 키가 비었으면 네트워크 전송 전에, 인증 거절·시간 초과·응답 형식 오류가 있으면 해당 단계에서 알리고 원래 작업을 계속합니다. [중복 제출 처리와 호스트별 실패 표시](docs/installation.md#제출과-오류-처리)
 
@@ -225,16 +240,18 @@ python -B -m decision_router.gate
 | `runtime_shortlist` | 기존 6개 예문의 임베딩 순위를 고정한 뒤 재정렬 직전 후보 위치를 확인합니다. 5건에는 등록 도구명이 들어 있습니다. |
 | `component_simulations` | 원문과 의도 표지 핵심어의 BM25 비교, 미리 지정한 정오표를 이용한 승급 실험 등 개별 진단입니다. 실제 요청의 정확도는 여기서 추정할 수 없습니다. |
 | `certified_threshold` | 고정 표본 24건으로는 기준을 인증할 수 없다는 결과를 그대로 보고합니다. 별도 모의 실험 300회에서는 인증한 기준이 실제 오류율 한도를 넘은 비율이 `delta` 이하인지 확인합니다. 탐색이 낸 기준은 모두 정확 검사기를 거치며, 검사기가 거부한 건수(`exact_checker.rejected`)가 0이어야 통과합니다. |
-| `decision_router.gate` | 인증의 정의가 담긴 `spec.py`, 게이트, 기본 검증 테스트의 SHA-256이 `SPEC_LOCK.sha256`과 같은지, `spec.py`가 `fractions.Fraction` 외에는 가져오지 않는지, 깨끗한 인터프리터에서 실제로 적재되는 모듈이 예상한 두 개뿐인지 확인합니다. 정적 검사와 적재 검사가 다르면 적재 검사를 따릅니다. |
+| `decision_router.gate` | 인증의 정의가 담긴 `spec.py`, 게이트, 기본 검증 테스트의 SHA-256이 `SPEC_LOCK.sha256`과 같은지, `spec.py`가 `fractions.Fraction` 외에는 가져오지 않는지 확인합니다. 깨끗한 인터프리터에서 명세를 불러와 예시 인증서 13개(판정마다 하나, 보조 함수의 조기 반환마다 하나)를 확인하면서 세 가지를 봅니다. 실제로 적재되는 모듈이 예상한 두 개뿐인지, `spec.py`의 실행 가능한 문장이 모두 한 번 이상 실행됐는지(`sys.settrace`), 확인하는 동안 PEP 578 감사 이벤트가 하나도 없는지입니다. 정적 검사와 적재 검사가 다르면 적재 검사를 따릅니다. 문장이 한 번 실행됐다고 모든 입력에서 옳다는 뜻은 아니고, 감사 훅은 감사 대상 동작만 보므로 격리 장치가 아닙니다. |
 | `description_lint` | 정상 설명 26건이 표시되지 않고, 조작 문구를 넣은 설명 12건이 모두 표시되는지 확인합니다. |
 
 `calibration_cascade.bootstrap`의 구간과 `tool_retrieval.convex_fusion_diagnostic`은 보고만 하고 통과 여부에는 반영하지 않습니다. `telemetry`를 켠 뒤 `python -B -m decision_router.evaluate --telemetry script`를 실행하면 로컬 기록의 재평가 비율을 문자 종류별(`hangul`, `latin`, `mixed`, `other`)로 묶어 봅니다. `route`, `model`, `quality_dial`, `threshold_source`로도 묶을 수 있고, 외부 요청은 하지 않습니다.
+
+`telemetry` 기록의 각 줄에는 형식 표시 `"schema": "avdr.telemetry/2"`와 단계별 기록 `stages`가 있습니다. 이전 판이 쓴 줄에는 둘 다 없습니다. 단계(`embed`, `rerank`, `jev`, `gemini`, `wiz`)마다 상태, 걸린 시간(`ms`), 전송 시도 수(`calls`)를 남깁니다. 상태는 `ok`, `failed:<오류 코드>`(실패 시점 `send_stage` 포함), `skipped:<이유>`(`cache_hit`, `circuit_open`, `cost_budget`), `unavailable:budget`(시작하기 전에 시간을 다 씀), `not_attempted:local_cap`(하루 상한) 중 하나입니다. 필요하지 않았던 단계는 남기지 않습니다. 라우팅 전체 시간은 기존 `latency_ms`이며 파이썬 시작 시간은 포함하지 않습니다. `--telemetry` 출력에는 형식별 줄 수(`schemas`), 단계별 상태 수와 성공한 단계 시간의 중앙값·p90·p95·최댓값(`stages`), 전체 시간 분포(`total_ms`)가 추가됩니다. `first_attempt_seconds`를 정하기 전에 `stages.jev.ok_ms`를 확인하세요. Windows의 Python 3.12 이하에서는 시간 단위가 약 16ms여서 짧은 단계가 0으로 기록될 수 있습니다.
 
 설치된 CLI가 있으면 `python -B scripts/verify_hosts.py`로 [임시 프로필에서 설치와 훅을 확인](docs/installation.md#임시-프로필에서-설치-검증)합니다. GitHub Actions에서 **Run workflow**의 `verify_hosts`를 선택해 Ubuntu에서도 검사할 수 있습니다.
 
 **유료 API 검사**는 `python -B -m decision_router.evaluate --live`로 따로 실행합니다. 개인 설정과 저장 상태를 격리하고 고정된 공개 예문 8건에 최대 20회 요청합니다. 종료 코드 0은 측정 완료를 뜻하며, 기대 결과와 일치했는지는 `all_pass`와 각 문항의 `passed`로 확인합니다.
 
-[GitHub Actions 실행 기록](https://github.com/Technoetic/agentic-vault-decision-router/actions/workflows/test.yml) · [v0.10.0 릴리스 노트](docs/releases/v0.10.0.md) · [참고 문헌](docs/references.md) · [참고 문헌과 다른 점](docs/deviations.md)
+[GitHub Actions 실행 기록](https://github.com/Technoetic/agentic-vault-decision-router/actions/workflows/test.yml) · [v0.11.0 릴리스 노트](docs/releases/v0.11.0.md) · [참고 문헌](docs/references.md) · [참고 문헌과 다른 점](docs/deviations.md)
 
 <details>
 <summary><strong>라우터 소스와 파일별 역할</strong></summary>
@@ -244,18 +261,18 @@ python -B -m decision_router.gate
 decision_router/    ← 라우터 패키지 (Python 3.10+ 표준 라이브러리 전용)
 ├── __init__.py     ← 파이썬 패키지 선언
 ├── bandit.py       ← 첫 모델 선택, 검증된 피드백 집계와 선택적 감쇠
-├── cache.py        ← 검증형 결정 캐시, 서킷브레이커, 비민감 원격계측과 그룹별 요약
+├── cache.py        ← 검증형 결정 캐시, 서킷브레이커, 비민감 원격계측·단계별 기록과 요약, 하루 상한 상태
 ├── calibration.py  ← 마진·엔트로피, PAVA 등단조 보정, 캐스케이드 합의 중재, 재평가 기준 인증
 ├── catalog.py      ← 도구 카탈로그, TDWA·BM25 융합 검색, 설명 문구 점검, float32 BLOB 캐시, 리랭커 기권
-├── certify.py      ← 라벨링한 판단 기록에서 재평가 기준을 계산하고 인증서를 다시 확인하는 명령
+├── certify.py      ← 라벨링한 판단 기록에서 재평가 기준을 계산하고 인증서(멈춘 지점·프로토콜 포함)를 다시 확인하는 명령
 ├── evaluate.py     ← 오프라인 회귀 검사, 원격계측 요약, 선택적 실모델 평가
 ├── feedback.py     ← 일회용 확인 코드로 첫 판단의 정오 기록
-├── gate.py         ← 명세 잠금 대조, 구문 트리 검사, 실제 적재 모듈 검사
+├── gate.py         ← 명세 잠금 대조, 구문 트리 검사, 실제 적재 모듈·실행 줄·감사 이벤트 검사
 ├── host.py         ← 호스트 이벤트와 중복 제출 처리
 ├── index.py        ← 도구 벡터 사전 생성 명령
 ├── inputs.py       ← NFKC/UTS #39 정규화, 부정어 가드, 3단 최소화·의도 표지 추출
 ├── providers.py    ← BizRouter Keep-Alive 요청, 점수 보존 리랭크, 응답 검증, 단계별 시간 배분
-├── router.py       ← 모델 선택, 보정 기반 재평가, 합의 표기
+├── router.py       ← 모델 선택, 보정 기반 재평가, 합의 표기, 판단 근거·전송 내역 표시, 하루 상한 처리
 └── spec.py         ← 잠긴 명세: 인증의 정의와 정확 정수 검사기 (fractions.Fraction만 사용)
 SPEC_LOCK.sha256    ← spec.py, gate.py, tests/test_spec_sanity.py의 SHA-256 기록
 ```
@@ -264,3 +281,9 @@ SPEC_LOCK.sha256    ← spec.py, gate.py, tests/test_spec_sanity.py의 SHA-256 �
 </details>
 
 **공급자 문서**　[검색·재정렬 API](https://bizrouter.ai/docs/embeddings) · [판단 API](https://bizrouter.ai/docs/decisions) · [Jev 모델 지정](https://bizrouter.ai/docs/systemone)
+
+<a name="라이선스"></a>
+
+## 📄 라이선스
+
+[MIT 라이선스](LICENSE)로 배포합니다. GitLab·Square 토큰 형식은 [gitleaks](https://github.com/gitleaks/gitleaks)(MIT)의 기본 규칙을 따랐고, 그 고지는 [제3자 고지](THIRD_PARTY_NOTICES.md)에 있습니다.

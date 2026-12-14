@@ -1,12 +1,13 @@
 {
   "name": "agentic-vault-decision-router",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Route ordinary prompts across decision and tool-search models using one BizRouter API key and return routing context to the host.",
   "author": {
     "name": "Technoetic"
   },
   "homepage": "https://github.com/Technoetic/agentic-vault-decision-router",
   "repository": "https://github.com/Technoetic/agentic-vault-decision-router",
+  "license": "MIT",
   "hooks": "./.codex-plugin/hooks.json",
   "interface": {
     "displayName": "Agentic Vault Decision Router",

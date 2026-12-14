@@ -6,9 +6,10 @@ Every row of `references.md` whose role starts with "Adopted" or "Partial adopti
 
 ## How this document was produced, and how far to trust it
 
-- **The repository side** of each entry was written from the code at v0.8.0, read line by line. The entries for UTS #39, gitleaks and detect-secrets were written, and the Reciprocal Rank Fusion entry extended, from the code at v0.10.0. Where a statement about the code is covered by a test, the entry names it.
+- **The repository side** of each entry was written from the code at v0.8.0, read line by line. The entries for UTS #39, gitleaks and detect-secrets were written, and the Reciprocal Rank Fusion entry extended, from the code at v0.10.0. The entries for arXiv:2605.27752, Certifying algorithms, PEP 578, Hypothesis, Metamorphic Testing and the AstroQ object route were written, and the Trust or Escalate, symmetric-q-stability-lean and LiteLLM entries amended, from the code at v0.11.0. Where a statement about the code is covered by a test, the entry names it.
 - **The source side** of each entry was read through an automated page-fetch tool that answers questions about a page with a small language model. Those answers are summaries. No sentence below is a quotation, and no entry was checked against the source by a person. An entry can therefore misdescribe its source. Treat the source side as a reading aid and read the paper before relying on it.
 - One page did not open through that tool: the ACM page for the Reciprocal Rank Fusion paper. Its entry rests on the widely known content of that source and is marked. For v0.10.0, the UTS #39 page (Revision 34), the Unicode data file `DerivedCoreProperties-18.0.0.txt`, the gitleaks rule file and the detect-secrets plugin file were downloaded as raw text and read directly by the implementing agent (a language model), not through the summarising tool. Those three entries say so. For v0.9.0, the sentence about Nasr et al. in the Spotlighting entry was read the same way, from the arXiv HTML full text.
+- For v0.11.0, no source was opened again while the entries were written. Each of the five verification and calibration entries says what the research record says was read (an abstract, Crossref metadata or the PEP page); the author names in `references.md` were checked against Crossref and the arXiv abstract page. The AstroQ entry was read from the connector's tool descriptions, loaded as text, not through the page-fetch tool.
 - Of arXiv:2612.11578, only the abstract was read. The verification practices were taken from the accompanying repository's own documents.
 
 Each entry uses three labels:
@@ -39,7 +40,7 @@ This is the only place where the plugin prints a statistical statement, so it ge
 | Threshold set | A set of confidence thresholds scanned downward. | A finite grid fixed before the labels are read: 0.99 down to 0.50 in steps of 0.01 by default, at most 200 steps. The tool cannot see when the grid was chosen. |
 | Confidence signal | "Simulated Annotators": several prompts with different in-context examples, averaged. | The strength the model reports for its own answer (`max(p, 1 - p)` or `confidence`), after the isotonic profile when one is configured. |
 | What is judged | Agreement of an LLM judge with human annotation. | Correctness of the first routing judgment, as labelled by the user. |
-| Cascade | Each judge has its own threshold, calibrated on the cases earlier judges abstained on, with `delta` divided among the judges. | One threshold per run of the command, for one model's first judgment. Nothing divides `delta`. Running the command for several models and applying every result gives a weaker joint statement than each result alone. |
+| Cascade | Each judge has its own threshold, calibrated on the cases earlier judges abstained on, with `delta` divided among the judges. | One threshold per run of the command, for one model's first judgment. Nothing divides `delta` unless `--planned-runs M` is given, which certifies each run at `delta / M` rounded down, for runs or models planned before any label was seen (union bound). Running the command for several models and applying every result gives a weaker joint statement than each result alone. |
 | Low confidence | The last judge abstains. | A judgment below the threshold goes to another model for re-evaluation. The final answer is returned even when its strength is low. |
 | Arithmetic | Not examined. | A floating-point search (`calibration.certify_threshold`) proposes a threshold. An exact integer checker (`decision_router/spec.py`) then decides, and a result the checker rejects is reported as not certified. `alpha` and `delta` are read as plain decimal strings, so `0.1` means one tenth. |
 | Limits | Not examined. | At most 20,000 records, `delta` below one half, `alpha` and `delta` at most 40 characters. With no errors at all, at least 22 kept judgments are needed at `alpha = delta = 0.1`. |
@@ -47,7 +48,7 @@ This is the only place where the plugin prints a statistical statement, so it ge
 **Not implemented**
 
 - Simulated Annotators, per-judge calibration and abstention.
-- Any claim that the threshold is the lowest one that could be certified. The checker confirms that a stated threshold is valid for the records. A more cautious threshold from the same grid also passes.
+- Any claim about thresholds outside the grid. The checker confirms that a stated threshold is valid for the records, and a more cautious threshold from the same grid also passes. Since v0.11.0 the certificate records where the walk stopped, and `certify` confirms with `spec.counts_at` and `spec.step_passes` that this next step fails (`fixed_sequence_result` in `--check`). A search that stopped above that point is reported (`checker.discrepancy`) and not corrected.
 - Judgments whose re-evaluation was skipped because of `cost_budget` are outside the statement.
 
 **What the statement rests on**
@@ -56,11 +57,23 @@ The Lean project this practice was taken from sorts its trust base into three pa
 
 | Part | Contents |
 |---|---|
-| **Trusted.** If one of these is wrong, the statement can be wrong and nothing in this repository will notice. | `decision_router/spec.py`, which is the whole definition of "certified". Python's integer and `fractions.Fraction` arithmetic. The paper's argument that the binomial test gives the stated guarantee, which is not re-derived here. The labels being right. The records being an independent sample of the inputs the threshold will later be applied to. The grid having been fixed before the labels were read. `decision_router/gate.py` and SHA-256, for what the gate reports. |
-| **Checked.** A failure here is reported. | Every result of the search, by the exact checker (`certify.checked`). A certificate from elsewhere, by `python -B -m decision_router.certify pairs.json --check certificate.json`. The bytes of the three locked files, against `SPEC_LOCK.sha256`. What the specification imports and which modules it loads, by `python -B -m decision_router.gate`. The checker's arithmetic against the textbook sum on every small case, in `tests/test_spec_sanity.py`. The 300-trial simulation in `decision_router.evaluate`, counted after the checker. |
+| **Trusted.** If one of these is wrong, the statement can be wrong and nothing in this repository will notice. | `decision_router/spec.py`, which is the whole definition of "certified". Python's integer and `fractions.Fraction` arithmetic. The paper's argument that the binomial test gives the stated guarantee, which is not re-derived here. The labels being right. The records being an independent sample of the inputs the threshold will later be applied to. The grid having been fixed before the labels were read. `decision_router/gate.py` and SHA-256, for what the gate reports. That the model behind a model id did not change: `typesafe/jev-latest` is an alias the provider can move, and the protocol block cannot see that. |
+| **Checked.** A failure here is reported. | Every result of the search, by the exact checker (`certify.checked`). A certificate from elsewhere, by `python -B -m decision_router.certify pairs.json --check certificate.json`. The bytes of the three locked files, against `SPEC_LOCK.sha256`. What the specification imports and which modules it loads, by `python -B -m decision_router.gate`. The checker's arithmetic against the textbook sum on every small case, in `tests/test_spec_sanity.py`. The 300-trial simulation in `decision_router.evaluate`, counted after the checker. Where the walk stopped, by `certify.confirm_stop` with the specification's `counts_at` and `step_passes`, for every result and on `--check`. The protocol a certificate was issued under (model, question-template digest, calibration-profile digest), by `--check --model`. Every statement of `spec.py` running on at least one of thirteen sample certificates, and no audited event while they run, by `python -B -m decision_router.gate`. Five seeded properties of the search-plus-checker pipeline, and the exact tail against a direct `Fraction` sum up to 20,000 records, in `tests/test_v0110_properties.py`. |
 | **Not trusted.** These may be wrong without affecting the statement. | The floating-point search and `binomial_cdf`. Any certificate file. Comments and docstrings outside `spec.py`. |
 
 The lock is a review aid, not a seal. Anyone who can edit `spec.py` can also write a new lock. What the lock gives is that a change to the definition cannot pass unnoticed: the tests fail until the lock is rewritten, and the rewritten lock shows up as its own line in the diff.
+
+### [Same Answer, Different Confidence: Protocol Sensitivity in LLM Confidence Calibration (arXiv:2605.27752)](https://arxiv.org/abs/2605.27752)
+
+Read: abstract only (arXiv API record, per the research file). The paper was not read.
+
+- **Same**: a confidence score is treated as a product of the protocol that elicited it, so a threshold derived from scores is recorded together with that protocol. The abstract reports that most of the shift comes from changes to the instruction, so the router's instructions are what the digest covers.
+- **Differs**: the paper measures how verbalized and token confidences of open LLMs move with the protocol. Nothing is measured here. The certificate records three things: the SHA-256 of the questions `router._question` builds with fixed placeholder inputs, the model named with `--model`, and the SHA-256 of the calibration profile the settings give that model. `--check --model` compares them with the current values. Whether the decision API's strength moves with the template wording is untested. A matching model id does not prove the same model, since `typesafe/jev-latest` is an alias the provider can move.
+- **Not implemented**:
+  - refusing a certified threshold at run time when the protocol differs;
+  - a response-schema version;
+  - the paper's reporting checklist for live evaluation;
+  - the user's label text and the framing of the state in the digest.
 
 ## 2. Verification practices
 
@@ -73,15 +86,47 @@ The repository accompanies [arXiv:2612.11578](https://arxiv.org/abs/2612.11578),
 | Locked specification | The statements to be proved live in specification files that import only the standard library, and a digest file pins their bytes. | `decision_router/spec.py` imports only `fractions.Fraction`. `SPEC_LOCK.sha256` pins it, the gate and the sanity tests. |
 | Checker apart from data | Numerical certificates are produced by programs outside the proof and accepted only by a small checker, with a theorem that the checker is sound. | The threshold is produced by a floating-point search and accepted only by the exact checker. **There is no soundness theorem.** The checker is short, has no branch on floating-point values, and is compared with the textbook sum in tests. |
 | Deviations document | Lists where the formal proof differs from the manuscript. | This document. It compares code with cited sources, and its source side comes from summarised reading. |
-| Two gates | A text scan with comments and strings removed, and a second gate over what the proof kernel reports the theorems depend on. The second is the authoritative one. | A scan of the syntax tree of `spec.py` (imports, forbidden names, calls to `float`, true division, fractional literals), and a second gate that starts a clean interpreter, imports the specification, runs three sample certificates and lists the modules that were loaded. |
+| Two gates | A text scan with comments and strings removed, and a second gate over what the proof kernel reports the theorems depend on. The second is the authoritative one. | A scan of the syntax tree of `spec.py` (imports, forbidden names, calls to `float`, true division, fractional literals), and a second gate that starts a clean interpreter, imports the specification, runs thirteen sample certificates (one for each verdict and each early return of the helpers), lists the modules that were loaded, records which statements of `spec.py` ran (`sys.settrace`; every statement must run) and records PEP 578 audit events (none may occur while the samples run). |
 
 **Differs**
 
 - Nothing here is proved. A Lean kernel checks every step of a proof. Here a test compares outputs on finitely many cases.
-- The second gate sees what importing the specification and running three certificates loads. It is not a dependency analysis of every path through the code. The syntax scan covers the rest: an `import` anywhere in the file is reported, including inside a function.
+- The second gate sees what importing the specification and running thirteen certificates loads, executes and audits. Every statement runs on at least one sample, but a statement that ran once can do something else on other inputs, so this is still not an analysis of every path through the code. The syntax scan covers the rest: an `import` anywhere in the file is reported, including inside a function.
 - The Python interpreter and its standard library are in the trust base. Lean's kernel is far smaller.
 
 **Not implemented**: Lean, Mathlib, the paper's mathematics, and the exact rational and interval cross-checks of its certificates.
+
+### [Certifying algorithms (doi:10.1016/j.cosrev.2010.09.009)](https://doi.org/10.1016/j.cosrev.2010.09.009)
+
+Read: Crossref metadata and search snippets of the definition (a certifying algorithm returns a witness with its output, and a separate checker confirms the pair), per the research file. The paper was not read.
+
+- **Same**: the output carries a witness, and code apart from the program that produced it confirms the witness. The search's threshold now comes with where its walk stopped (`stopped_at`: the next grid step with its kept and error counts, or `grid_exhausted`). `certify` confirms that step with `spec.counts_at` and `spec.step_passes`. "This is where fixed-sequence testing stops on these records" is therefore checked rather than taken from the floating-point search. For a result that certifies nothing, the top step is confirmed to fail.
+- **Differs**: the stop is confirmed in `certify.py`, outside the locked `spec.check_certificate`. The definition of "certified" and its lock did not change, and the confirmation uses only the specification's primitives. A search that stopped too early is reported (`checker.discrepancy`, `fixed_sequence_result: false`), not corrected: the more cautious threshold is still the one printed. The witness covers one grid and says nothing about thresholds outside it. No proof shows that the checker is correct; it is tested.
+- **Not implemented**: a size or branch budget for the checker, and formal verification of the checker.
+
+### [PEP 578 – Python Runtime Audit Hooks](https://peps.python.org/pep-0578/)
+
+Read: the PEP page, per the research file. Its record notes four points: the PEP is not sandboxing; `import` events carry the module name; insertions into `sys.modules` are not audited; hooks cannot be removed. The page was not re-read for this release.
+
+- **Same**: `sys.addaudithook` records audited events, including `import` events with the module name. The hook is installed only in the gate's clean child interpreter, because a hook cannot be removed.
+- **Differs**: the gate keeps event names only, plus module names for `import`, not the other arguments. It expects exactly the `import` events of `decision_router` and `decision_router.spec` while the specification is imported, and no audited event at all while the thirteen sample certificates are checked without tracing. It does not diff against a second baseline child. The existing `sys.modules` difference stays beside it, because insertions into `sys.modules` are not audited.
+- **Not implemented**: blocking anything. As the PEP says, this is not a sandbox: code that avoids audited operations is invisible to it. The syntax scan and the line coverage are the other checks.
+
+### [Hypothesis: A new approach to property-based testing (doi:10.21105/joss.01891)](https://doi.org/10.21105/joss.01891)
+
+Read: Crossref metadata only, per the research file. The paper was not read. The pattern followed is the widely known one of property-based testing: generated inputs for a stated property, and shrinking of a failing input.
+
+- **Same**: each property is stated once and checked on many generated record sets. A failing record set is shrunk to a smaller one that still fails before it is reported.
+- **Differs**: Hypothesis is not a dependency, in keeping with the standard-library-only rule. Inputs come from `random.Random` with 24 fixed seeds, so every run checks the same cases. There is no example database and no adaptive search. Shrinking deletes chunks of records, a simplified delta debugging, and does not shrink scores, alpha, delta or the grid.
+- **Not implemented**: strategies, stateful testing, health checks, and an optional CI job running the same properties under Hypothesis.
+
+### [Metamorphic Testing: A Review of Challenges and Opportunities (doi:10.1145/3143561)](https://doi.org/10.1145/3143561)
+
+Read: Crossref metadata only, per the research file. The survey was not read. The two relations used are textbook examples of the technique.
+
+- **Same**: where the correct output for one input is not known in advance, a relation between the outputs for related inputs is checked. Two relations are used. Reordering the records changes neither the pipeline result nor any checker verdict. Applying one order-preserving map to the scores and the grid maps the threshold and leaves every count and verdict unchanged.
+- **Differs**: the relations are unit tests on 24 seeded record sets, not a systematic process over a catalogue of relations. The map is squaring, applied to floats. It keeps ties because equal floats map to equal floats, and the generated scores are far enough apart that no two collapse.
+- **Not implemented**: the survey's methods for identifying and prioritising relations, and every other relation.
 
 ## 3. Calibration, cascading and model selection
 
@@ -243,4 +288,14 @@ Only the project's README was read, and it does not name the settings below. The
 
 - **Same**: a transient failure moves to another model, repeated failures open a cooldown window, and cost is estimated per call from token usage.
 - **Differs**: the fallback table has three fixed entries and at most one fallback per model unless `fallback_models` is set. `circuit_allowed_fails` opens the circuit after that many consecutive transient failures plus one. No price table is bundled, so cost is reported only when the user supplies `cost_prices`.
-- **Not implemented**: load balancing across deployments, provider adapters, and spend tracking per key or team.
+- **Not implemented**: load balancing across deployments, provider adapters, and spend tracking per key or team (v0.11.0 adds only a local per-day cap on attempts and estimated USD, described under the AstroQ entry).
+
+## 7. Connector conventions
+
+### [AstroQ API documentation: object, new and lightcurve routes (AstroQ, astroq.us/docs)](https://astroq.us/docs#get-object)
+
+Read from the AstroQ connector's tool descriptions for the object, known, new and lightcurve routes, which were loaded as text on 2026-12-14 and not called, and from the research record that quotes them. The documentation page itself, whose anchors the record names, was not opened for this entry.
+
+- **Same**: each part of a composite answer carries its own status and its own milliseconds, so a partial failure is visible rather than silent. Output carries a constant format identifier. A self-imposed daily limit stops calls before an outside allowance is exhausted, says so until 00:00 UTC, and the refused request costs nothing.
+- **Differs**: the per-part record goes only to opt-in local telemetry and never to the answer the host sees. The parts are the router's five model routes, and the status words are the router's own (`ok`, `failed:<code>` with the send stage, `skipped:<reason>`, `unavailable:budget`, `not_attempted:local_cap`) rather than ok, absent and unavailable. A part that runs out of time is `failed:timeout` when a request may already have been sent; only a part that could not start is `unavailable:budget`. The identifier names the telemetry format (`avdr.telemetry/2`), not a route contract. The daily limit is chosen by the user, is off by default, counts every attempt including failures (and, optionally, estimated USD from the user's `cost_prices`), and is kept in local SQLite. The call that crosses the cost limit is still sent, because its cost is known only from its reply. An invalid cap setting makes the whole settings file invalid, so the router then runs default routing without a cap.
+- **Not implemented**: an overall complete or partial status (the router's messages already name the parts that failed), per-part results in the hook output, a limit derived from a provider's published allowance, and a separate quota to which refusals are "not charged" (nothing is sent, so nothing is billed).
