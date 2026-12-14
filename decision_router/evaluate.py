@@ -307,8 +307,9 @@ def _eval_tool_retrieval(section: dict) -> dict:
         lex = catalog.bm25_scores(case["query"], records, examples=examples)
         hybrid_order = catalog.reciprocal_rank_fusion(dense_order, lex, rrf_k=60)
         # Hold the synthetic dense ranks constant to isolate the change in lexical input.
-        state = inputs.prepare(case["query"]).state
-        descriptors = catalog.bm25_scores(state, records, examples=examples)
+        # Score what the router scores: the content words of the intent markers.
+        lexical = router._lexical_query(inputs.prepare(case["query"]))
+        descriptors = catalog.bm25_scores(lexical, records, examples=examples)
         descriptor_order = catalog.reciprocal_rank_fusion(dense_order, descriptors, rrf_k=60)
         dense_mrr += _mrr_at_k(dense_order, case["expected"], 3)
         hybrid_mrr += _mrr_at_k(hybrid_order, case["expected"], 3)
