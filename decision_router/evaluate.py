@@ -18,7 +18,7 @@ import tempfile
 import time
 from unittest.mock import patch
 
-from . import cache, calibration, catalog, certify, host, inputs, providers, router
+from . import cache, calibration, catalog, certify, host, inputs, monitor, providers, router, shadow
 from .host import state_db_path
 from .providers import EMBED, GEMINI, JEV, RERANK, WIZ
 
@@ -1059,6 +1059,61 @@ def _escalation_vs_rest(summary: dict) -> dict:
     }
 
 
+def _telemetry_confidence_sequences(events: list[dict]) -> dict:
+    """Anytime-valid intervals for escalation and reviewer disagreement.
+
+    Escalation uses only rows that carried a review threshold. Disagreement is
+    the share of completed reviews whose two answers differed; it is a proxy
+    recorded by the router, not a labelled error rate. Alpha is split between
+    the two sequences. Report-only: nothing here changes routing.
+    """
+    escalations = [1 if event.get("escalated") is True else 0
+                   for event in events if "threshold" in event]
+    disagreements = [0 if event.get("agreed") is True else 1
+                     for event in events if type(event.get("agreed")) is bool]
+    return {
+        "alpha": 0.05,
+        "per_sequence_alpha": 0.025,
+        "escalation_rate": monitor.summarize_sequence(escalations, alpha=0.025),
+        "review_disagreement_rate": monitor.summarize_sequence(disagreements, alpha=0.025),
+        "note": ("Betting confidence sequences: both intervals hold simultaneously at "
+                 "every look with probability at least 0.95 under their conditional-mean "
+                 "assumptions. Disagreement is not a labelled error rate."),
+    }
+
+
+def _load_local_rows(path) -> list:
+    """Read a JSON list or JSON-lines file without quoting its contents in errors."""
+    try:
+        with Path(path).open("rb") as handle:
+            data = handle.read(MAX_LABEL_BYTES + 1)
+    except OSError:
+        raise ValueError("cannot read the rows file") from None
+    if len(data) > MAX_LABEL_BYTES:
+        raise ValueError("the rows file is larger than 4 MiB")
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValueError("the rows file must be UTF-8 JSON or JSON lines") from None
+    stripped = text.strip()
+    if not stripped:
+        return []
+    try:
+        parsed = json.loads(stripped)
+    except (ValueError, RecursionError):
+        parsed = None
+    if isinstance(parsed, list):
+        return parsed
+    rows = []
+    try:
+        for line in stripped.splitlines():
+            if line.strip():
+                rows.append(json.loads(line))
+    except (ValueError, RecursionError):
+        raise ValueError("the rows file must be a JSON list or JSON lines") from None
+    return rows
+
+
 class _FusionInputError(ValueError):
     """A labels file or local setting that cannot be compared. Messages never quote a labelled query."""
 
@@ -1518,17 +1573,37 @@ def main(argv=None) -> int:
                            "instead (paid, listed by a run without --live).")
     mode.add_argument("--telemetry", choices=("script", "route", "model", "quality_dial", "threshold_source"),
                       help="Summarize this machine's opt-in telemetry by one field. Sends nothing.")
+    mode.add_argument("--ope", metavar="ROWS.json",
+                      help="Estimate a shadow candidate policy from logged actions, propensities "
+                           "and user-supplied rewards (JSON list or JSON lines). Sends nothing.")
+    mode.add_argument("--monitor", metavar="ROWS.json",
+                      help="Anytime-valid confidence sequences for labelled error and escalation "
+                           "rows (JSON list or JSON lines). Sends nothing.")
     parser.add_argument("--compare-fusion", metavar="LABELS.json",
                         help='Compare RRF and convex fusion on your labelled queries ([{"query": ..., '
                              '"gold": "tool.name"}, ...]) and your catalog. Sends nothing without --live.')
     parser.add_argument("--alphas", type=_parse_alphas, metavar="A[,B,C]",
                         help="Convex weights to compare with RRF, at most 3, chosen before looking at results. "
                              "Default: the configured fusion_alpha.")
+    parser.add_argument("--clip-weight", type=float,
+                        help="With --ope: cap importance weights at this value.")
+    parser.add_argument("--alpha", type=float, default=0.05,
+                        help="With --monitor: total alpha split between the two sequences "
+                             "(default: %(default)s).")
+    parser.add_argument("--error-target", type=float,
+                        help="With --monitor: alert when the error-rate lower bound exceeds this.")
+    parser.add_argument("--escalation-target", type=float,
+                        help="With --monitor: alert when the escalation-rate lower bound exceeds this.")
     args = parser.parse_args(argv)
+    if args.clip_weight is not None and not args.ope:
+        parser.error("--clip-weight requires --ope")
+    if not args.monitor and (args.alpha != 0.05 or args.error_target is not None
+                             or args.escalation_target is not None):
+        parser.error("--alpha and target options require --monitor")
     if args.alphas is not None and not args.compare_fusion:
         parser.error("--alphas requires --compare-fusion")
-    if args.compare_fusion and args.telemetry:
-        parser.error("--compare-fusion cannot be combined with --telemetry")
+    if args.compare_fusion and (args.telemetry or args.ope or args.monitor):
+        parser.error("--compare-fusion cannot be combined with --telemetry, --ope or --monitor")
     if args.compare_fusion:
         try:
             report, code = compare_fusion(args.compare_fusion, live=args.live, alphas=args.alphas)
@@ -1539,7 +1614,21 @@ def main(argv=None) -> int:
     if args.telemetry:
         summary = cache.telemetry_summary(args.telemetry)
         summary["escalation_rate_vs_rest"] = _escalation_vs_rest(summary)
+        summary["confidence_sequences"] = _telemetry_confidence_sequences(
+            cache.read_telemetry_events())
         _print_json(summary)
+        return 0
+    if args.ope or args.monitor:
+        try:
+            rows = _load_local_rows(args.ope or args.monitor)
+            report = (shadow.off_policy_evaluation(rows, clip_weight=args.clip_weight)
+                      if args.ope else monitor.summarize_rates(
+                          rows, alpha=args.alpha, error_target=args.error_target,
+                          escalation_target=args.escalation_target))
+        except (ValueError, RecursionError) as error:
+            _print_json({"completed": False, "error": str(error) or type(error).__name__})
+            return 2
+        _print_json(report)
         return 0
     report = run_runtime(live=True) if args.live else run_evaluation()
     _print_json(report)

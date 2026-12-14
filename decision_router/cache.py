@@ -279,6 +279,24 @@ def record_telemetry(event: dict) -> None:
         pass
 
 
+def read_telemetry_events() -> list[dict]:
+    """Local telemetry rows in file order; unreadable or malformed lines are skipped."""
+    try:
+        path = state_db_path("telemetry.jsonl")
+        text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    except (OSError, ValueError):
+        return []
+    events = []
+    for line in text.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
 def telemetry_summary(group_by: str = "script") -> dict:
     """Group local telemetry rows and report how often each group escalated, fell back or failed.
 
@@ -289,22 +307,9 @@ def telemetry_summary(group_by: str = "script") -> dict:
     if group_by not in ("script", "route", "model", "quality_dial", "threshold_source"):
         raise ValueError("invalid group_by")
     groups: dict[str, dict[str, int]] = {}
-    rows = 0
-    events = []
-    try:
-        path = state_db_path("telemetry.jsonl")
-        text = path.read_text(encoding="utf-8") if path.is_file() else ""
-    except (OSError, ValueError):
-        text = ""
-    for line in text.splitlines():
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(event, dict):
-            continue
-        rows += 1
-        events.append(event)
+    events = read_telemetry_events()
+    rows = len(events)
+    for event in events:
         key = event.get(group_by)
         key = key if isinstance(key, str) and key else "unknown"
         bucket = groups.setdefault(key, {"total": 0, "decisions": 0, "escalated": 0,

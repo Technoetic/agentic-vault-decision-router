@@ -24,6 +24,8 @@ v0.10.0은 새 설정 없이 기본 동작을 두 군데 바꿉니다. 보이지
 
 v0.11.0으로 올릴 때 설정을 그대로 두면 결과 문장이 바뀌는 곳은 두 군데입니다. 설정이 잘못되면 알림이 `Invalid local settings (<키>: <허용 범위>); using default routing.`처럼 거부한 키와 허용 범위를 밝히고, `rerank_min_score`로 후보가 모두 빠지면 기권 문구에 최고 점수, 기준, 비교한 후보 수가 들어갑니다. `report_detail`, `report_egress`, `daily_call_cap`, `daily_cost_cap_usd`는 켜야 동작합니다. `telemetry`를 켰다면 기록 줄에 `schema`와 `stages`가 더해집니다. `certify`와 `gate`의 출력에는 키가 더해지고, `gate.py`가 바뀌어 `SPEC_LOCK.sha256`을 다시 기록했습니다. 이 판부터 MIT 라이선스로 배포합니다. [v0.11.0 릴리스 노트](releases/v0.11.0.md)
 
+v0.12.0은 설정을 그대로 두면 라우팅과 결과 문장이 바뀌지 않습니다. `fit_profile` 명령, `shadow_policy`, `evaluate --ope`·`--monitor`는 켜거나 실행할 때만 동작합니다. `telemetry`를 켰다면 `--telemetry` 출력에 보고 전용 `confidence_sequences`가 더해집니다. [v0.12.0 릴리스 노트](releases/v0.12.0.md)
+
 ## Claude Code
 
 ```sh

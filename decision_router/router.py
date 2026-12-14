@@ -7,7 +7,7 @@ import math
 import re
 import time
 
-from . import bandit as bandit_module, cache, calibration, catalog, inputs as inputs_module
+from . import bandit as bandit_module, cache, calibration, catalog, inputs as inputs_module, shadow as shadow_module
 from .calibration import CalibrationConfig, SettingError
 from .inputs import EXCERPT, contains_private, prepare, requested, script_class
 from .providers import (Client, EMBED, FALLBACK_ORDER, GEMINI, JEV, ProviderError,
@@ -78,6 +78,9 @@ class Policy:
     # Append one line per submission saying what left the machine, by category
     # and size only.
     report_egress: bool = False
+    # Candidate threshold evaluated beside the live one (None = no shadow log
+    # and no exploration; epsilon inside the config defaults to pure shadow).
+    shadow: shadow_module.ShadowConfig | None = None
 
 
 MAX_DAILY_CALLS = 100_000
@@ -264,6 +267,7 @@ def _policy(settings) -> Policy:
         daily_cost_cap_usd=cost_cap,
         report_detail=_opt_bool("report_detail", False),
         report_egress=_opt_bool("report_egress", False),
+        shadow=shadow_module.load_config(settings),
     )
 
 
@@ -703,6 +707,34 @@ def _route(item, settings, policy, client, records, labels, examples, meta, aux=
         meta["threshold"] = calibration.threshold_for(model, cal)
         meta["threshold_source"] = calibration.threshold_source(model, cal)
     wants_review = reviewable and calibration.should_escalate(first, model=model, cal=cal)
+    if reviewable and policy.shadow is not None:
+        margin_value = calibration.margin(first)
+        margin_trigger = (cal.min_margin is not None and margin_value is not None
+                          and margin_value < cal.min_margin)
+        shadow_decision = shadow_module.decide(
+            strength=calibration.reliability(first, model, cal),
+            current_threshold=calibration.threshold_for(model, cal),
+            candidate_threshold=policy.shadow.threshold,
+            margin_trigger=margin_trigger,
+            epsilon=policy.shadow.epsilon,
+            band=policy.shadow.band,
+        )
+        wants_review = shadow_decision["escalate"]
+        meta["_shadow"] = {
+            "event_id": shadow_module.secrets.token_hex(16),
+            "model": model,
+            "strength": calibration.reliability(first, model, cal),
+            "margin": margin_value,
+            "current_threshold": calibration.threshold_for(model, cal),
+            "candidate_threshold": policy.shadow.threshold,
+            "logging_action": shadow_decision["logging_action"],
+            "candidate_action": shadow_decision["candidate_action"],
+            "propensity": shadow_decision["propensity"],
+            "explored": shadow_decision["explored"],
+            "epsilon": policy.shadow.epsilon,
+            "band": policy.shadow.band,
+        }
+        detail += f" [shadow: {meta['_shadow']['event_id']}]"
     decision = first
     if wants_review and cal.cost_budget is not None:
         usage = None if meta["cache_hit"] else getattr(client, "last_usage", None)
@@ -710,6 +742,9 @@ def _route(item, settings, policy, client, records, labels, examples, meta, aux=
         if reason:
             meta["budget_stop"] = reason
             meta.setdefault("_skipped", {})[GEMINI] = "cost_budget"
+            if "_shadow" in meta:
+                meta["_shadow"].update(logging_action="accept", propensity=None,
+                                       override="cost_budget")
             return Outcome(detail + " | Review skipped (budget: " + reason + ").")
     if wants_review:
         meta["escalated"] = True
@@ -719,6 +754,9 @@ def _route(item, settings, policy, client, records, labels, examples, meta, aux=
             guard = _cap_guard(client)
             if error.code == "local_cap" and guard is not None:
                 meta["escalated"] = False
+                if "_shadow" in meta:
+                    meta["_shadow"].update(logging_action="accept", propensity=None,
+                                           override="daily_cap")
                 return Outcome(detail + " | Review skipped (local daily cap).", False,
                                guard.notice(policy.require_model_attempt))
             meta["error_code"] = error.code
@@ -1097,6 +1135,13 @@ def route(prompt):
             if callable(close):
                 close()
     finally:
+        if "_shadow" in meta:
+            shadow_event = dict(meta["_shadow"])
+            if "agreed" in meta:
+                shadow_event["agreed"] = meta["agreed"]
+            if "meta_verified" in meta:
+                shadow_event["meta_verified"] = meta["meta_verified"]
+            shadow_module.record_shadow(shadow_event)
         if policy.telemetry:
             meta.setdefault("stages", {})
             meta["latency_ms"] = round((time.monotonic() - started) * 1000.0, 2)

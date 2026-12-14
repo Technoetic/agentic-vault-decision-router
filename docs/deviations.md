@@ -6,7 +6,7 @@ Every row of `references.md` whose role starts with "Adopted" or "Partial adopti
 
 ## How this document was produced, and how far to trust it
 
-- **The repository side** of each entry was written from the code at v0.8.0, read line by line. The entries for UTS #39, gitleaks and detect-secrets were written, and the Reciprocal Rank Fusion entry extended, from the code at v0.10.0. The entries for arXiv:2605.27752, Certifying algorithms, PEP 578, Hypothesis, Metamorphic Testing, the AstroQ object route, the simulation tutorial of Morris, White & Crowther, arXiv:2608.00183 and RouterArena were written, and the Trust or Escalate, symmetric-q-stability-lean and LiteLLM entries amended, from the code at v0.11.0. Where a statement about the code is covered by a test, the entry names it.
+- **The repository side** of each entry was written from the code at v0.8.0, read line by line. The entries for UTS #39, gitleaks and detect-secrets were written, and the Reciprocal Rank Fusion entry extended, from the code at v0.10.0. The entries for arXiv:2605.27752, Certifying algorithms, PEP 578, Hypothesis, Metamorphic Testing, the AstroQ object route, the simulation tutorial of Morris, White & Crowther, arXiv:2608.00183 and RouterArena were written, and the Trust or Escalate, symmetric-q-stability-lean and LiteLLM entries amended, from the code at v0.11.0. The entries for scikit-learn calibration, betacal, dcurves, Howard et al., Ramdas et al., Open Bandit Pipeline and confseq were written from the code at v0.12.0; their source side rests on the 2026-12-15 survey record (titles, licences and the named methods) and no source code was copied. Where a statement about the code is covered by a test, the entry names it.
 - **The source side** of each entry was read through an automated page-fetch tool that answers questions about a page with a small language model. Those answers are summaries. No sentence below is a quotation, and no entry was checked against the source by a person. An entry can therefore misdescribe its source. Treat the source side as a reading aid and read the paper before relying on it.
 - One page did not open through that tool: the ACM page for the Reciprocal Rank Fusion paper. Its entry rests on the widely known content of that source and is marked. For v0.10.0, the UTS #39 page (Revision 34), the Unicode data file `DerivedCoreProperties-18.0.0.txt`, the gitleaks rule file and the detect-secrets plugin file were downloaded as raw text and read directly by the implementing agent (a language model), not through the summarising tool. Those three entries say so. For v0.9.0, the sentence about Nasr et al. in the Spotlighting entry was read the same way, from the arXiv HTML full text.
 - For the v0.11.0 entries on certification, verification and the AstroQ route, no source was opened again while they were written. Each of the five verification and calibration entries says what the research record says was read (an abstract, Crossref metadata or the PEP page); the author names in `references.md` were checked against Crossref and the arXiv abstract page. The AstroQ entry was read from the connector's tool descriptions, loaded as text, not through the page-fetch tool. The three evaluation entries (Morris, White & Crowther; arXiv:2608.00183; RouterArena) were written by the implementing agent, who read the parts each entry names through the page-fetch tool; their titles and authors were checked against Crossref and the arXiv abstract pages.
@@ -136,6 +136,18 @@ Read through the page-fetch tool: sections 5.2 (table 6) and 5.3 of the arXiv ve
 - **Differs**: the tutorial uses the second formula to choose the number of repetitions before a simulation is run. Here the 300 runs stay fixed by `eval/dataset.json`, and the planning figures are printed after the run: 475 runs at the observed rate 0.05 and 900 at `delta` 0.1 for a standard error of 0.01. The one-sided exact Clopper-Pearson bound printed beside them (0.0759 for 15 of 300), the digest of per-trial integer outcomes and checker verdicts, and the platform fields are this repository's additions. The pass rule stays `violation_rate <= delta`, and none of these figures gates.
 - **Not implemented**: the other performance measures of table 6 (bias, empirical standard error, mean squared error and the model-based standard error measures) and their Monte Carlo standard errors.
 
+### [Always Valid Inference: Continuous Monitoring of A/B Tests (Howard et al., doi:10.1287/opre.2021.2135)](https://doi.org/10.1287/opre.2021.2135)
+
+- **Same**: a confidence sequence that stays valid at every stopping or looking time, so monitoring a rate repeatedly does not inflate the error probability the way repeated fixed-horizon intervals would.
+- **Differs**: the source develops asymptotic and empirical-Bernstein sequences for A/B tests. Here the sequence is a betting test martingale on a fixed 201-point grid for a bounded mean, split into two one-sided sequences at alpha/2, with a predictable plug-in betting fraction. It monitors escalation and labelled error rates report-only; no experiment is assigned and nothing acts on an alert automatically.
+- **Not implemented**: always-valid p-values, sequential A/B assignment, and the source's variance-adaptive boundaries.
+
+### [Game-Theoretic Statistics and Safe Anytime-Valid Inference (Ramdas et al., doi:10.1214/23-STS894)](https://doi.org/10.1214/23-STS894)
+
+- **Same**: validity comes from a nonnegative test martingale (wealth) and Ville's inequality: a candidate mean is rejected once wealth reaches the reciprocal of its alpha share, and rejected candidates stay rejected.
+- **Differs**: the framework is general; the specific betting fraction (approximate Kelly from the running mean and variance, clipped so every factor stays positive), the fixed grid widened by one step, and the two one-sided split are this repository's choices. A sorted or drifting sequence can leave an interval that does not contain the sample mean, up to the whole [0, 1] range; the lower-bound alert is the part that stays valid when every conditional mean is at most the target.
+- **Not implemented**: e-values as a reported output, merging of evidence across runs, and composite-null constructions beyond the one-sided split.
+
 ## 3. Calibration, cascading and model selection
 
 ### [UCCI: Calibrated Uncertainty for Cost-Optimal LLM Cascade Routing (arXiv:2605.18796)](https://arxiv.org/abs/2605.18796)
@@ -185,6 +197,24 @@ Read through the page-fetch tool: sections 5.2 (table 6) and 5.3 of the arXiv ve
 - **Same**: older feedback is forgotten geometrically so that recent results count for more.
 - **Differs**: the source forgets on the statistics of a contextual linear bandit, for the arm that was pulled, with an exponent that counts the requests since that arm was last updated. Here the statistics are Beta counts, and every arm's counts are multiplied by `discount` each time a reward is applied. `discount` is limited to 0.5 through 1, and 1 keeps the earlier behaviour.
 - **Not implemented**: the budget pacer and the contextual model.
+
+### [scikit-learn calibration (BSD-3-Clause)](https://scikit-learn.org/1.8/modules/calibration.html)
+
+- **Same**: several calibration families are compared on data held out from fitting, with proper scoring rules (log-loss and Brier) rather than accuracy, and a candidate that does not beat the uncalibrated score is rejected.
+- **Differs**: scikit-learn cross-validates a classifier's predicted probabilities with sigmoid or isotonic calibration. Here the input is one model's chronological strength/correctness rows, the hold-out is the last 30% in time order (never shuffled), temperature and beta candidates join Platt and isotonic, and the winner is refitted on all rows and emitted in the existing binned profile format. Fits are deterministic standard-library searches, not sklearn estimators.
+- **Not implemented**: calibration curves as plots, `CalibratedClassifierCV`, and any classifier training.
+
+### [betacal/python (MIT)](https://github.com/betacal/python)
+
+- **Same**: the beta calibration map `sigmoid(a*ln(x) - b*ln(1-x) + c)` with non-negative `a` and `b`, which contains the identity map and the Platt/temperature families as special cases.
+- **Differs**: the source fits by maximum likelihood with a general optimiser. Here a small deterministic Nelder-Mead search over log-parameters enforces monotonicity, the result is binned to at most 64 profile bins before it is scored, and it must beat identity on both log-loss and Brier on time-held-out rows or it is not applied. A minimum-sample and per-class guard refuses small inputs.
+- **Not implemented**: the package's other calibration variants and its scikit-learn integration.
+
+### [dcurves (Apache-2.0)](https://pypi.org/project/dcurves/0.0.3/)
+
+- **Same**: net benefit at a threshold, `TP/N - FP/N * t/(1-t)`, reported beside the accept-all and accept-none references.
+- **Differs**: the source evaluates clinical prediction models over a threshold range. Here "accept" means keeping the first judgment without review, a true positive is an accepted correct judgment and a false positive an accepted wrong one, and the curve is computed on the calibration command's held-out rows at a fixed threshold set plus the configured threshold. It informs the threshold choice; it does not set it.
+- **Not implemented**: standardised net benefit, interventions avoided, and plotting.
 
 ## 4. Tool retrieval, reranking and abstention
 
@@ -328,3 +358,15 @@ Read from the AstroQ connector's tool descriptions for the object, known, new an
 - **Same**: each part of a composite answer carries its own status and its own milliseconds, so a partial failure is visible rather than silent. Output carries a constant format identifier. A self-imposed daily limit stops calls before an outside allowance is exhausted, says so until 00:00 UTC, and the refused request costs nothing.
 - **Differs**: the per-part record goes only to opt-in local telemetry and never to the answer the host sees. The parts are the router's five model routes, and the status words are the router's own (`ok`, `failed:<code>` with the send stage, `skipped:<reason>`, `unavailable:budget`, `not_attempted:local_cap`) rather than ok, absent and unavailable. A part that runs out of time is `failed:timeout` when a request may already have been sent; only a part that could not start is `unavailable:budget`. The identifier names the telemetry format (`avdr.telemetry/2`), not a route contract. The daily limit is chosen by the user, is off by default, counts every attempt including failures (and, optionally, estimated USD from the user's `cost_prices`), and is kept in local SQLite. The call that crosses the cost limit is still sent, because its cost is known only from its reply. An invalid cap setting makes the whole settings file invalid, so the router then runs default routing without a cap.
 - **Not implemented**: an overall complete or partial status (the router's messages already name the parts that failed), per-part results in the hook output, a limit derived from a provider's published allowance, and a separate quota to which refusals are "not charged" (nothing is sent, so nothing is billed).
+
+### [st-tech/zr-obp: Open Bandit Pipeline (Apache-2.0)](https://github.com/st-tech/zr-obp/)
+
+- **Same**: logged actions carry their propensities, and a candidate policy is estimated off-policy with IPS, SNIPS and a doubly robust estimator that combines importance weights with a reward model.
+- **Differs**: the source is a bandit research pipeline over logged feedback datasets. Here the logging policy is the live escalation threshold, exploration is an opt-in epsilon draw only where a candidate threshold disagrees inside a band, rewards are supplied by the user after labelling shadow events, and the reward model is a cross-fitted strength-bin/action mean. A counterfactual row with propensity 1 has no support, so the estimators return null with `unsupported_counterfactual_rows` instead of a number.
+- **Not implemented**: the source's policy learners, slate/contextual estimators, and confidence intervals for the estimates.
+
+### [gostevehoward/confseq (MIT)](https://github.com/gostevehoward/confseq)
+
+- **Same**: betting confidence sequences for a bounded mean, updated incrementally as observations arrive.
+- **Differs**: the source is a C++ library with Python bindings and several boundary constructions. Here the sequence is standard-library Python: two one-sided plug-in betting wealths per grid point, alpha split between sides and again between the two monitored rates. No code is copied and no dependency is added.
+- **Not implemented**: the source's other boundaries (empirical Bernstein, hedged capital) and its sequential tests.
