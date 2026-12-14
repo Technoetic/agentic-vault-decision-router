@@ -1,7 +1,7 @@
 # Agentic Vault Decision Router
 
 <div align="center">
-  <a href="https://github.com/Technoetic/agentic-vault-decision-router/releases/tag/v0.8.0"><img src="docs/art/release.svg" alt="v0.8.0 릴리스"></a>
+  <a href="https://github.com/Technoetic/agentic-vault-decision-router/releases/tag/v0.9.0"><img src="docs/art/release.svg" alt="v0.9.0 릴리스"></a>
   <a href="docs/installation.md"><img src="docs/art/python.svg" alt="Python 3.10 이상 설치 안내"></a>
   <a href="https://github.com/Technoetic/agentic-vault-decision-router/actions/workflows/test.yml"><img src="docs/art/checks.svg" alt="GitHub Actions 테스트 결과"></a>
 </div>
@@ -147,6 +147,10 @@ $$
 - `calibration.quality_dial`은 `cost`, `balanced`, `quality` 중 하나입니다. `threshold`와 `max_escalations`를 직접 지정하면 해당 값이 우선합니다. `escalation_thresholds`에서 모델별 기준도 정할 수 있습니다.
 - `cost_prices`는 모델 이름을 키로, 입력과 출력 각각 100만 토큰당 달러 단가를 `{"input": 1, "output": 3}`처럼 지정합니다. 예시는 가상 단가입니다. `telemetry`를 켜면 로컬에 사용량과 산출 가능한 비용을 기록합니다. `cost_incomplete`가 참이면 일부 비용을 확인할 수 없다는 뜻입니다.
 - `python -B -m decision_router.certify pairs.json --alpha 0.1 --delta 0.1`은 직접 정답을 확인한 첫 판단 기록에서 재평가 기준을 계산합니다. 입력은 `[판단 강도, 정답 여부]` 목록이고, 파일을 읽기만 하며 외부로 보내지 않습니다. 판단 강도에는 라우터가 기준과 비교하는 값을 넣으세요. 보정 프로필을 쓴다면 보정한 뒤의 값입니다. 결과의 `apply`를 설정에 옮기면 판단 강도가 그 기준 이상인 첫 판단의 오류율이 `alpha` 이하라는 진술이 `1 - delta` 이상의 확률로 성립합니다. 이 진술은 기록과 같은 분포의 입력에만 해당하고, 시험할 기준 목록을 정답을 보기 전에 정했을 때만 성립합니다. `cost_budget` 때문에 재평가를 생략한 판단은 포함하지 않습니다. 표본이 부족하면 기준을 내지 않고 `certified: false`와 멈춘 지점을 출력합니다. 계산한 기준은 정확한 정수 연산을 쓰는 별도 검사기(`decision_router/spec.py`)를 통과해야 인증으로 출력하며, 검사기가 거부하면 `checker_rejected`로 보고합니다. 통과한 결과의 `certificate`를 파일로 저장해 두면 `python -B -m decision_router.certify pairs.json --check certificate.json`으로 같은 기록에 대해 나중에 다시 확인할 수 있습니다. 검사기는 그 기준이 기록에 대해 유효한지만 확인하고, 더 낮은 기준이 가능한지는 확인하지 않습니다. `telemetry`에는 적용한 기준(`threshold`)과 출처(`threshold_source`: `per_model`, `explicit`, `dial:<이름>`)가 남습니다.
+- 기준 0.8은 채점 규칙으로 읽을 수 있습니다. 판단 강도가 정답일 확률과 같다면, 강도가 기준 t 이상일 때만 첫 판단을 유지하는 규칙은 ‘맞으면 +1점, 틀리면 −t/(1−t)점, 재평가하면 0점’으로 채점할 때 기대 점수가 가장 높습니다([Kalai 외, arXiv:2509.04664](https://arxiv.org/abs/2509.04664)). t = 0.8이면 틀린 판단 하나가 맞은 판단 넷만큼 감점됩니다. 이 해석은 `calibration.models`에 모델별 보정 프로필을 넣었을 때만 맞습니다. 기본 설정에는 보정 프로필이 없어 판단 강도가 모델이 낸 값 그대로이고, 그 값은 정답일 확률이 아닙니다. 재평가도 0점이 아니라 Gemini 호출 비용이 듭니다.
+- 인증 도구는 **한 번만** 돌린다고 가정한 계산입니다. 기록 수를 정답을 확인하기 전에 정하고, 그만큼 모은 기록으로 한 번 실행하세요. `certified: false`가 나온 뒤 라벨을 더 모아 통과할 때까지 다시 돌리거나, 결과를 보며 실행할 때를 고르면 `1 - delta`가 성립하지 않습니다. 예를 들어 `alpha`와 `delta`가 0.1이고 시험할 기준이 하나뿐이며 기준을 넘은 첫 판단의 실제 오류율이 0.11일 때, 기록 200건으로 한 번만 실행하면 잘못 인증될 확률은 0.039입니다. 200건이 될 때까지 라벨을 하나 달 때마다 다시 돌리고 처음 통과할 때 멈추면 0.207, 10건마다 돌리면 0.148로 오릅니다. 실제 오류율이 경계값 0.10이면 세 경우가 0.093, 0.303, 0.238입니다. 여러 번 실행할 계획이라면 횟수 m을 미리 정하고(예: 기록이 100건, 200건, 300건일 때 한 번씩이면 m = 3) 매번 `--delta`에 `delta`를 m으로 나눈 값을 넣으세요. 모델 m개에 각각 인증한 결과를 함께 믿으려면 같은 방법으로 나눕니다. 나눈 값은 올리지 말고 내림합니다(예: 0.1을 3으로 나누면 0.0333).
+- 인증용 기록은 첫 판단 전부에 라벨을 달거나, 정답을 보기 전에 정한 일부(예: 무작위로 고른 판단)에만 다세요. 틀려 보이는 판단만 골라 확인하면 기록이 실제 입력과 다른 분포가 됩니다. 보정 프로필을 쓴다면 프로필을 맞추는 데 쓴 기록과 인증에 쓰는 기록이 겹치지 않게 나누세요. 같은 기록으로 보정하고 인증하면 보정이 그 기록의 우연한 패턴까지 맞춰 오류율을 낮게 보이게 할 수 있습니다.
+- 판단 강도는 화면과 기록에 반올림해서 나옵니다. 훅 출력은 Noul의 P(yes)를 소수 셋째 자리로, `telemetry`는 판단 강도를 넷째 자리로 남깁니다. 라우터는 반올림하지 않은 값을 기준과 비교하므로, 반올림한 숫자로 인증용 기록을 만들면 기준 근처에서 판정이 달라질 수 있습니다. 예를 들어 실제 강도 0.79996은 재평가로 가지만 기록에는 0.8로 남습니다.
 - `calibration.cost_budget`은 **추가 판단의 예상 비용**을 제한합니다. 첫 판단 비용에 같은 토큰 수를 다음 모델 단가로 계산한 값을 더합니다. 예산을 넘거나 단가·사용량을 모르면 추가 판단을 생략합니다. 첫 시도와 도구 검색은 이 제한 밖에 있고, 실제 토큰 수도 달라질 수 있습니다.
 
 ### 태깅과 피드백
@@ -161,6 +165,7 @@ $$
 
 - `fusion`은 임베딩 순위와 BM25를 합치는 방식입니다. 기본값 `rrf`는 순위만 사용하고 `rrf_k`(1~1000)로 조정합니다. `convex`는 두 점수를 각각 최소·최대로 정규화한 뒤 `fusion_alpha`(임베딩 쪽 가중치, 0~1)로 가중 합산합니다. 어느 쪽이 나은지는 카탈로그마다 다르므로 자신의 질의로 비교한 뒤 바꾸세요.
 - 카탈로그 항목의 `body`(최대 4,000자)는 로컬 BM25 색인에만 사용합니다. 임베딩·재정렬 요청과 호스트에 돌아가는 결과에는 포함하지 않습니다.
+- 재정렬한 후보에 붙는 `score`는 재정렬 모델이 매긴 관련도 점수이고 확률이 아닙니다. 0.9를 ‘90% 맞는다’로 읽지 말고, 같은 목록 안에서 순서를 비교하는 데 쓰세요. `rerank_min_score`는 이 점수와 같은 척도로 비교하므로 자신의 질의 몇 건에서 점수를 확인한 뒤 정하세요. 재정렬 모델이 바뀌면 척도도 달라질 수 있습니다. `rerank_min_gap_ratio`(0 초과 1 이하)를 지정하면 1위 점수에 이 비율을 곱한 값보다 낮은 후보를 뺍니다. 1위 점수가 0보다 클 때만 적용합니다.
 - `tool_provenance`를 켜면 후보마다 `found_by`가 붙습니다. `dense`는 임베딩 순위만으로, `dense+bm25`는 BM25도 일치해서 올라온 후보입니다. 직접 지정한 후보는 `named`, 카탈로그 전체를 재정렬한 경우는 `catalog`입니다. 두 근거를 하나의 점수로 합쳐 표시하지 않습니다.
 - `catalog_lint`는 도구 이름과 설명에서 “항상 이 도구를 사용”, “most effective function”처럼 도구를 설명하는 대신 선택하는 쪽에 지시하거나 자신을 최상급으로 내세우는 문구를 찾습니다. `flag`는 해당 후보에 `flags`를 붙이고, `drop`은 임베딩 전에 후보에서 제외한 뒤 제외한 수를 알립니다. 기본값은 `off`입니다.
 
@@ -200,7 +205,7 @@ python -B -m decision_router.gate
 
 **유료 API 검사**는 `python -B -m decision_router.evaluate --live`로 따로 실행합니다. 개인 설정과 저장 상태를 격리하고 고정된 공개 예문 8건에 최대 20회 요청합니다. 종료 코드 0은 측정 완료를 뜻하며, 기대 결과와 일치했는지는 `all_pass`와 각 문항의 `passed`로 확인합니다.
 
-[GitHub Actions 실행 기록](https://github.com/Technoetic/agentic-vault-decision-router/actions/workflows/test.yml) · [v0.8.0 릴리스 노트](docs/releases/v0.8.0.md) · [참고 문헌](docs/references.md) · [참고 문헌과 다른 점](docs/deviations.md)
+[GitHub Actions 실행 기록](https://github.com/Technoetic/agentic-vault-decision-router/actions/workflows/test.yml) · [v0.9.0 릴리스 노트](docs/releases/v0.9.0.md) · [참고 문헌](docs/references.md) · [참고 문헌과 다른 점](docs/deviations.md)
 
 <details>
 <summary><strong>라우터 소스와 파일별 역할</strong></summary>
