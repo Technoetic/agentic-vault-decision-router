@@ -1845,6 +1845,21 @@ class EgressTests(_Tools):
         self.assertIn(FLAG_NOTE + EGRESS_HEAD, linted.message)
         self.assert_clean(linted)
 
+    def test_catalog_example_queries_are_counted_and_never_echoed(self):
+        mark = "example-query-mark"
+        self.config["catalog"] = [dict(entry) for entry in CATALOG]
+        self.config["catalog"][0]["examples"] = ["where is my order " + mark, "stock level for an item"]
+        self.adversarial(PAYLOADS[8])
+        outcome = self.submit(self.QUERY)
+        # catalog.document_vectors embeds an entry with example queries in a separate request, as three parts;
+        # the line counts the entry and shows none of the parts.
+        self.assertTrue(outcome.message.endswith(_egress(
+            SEARCH_MARKERS, "requests: query embedding 1, catalog embedding 2, rerank 1",
+            "catalog names and descriptions: 4 entries (embedded 4, with example queries 1, reranked 4)")),
+            _show(outcome.message[-300:]))
+        self.assertNotIn(mark, outcome.message)
+        self.assertEqual(self.assert_clean(outcome), "tool")
+
     def test_cached_decision_and_the_open_circuit(self):
         self.config.update(require_model_attempt=False, decision_cache_ttl=60)
         top, usage = _extras(PAYLOADS[8])
@@ -1984,6 +1999,12 @@ class SettingsNoticeTests(_Offline):
                 outcome = self.submit(TEXT, choice("write", top=top, usage=usage))
         self.check(outcome, "Invalid local settings (configuration: %s); using default routing. "
                    % catalog_module._CONFIG_RANGE, JEV + " | task: write")
+        # The notice never repeats the path.
+        with patch.object(router.catalog, "config", _REAL_CONFIG), \
+                patch.dict(os.environ, {"AVDR_CONFIG": "relative-" + SETTING_MARK + ".json"}):
+            outcome = self.submit(TEXT, choice("write", top=top, usage=usage))
+        self.check(outcome, "Invalid local settings (AVDR_CONFIG: an absolute path); using default routing. ",
+                   JEV + " | task: write")
         with patch.object(router.catalog, "entries_with_examples", side_effect=ValueError("zz " + SETTING_MARK)):
             outcome = self.submit(TEXT, choice("write", top=top, usage=usage))
         self.check(outcome, INVALID_SETTINGS, JEV + " | task: write")
