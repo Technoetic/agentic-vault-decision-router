@@ -58,6 +58,10 @@ _LINT_RULES = (
 )
 _TDWA_WEIGHTS = (0.25, 0.55, 0.20)
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:[._:/-][a-z0-9]+)*|[가-힣]+", re.I)
+# Connector words in intent marker names ("calendar or meetings"). They name no
+# subject, so they never enter the BM25 query built from markers. The current
+# vocabulary uses only "or"; the rest guard later marker names.
+_QUERY_STOPWORDS = frozenset(("a", "an", "and", "for", "of", "or", "the", "to"))
 
 
 def _path_exists_lstat(path):
@@ -350,6 +354,22 @@ def _tokenize(text: str) -> list[str]:
     return tokens
 
 
+def descriptor_query(markers) -> str:
+    """BM25 query for a default-mode state: the content words of the given intent markers.
+
+    A default-mode state is a fixed prefix plus the names of the matched markers.
+    Scoring that whole string gives every tool whose text contains a prefix word
+    or a connector such as "or" a lexical score for any request. Callers pass the
+    markers that describe the subject; an empty result means no lexical evidence.
+    """
+    words = []
+    for marker in sorted(markers):
+        for word in _tokenize(marker):
+            if word not in _QUERY_STOPWORDS and word not in words:
+                words.append(word)
+    return " ".join(words)
+
+
 def bm25_scores(query: str, catalog: dict, *, examples=None, bodies=None,
                 k1: float = 1.5, b: float = 0.75) -> dict[str, float]:
     """Pure-stdlib Okapi BM25 lexical relevance over tool names, descriptions, optional examples and bodies."""
@@ -430,12 +450,14 @@ def convex_fusion(dense_order: list[str], dense_scores: dict[str, float], lexica
 
 
 def ranked_candidates(client, query, catalog, *, hybrid: bool = True, rrf_k: int = 60, examples=None,
-                      fusion: str = "rrf", fusion_alpha: float = 0.5, bodies=None):
+                      fusion: str = "rrf", fusion_alpha: float = 0.5, bodies=None, lexical_query=None):
     """Retrieve up to 25 candidates and say which retriever supports each one.
 
     Returns (names, found_by). `found_by` maps a name to "dense+bm25" when the
     lexical index also matched it and to "dense" otherwise. The two kinds of
     evidence stay separate labels and are never merged into one reported number.
+    `lexical_query` is the text BM25 scores when it differs from the embedded
+    query (None = the query itself). It stays on this machine.
     """
     if fusion not in FUSIONS:
         raise ValueError("invalid fusion")
@@ -452,7 +474,8 @@ def ranked_candidates(client, query, catalog, *, hybrid: bool = True, rrf_k: int
     order = [name for name, _ in ranked]
     found_by = {name: "dense" for name in order}
     if hybrid:
-        lex = bm25_scores(query, catalog, examples=examples, bodies=bodies)
+        lex = bm25_scores(query if lexical_query is None else lexical_query, catalog,
+                          examples=examples, bodies=bodies)
         if fusion == "convex":
             order = convex_fusion(order, dict(ranked), lex, alpha=fusion_alpha)
         else:
@@ -465,10 +488,11 @@ def ranked_candidates(client, query, catalog, *, hybrid: bool = True, rrf_k: int
 
 
 def candidates(client, query, catalog, *, hybrid: bool = True, rrf_k: int = 60, examples=None,
-               fusion: str = "rrf", fusion_alpha: float = 0.5, bodies=None):
+               fusion: str = "rrf", fusion_alpha: float = 0.5, bodies=None, lexical_query=None):
     """Retrieve up to 25 candidate tools via dense cosine similarity, fused with BM25 when enabled."""
     return ranked_candidates(client, query, catalog, hybrid=hybrid, rrf_k=rrf_k, examples=examples,
-                             fusion=fusion, fusion_alpha=fusion_alpha, bodies=bodies)[0]
+                             fusion=fusion, fusion_alpha=fusion_alpha, bodies=bodies,
+                             lexical_query=lexical_query)[0]
 
 
 def filter_reranked(names: list[str], scored: list[tuple[int, float | None]], *,
