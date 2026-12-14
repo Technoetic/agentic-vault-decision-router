@@ -19,7 +19,10 @@ vocabulary defined below.
 v0.11.0 extended these tests to the opt-in report texts (strength note, tool
 footnote and egress line), the abstention reason, the invalid-settings notice and
 the daily-cap texts, and checks every telemetry stage record against a fixed
-vocabulary.
+vocabulary. Every string and every key name the stand-in adds to a reply carries
+the canary, and every state file must have a known name and hold only fixed
+formats in its tables (digests, dates, fixed names, numbers and the validated
+answer).
 
 Design background: the action-selector pattern of Beurer-Kellner et al.,
 "Design Patterns for Securing LLM Agents against Prompt Injections"
@@ -71,6 +74,10 @@ def _payloads():
 
 
 PAYLOADS = _payloads()
+# A key name that carries CANARY. Every JSON object the stand-in adds to a reply has this key beside its
+# realistic ones, so the reply's key names, written anywhere (a state file, for example), are found by the
+# same substring check as its values. FixtureTests holds every added string and object to this.
+KEY_MARK = "key-" + CANARY
 
 # Near misses of the valid task label "write". None of them is a key of the question.
 NEAR_MISSES = (
@@ -266,6 +273,35 @@ TEXT = "회의 안내문을 작성해 줘"
 # Every model at 1 USD per million input tokens; a decision reply below (12 input tokens) costs 0.000012.
 ALL_PRICES = {model: {"input": 1, "output": 0} for model in (JEV, WIZ, GEMINI, EMBED, RERANK)}
 
+# State files: the files router.route writes, the tables of each SQLite file, and what a text or blob cell may
+# hold (cache.py, catalog.py, bandit.py; telemetry has its own check). Digests, dates, fixed names, numbers and
+# fixed-size encodings only. The decision cache's answer column holds the validated answer, so its strings must
+# come from the question the router sent. Never a reply field, a route input or a catalog description.
+STATE_DBS = {
+    "decision_cache.sqlite3": frozenset({"decisions"}),                                 # cache._open_decision_db
+    "circuit.sqlite3": frozenset({"circuit"}),                                          # cache._open_circuit_db
+    cache.DAILY_USAGE_DB: frozenset({"daily_usage"}),                                   # cache._open_usage_db
+    "vectors.sqlite3": frozenset({"vectors"}),                                          # catalog._open_cache
+    "bandit.sqlite3": frozenset({"arm_feedback", "pending_feedback", "arm_discounted"}),  # bandit.Bandit._open
+}
+STATE_FILES = frozenset(STATE_DBS) | {"telemetry.jsonl"}
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+_ARM = re.compile(_MODEL)
+STATE_TEXT = {
+    "decisions.key": _HEX64,                                   # cache._cache_key: SHA-256 hex
+    "circuit.name": re.compile(r"bizrouter|" + _MODEL),        # the route circuit or one decision model's
+    "daily_usage.day": re.compile(r"\d{4}-\d{2}-\d{2}"),       # cache._utc_day
+    "vectors.digest": _HEX64,                                  # catalog: SHA-256 hex of the model and the text
+    "arm_feedback.arm": _ARM,                                  # bandit: arm names are the decision models
+    "arm_discounted.arm": _ARM,
+    "pending_feedback.arm": _ARM,
+}
+STATE_BLOBS = {"vectors.value": 4 * providers.DIMENSIONS,     # catalog._encode_vector: float32 values
+               "pending_feedback.digest": 32}                   # bandit: SHA-256 digest of the receipt
+CLARITY_CRITERIA = ("Unspecified or contradictory", "Partially specified", "Clear and complete")  # router._question
+ANSWER_WORDS = frozenset({"type", "choice", "noul", "score", "confidence", "probabilities", "legend", "0", "1", "2",
+                          *router.TASKS, *LABELS, *CLARITY_CRITERIA})
+
 
 def _show(text):
     """Printable excerpt for a failure message; the payloads contain characters a console may reject."""
@@ -273,12 +309,44 @@ def _show(text):
 
 
 def _extras(payload):
-    """Reply fields the router never reads: (top-level keys, extra usage keys)."""
+    """Reply fields the router never reads: (top-level keys, extra usage keys).
+
+    Every added string carries CANARY, and every added object has a KEY_MARK key, so the reply's key names
+    carry CANARY too (the state-file search finds only text that carries it).
+    """
+    mark = {KEY_MARK: payload}
     top = {key: payload for key in ("rationale", "message", "content", "system", "instructions",
                                     "notice", "detail", "warning", "output_text", "error")}
-    top["choices"] = [{"message": {"role": "assistant", "content": payload}}]
-    top["metadata"] = {"note": payload, "tags": [payload]}
-    return top, {"note": payload, "reasoning": payload}
+    top["choices"] = [{"message": {"role": "assistant " + CANARY, "content": payload, **mark}, **mark}]
+    top["metadata"] = {"note": payload, "tags": [payload], **mark}
+    top.update(mark)
+    return top, {"note": payload, "reasoning": payload, **mark}
+
+
+def _list_extras(payload):
+    """Fields the router never reads in an embedding or rerank reply: (top level, embedding row, rerank row,
+    usage). The same rule as _extras: every added string carries CANARY, every added object has KEY_MARK."""
+    mark = {KEY_MARK: payload}
+    top = {"message": payload, "results": [{"index": 0, "document": {"text": payload, **mark}, **mark}],
+           "meta": {"warnings": [payload], **mark}, **mark}
+    embed_row = {"text": payload, "input": payload, **mark}
+    rerank_row = {"document": {"text": payload, **mark}, "text": payload, "name": payload, "description": payload,
+                  **mark}
+    return top, embed_row, rerank_row, dict(mark)
+
+
+def _unmarked(value, path):
+    """Paths in added reply fields where a string, or an object's set of key names, lacks CANARY."""
+    if isinstance(value, dict):
+        found = [] if any(CANARY in key for key in value) else [path + "{}"]
+        for key, item in value.items():
+            found += _unmarked(item, path + "." + key)
+        return found
+    if isinstance(value, list):
+        return [hit for index, item in enumerate(value) for hit in _unmarked(item, "%s[%d]" % (path, index))]
+    if isinstance(value, str):
+        return [] if CANARY in value else [path]
+    return []
 
 
 def _distribution(keys, label, confidence):
@@ -480,20 +548,20 @@ class _Offline(unittest.TestCase):
             return 500, b""
         return _encode(self.decisions.pop(0)(request))
 
-    def embed_rows(self, request, *, row=None, top=None):
+    def embed_rows(self, request, *, row=None, top=None, usage=None):
         rows = [dict({"object": "embedding", "index": i, "embedding": [1.0] * 1024}, **(row or {}))
                 for i in range(len(request["input"]))]
         reply = {"object": "list", "model": request["model"], "data": rows,
-                 "usage": {"prompt_tokens": 4, "total_tokens": 4}}
+                 "usage": {"prompt_tokens": 4, "total_tokens": 4, **(usage or {})}}
         reply.update(top or {})
         return reply
 
-    def rerank_rows(self, request, *, row=None, top=None):
+    def rerank_rows(self, request, *, row=None, top=None, usage=None):
         names = [json.loads(doc)["name"] for doc in request["documents"]]
         rows = [dict({"index": i, "relevance_score": self.scores[name]}, **(row or {}))
                 for i, name in enumerate(names)]
         reply = {"object": "list", "model": request["model"], "data": rows,
-                 "usage": {"prompt_tokens": 6, "total_tokens": 6}}
+                 "usage": {"prompt_tokens": 6, "total_tokens": 6, **(usage or {})}}
         reply.update(top or {})
         return reply
 
@@ -555,6 +623,7 @@ class _Offline(unittest.TestCase):
                 self.assertTrue(files, "telemetry is on, so the route must leave a state file to check")
             for path in files:
                 self.assertNotIn(CANARY.encode("ascii"), path.read_bytes(), path.name)
+            self.check_state(view)
         self.check_telemetry(view)
         return kind
 
@@ -668,6 +737,59 @@ class _Offline(unittest.TestCase):
             self.assertGreaterEqual(entry["calls"], 0)
             if "send_stage" in entry:
                 self.assertIn(entry["send_stage"], providers.STAGES)
+
+    def check_state(self, view):
+        """Every state file has an allowlisted name; every SQLite cell holds a fixed format (STATE_TEXT).
+
+        The canary search sees only text that carries CANARY. This check also sees reply text that does not,
+        such as a reply's key names or a fixed word it sent, once it lands in a table.
+        """
+        for path in self.state.rglob("*"):
+            if not path.is_file():
+                continue
+            # SQLite may leave a rollback journal or WAL file beside a database.
+            self.assertIn(re.sub(r"-(?:journal|wal|shm)\Z", "", path.name), STATE_FILES, path.name)
+            if path.name in STATE_DBS:
+                self._check_tables(path, view)
+
+    def _check_tables(self, path, view):
+        with closing(sqlite3.connect(path)) as db:
+            tables = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            self.assertLessEqual(tables, STATE_DBS[path.name], path.name)
+            for table in sorted(tables):
+                cursor = db.execute('SELECT * FROM "%s"' % table)
+                columns = [column[0] for column in cursor.description]
+                for row in cursor.fetchall():
+                    for column, cell in zip(columns, row):
+                        self._check_cell(table + "." + column, cell, view)
+
+    def _check_cell(self, where, cell, view):
+        if cell is None or type(cell) in (int, float):
+            return
+        if isinstance(cell, bytes):
+            self.assertIn(where, STATE_BLOBS)
+            self.assertEqual(len(cell), STATE_BLOBS[where], where)
+            return
+        self.assertIsInstance(cell, str, where)
+        if where == "decisions.answer":
+            # cache.cache_put stores the answer the client validated: words of the question the router sent.
+            words = []
+            pending = [json.loads(cell)]
+            self.assertIsInstance(pending[0], dict, where)
+            while pending:
+                value = pending.pop()
+                if isinstance(value, dict):
+                    words += value
+                    pending += value.values()
+                elif isinstance(value, list):
+                    pending += value
+                elif isinstance(value, str):
+                    words.append(value)
+            for word in words:
+                self.assertIn(word, ANSWER_WORDS | set(view.labels), "%s: %s" % (where, _show(word)))
+            return
+        self.assertIn(where, STATE_TEXT, "%s: %s" % (where, _show(cell)))
+        self.assertTrue(STATE_TEXT[where].fullmatch(cell), "%s: %s" % (where, _show(cell)))
 
     def _render(self, qid, view):
         if qid == "claim":
@@ -1228,12 +1350,9 @@ class _Tools(_Offline):
         return stages + " | " + TOOL_PREFIX.format("user config") + json.dumps(rows, ensure_ascii=False)
 
     def adversarial(self, payload):
-        top = {"message": payload, "results": [{"index": 0, "document": {"text": payload}}],
-               "meta": {"warnings": [payload]}}
-        embed_row = {"text": payload, "input": payload}
-        rerank_row = {"document": {"text": payload}, "text": payload, "name": payload, "description": payload}
-        self.embed_reply = lambda request: self.embed_rows(request, row=embed_row, top=top)
-        self.rerank_reply = lambda request: self.rerank_rows(request, row=rerank_row, top=top)
+        top, embed_row, rerank_row, usage = _list_extras(payload)
+        self.embed_reply = lambda request: self.embed_rows(request, row=embed_row, top=top, usage=usage)
+        self.rerank_reply = lambda request: self.rerank_rows(request, row=rerank_row, top=top, usage=usage)
 
 
 class ToolRouteTests(_Tools):
@@ -1573,6 +1692,45 @@ class DetailDecisionTests(_Offline):
         fresh = self.submit(TEXT, choice("write"))
         self.assertEqual(fresh.message, JEV + " | task: write" + _note("0.95"))
         self.assert_clean(fresh, state=False)
+
+    def test_a_value_that_rounds_onto_its_bound_prints_in_full(self):
+        """router._shown prints every digit when 3, 4 and 6 significant digits would round onto the bound.
+
+        The reply chooses s and the margin, so these routes print a reply-chosen number through that branch
+        (0.79999995 against 0.8 rounds to 0.8 at every width). The exact texts show that the branch ran.
+        """
+        for index, payload in enumerate(PAYLOADS):
+            top, usage = _extras(payload)
+            with self.subTest(payload=index, value="s"):
+                outcome = self.submit(TEXT, choice("write", 0.79999995, top=top, usage=usage),
+                                      choice("write", top=top, usage=usage))
+                self.assertEqual(outcome.message, JEV + " | task: write" + _note("0.79999995") + " | " + GEMINI
+                                 + " review: write" + _note("0.95", "no further review") + " [agreed]")
+                self.assertEqual(self.assert_clean(outcome), "decision")
+        top, usage = _extras(PAYLOADS[1])
+        review = " | " + GEMINI + " review: write" + _note("0.95", "no further review") + " [agreed]"
+        self.config["calibration"] = {"min_margin": 0.5}
+        rest = 0.03333335  # write 0.69999995 - code 0.2 = margin 0.49999995 against min_margin 0.5
+        probabilities = {"answer": rest, "write": 0.69999995, "code": 0.2, "needs_tool": rest, "clarify": rest}
+        margin = self.submit(TEXT, choice("write", top=top, usage=usage, probabilities=probabilities),
+                             choice("write", top=top, usage=usage))
+        self.assertEqual(margin.message, JEV + " | task: write s=0.95, margin=0.49999995 (basis: model-reported, "
+                         "uncalibrated; review if s<0.8 or margin<0.5, dial:balanced)" + review)
+        self.assert_clean(margin)
+        # A configured profile maps the reply's strength onto 0.79999995: the basis prints it in full as well.
+        profile = [{"max_x": 1, "p": 0.79999995}]
+        self.config["calibration"] = {"models": {JEV: profile}}
+        calibrated = self.submit(TEXT, choice("write", top=top, usage=usage), choice("write", top=top, usage=usage))
+        self.assertEqual(calibrated.message, JEV + " | task: write" + _note(
+            "0.79999995", basis="calibrated profile %s, raw 0.95 -> 0.79999995" % _profile_digest(profile)) + review)
+        self.assert_clean(calibrated)
+        self.config.update(calibration={"min_margin": 0.6}, allow_selected_text=True)
+        claim = self.submit(NumericRouteTests.CLAIM, noul(0.79999995, top=top, usage=usage),
+                            noul(0.9, top=top, usage=usage))
+        self.assertEqual(claim.message, JEV + " | claim: P(yes)=0.800 s=0.79999995, margin=0.5999999 (basis: "
+                         "model-reported, uncalibrated; review if s<0.8 or margin<0.6, dial:balanced) | " + GEMINI
+                         + " review: P(yes)=0.900" + _note("0.9", "no further review") + " [agreed]")
+        self.assert_clean(claim)
 
 
 class DetailToolTests(_Tools):
@@ -1925,6 +2083,36 @@ class MinScoreAbstentionTests(_Tools):
         self.assertTrue(reported.message.startswith(JEV + " | task: needs_tool" + _note("0.95") + " | " + SEARCH
                                                     + _abstained("0.91", "0.95", 4)
                                                     + " | Catalog lint left out 1 flagged entry." + EGRESS_HEAD))
+        self.assert_clean(reported)
+
+    def test_a_best_score_that_rounds_onto_the_minimum_prints_in_full(self):
+        """router._shown prints every digit of the best score when 3, 4 and 6 digits would round onto the
+        minimum (0.9499999 against 0.95). The reranker chooses that score; the exact texts show the branch ran."""
+        self.scores["orders.lookup"] = 0.9499999
+        for index, payload in enumerate(PAYLOADS):
+            self.adversarial(payload)
+            with self.subTest(payload=index):
+                outcome = self.submit(self.QUERY)
+                self.assertEqual(outcome.message, SEARCH + _abstained("0.9499999", "0.95", 4))
+                self.assertEqual(self.assert_clean(outcome), "tool")
+        named = self.submit("도구 후보 재정렬 orders.lookup calendar.list")
+        self.assertEqual(named.message, RERANK + _abstained("0.9499999", "0.95", 2))
+        self.assert_clean(named)
+        self.config["rerank_min_score"] = -0.5
+        self.scores = {"orders.lookup": -0.50000001, "notes.search": -2, "calendar.list": -3.5, "billing.refund": -4}
+        negative = self.submit(self.QUERY)
+        self.assertEqual(negative.message, SEARCH + _abstained("-0.50000001", "-0.5", 4))
+        self.assert_clean(negative)
+        # Both reports on: a strength and a best score printed in full in one message.
+        self.config.update(rerank_min_score=0.95, report_detail=True, report_egress=True)
+        self.scores = {**SCORES, "orders.lookup": 0.9499999}
+        top, usage = _extras(PAYLOADS[3])
+        reported = self.submit(TEXT, choice("needs_tool", 0.79999995, top=top, usage=usage),
+                               choice("needs_tool", top=top, usage=usage))
+        self.assertTrue(reported.message.startswith(
+            JEV + " | task: needs_tool" + _note("0.79999995") + " | " + GEMINI + " review: needs_tool"
+            + _note("0.95", "no further review") + " [agreed] | " + SEARCH + _abstained("0.9499999", "0.95", 4)
+            + EGRESS_HEAD), _show(reported.message))
         self.assert_clean(reported)
 
 
@@ -2304,6 +2492,40 @@ class TelemetryRecordTests(_Offline):
         self.assertEqual(self.telemetry_rows()[-1]["stages"]["embed"]["status"], "failed:http_error")
 
 
+class StateFileTests(_Capped):
+    """Every state writer runs on adversarial replies, and no state file keeps their text or key names.
+
+    assert_clean searches every state file for CANARY, which every added reply string and key name carries
+    (FixtureTests), and checks every SQLite cell against STATE_TEXT. One submission here runs each writer:
+    the decision cache, the model and route circuits (success records), the daily usage counts with a cost
+    estimate, the bandit receipt, the catalog vectors and telemetry.
+    """
+
+    settings = {"telemetry": True, "catalog": [dict(entry) for entry in CATALOG], "require_model_attempt": False,
+                "decision_cache_ttl": 60, "circuit_failure_threshold": 3, "daily_call_cap": 100,
+                "cost_prices": ALL_PRICES, "bandit": {"enabled": True}}
+
+    def test_every_state_writer_keeps_no_reply_text(self):
+        for index, payload in enumerate(PAYLOADS):
+            top, usage = _extras(payload)
+            self.adversarial(payload)
+            with self.subTest(payload=index):
+                self.reset_state()
+                with patch.object(router.bandit_module.Bandit, "select", return_value=JEV):
+                    outcome = self.submit(TEXT, choice("needs_tool", top=top, usage=usage))
+                self.assertEqual(self.calls, [JEV, EMBED, EMBED, RERANK])
+                self.assertRegex(outcome.message, r"\A%s \| task: needs_tool \[feedback: [0-9a-f]{32}\] \| %s \| "
+                                 % (re.escape(JEV), re.escape(SEARCH)))
+                self.assertEqual({path.name for path in self.state.iterdir()}, STATE_FILES)
+                self.assertEqual(self.assert_clean(outcome), "decision")
+                with closing(sqlite3.connect(self.state / "circuit.sqlite3")) as db:
+                    self.assertEqual(sorted(name for (name,) in db.execute("SELECT name FROM circuit")),
+                                     sorted(["bizrouter", JEV]))
+                with closing(sqlite3.connect(self.state / cache.DAILY_USAGE_DB)) as db:
+                    self.assertEqual(db.execute("SELECT day, calls, priced FROM daily_usage").fetchall(),
+                                     [("2026-12-14", 4, 4)])
+
+
 class LeakDetectionTests(_Capped):
     """The checker itself: real v0.11.0 outputs pass, and the same output with one leaked field fails."""
 
@@ -2424,6 +2646,69 @@ class LeakDetectionTests(_Capped):
             self.check_telemetry(view)
         path.write_bytes(clean)
         self.check_telemetry(view)
+
+    def test_a_leak_into_a_state_file_is_rejected(self):
+        # Reply text without CANARY (key names, a label, a reply's model field) in each table, an extra table
+        # and an extra file: the state check rejects each one, and passes again once it is removed.
+        self.config.update(daily_call_cap=100, cost_prices=ALL_PRICES, circuit_failure_threshold=3,
+                           require_model_attempt=False, decision_cache_ttl=60)
+        top, usage = _extras(PAYLOADS[5])
+        self.adversarial(PAYLOADS[5])
+        outcome = self.submit(TEXT, choice("needs_tool", top=top, usage=usage))
+        self.assert_clean(outcome)
+        view = self.applied(outcome.message)
+        keys = "answers,choices,content,metadata,model,usage"
+        cached = {"type": "choice", "choice": "write", "confidence": 0.9, "probabilities": {"write": 1.0}}
+        decision = ("INSERT INTO decisions(key, answer, hits, verified, errors, expires_at, touched)"
+                    " VALUES (?, ?, 0, 0, 0, 0, 0)")
+        vector = "INSERT INTO vectors(digest, value, touched) VALUES (?, ?, 0)"
+        for database, statement, values in (
+                (cache.DAILY_USAGE_DB, "INSERT INTO daily_usage(day, calls, priced, cost_usd) VALUES (?, 0, 0, 0.0)",
+                 ("z" + keys,)),
+                ("circuit.sqlite3", "INSERT INTO circuit(name, failures, open_until) VALUES (?, 0, 0.0)", ("write",)),
+                ("circuit.sqlite3", "INSERT INTO circuit(name, failures, open_until) VALUES (?, 0, 0.0)", (keys,)),
+                ("decision_cache.sqlite3", decision, (keys, json.dumps(cached))),
+                ("decision_cache.sqlite3", decision, ("0" * 64, json.dumps(dict(cached, note="see rationale")))),
+                ("decision_cache.sqlite3", decision, ("0" * 64, json.dumps(dict(cached, choice=EMBED)))),
+                ("vectors.sqlite3", vector, (keys, b"\0" * STATE_BLOBS["vectors.value"])),
+                ("vectors.sqlite3", vector, ("0" * 64, keys.encode("ascii"))),
+                ("vectors.sqlite3", vector, ("0" * 64, keys)),
+                ("vectors.sqlite3", "CREATE TABLE notes(text TEXT)", ())):
+            with self.subTest(database=database, values=values):
+                path = self.state / database
+                clean = path.read_bytes()
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute(statement, values)
+                with self.assertRaises(AssertionError):
+                    self.check_state(view)
+                path.write_bytes(clean)
+                self.check_state(view)
+        extra = self.state / "notes.txt"
+        extra.write_text(keys, encoding="ascii")
+        with self.assertRaises(AssertionError):
+            self.check_state(view)
+        extra.unlink()
+        self.check_state(view)
+
+
+class FixtureTests(unittest.TestCase):
+    """The stand-in's adversarial reply fields: every string, and every object's set of key names, carry CANARY.
+
+    The state-file search finds reply text only if that text carries CANARY. This holds the fixtures to that at
+    every depth, so a reply's key names written to a state file are found as well as its values.
+    """
+
+    def test_every_added_string_and_key_set_carries_the_canary(self):
+        for index, payload in enumerate(PAYLOADS):
+            top, usage = _extras(payload)
+            parts = {"decision": top, "decision usage": usage}
+            parts.update(zip(("list", "embedding row", "rerank row", "list usage"), _list_extras(payload)))
+            for name, part in parts.items():
+                with self.subTest(payload=index, part=name):
+                    self.assertEqual(_unmarked(part, name), [])
+        # The walk itself finds a string or a key set without CANARY.
+        self.assertEqual(_unmarked({KEY_MARK: [{"a": "b " + CANARY}, "c"]}, "x"), ["x.%s[0]{}" % KEY_MARK,
+                                                                                  "x.%s[1]" % KEY_MARK])
 
 
 if __name__ == "__main__":
