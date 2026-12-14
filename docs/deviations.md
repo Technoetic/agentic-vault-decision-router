@@ -133,7 +133,7 @@ Read: Crossref metadata only, per the research file. The survey was not read. Th
 Read through the page-fetch tool: sections 5.2 (table 6) and 5.3 of the arXiv version ([arXiv:1712.03198v3](https://arxiv.org/abs/1712.03198v3)). The rest of the tutorial was not read.
 
 - **Same**: the Monte Carlo standard error of a proportion estimated from repetitions is sqrt(p(1 - p) / n_sim), which the tutorial gives for coverage, and the number of repetitions for a required standard error is p(1 - p) divided by the square of that standard error, with an expected value for p. `certified_threshold.simulation.monte_carlo` reports both for the violation rate of the 300-run coverage simulation, together with the seed.
-- **Differs**: the tutorial uses the second formula to choose the number of repetitions before a simulation is run. Here the 300 runs stay fixed by `eval/dataset.json`, and the planning figures are printed after the run: 475 runs at the observed rate 0.05 and 900 at `delta` 0.1 for a standard error of 0.01. The one-sided exact Clopper-Pearson bound printed beside them (0.0759 for 15 of 300), the digest of integer outcomes and the platform fields are this repository's additions. The pass rule stays `violation_rate <= delta`, and none of these figures gates.
+- **Differs**: the tutorial uses the second formula to choose the number of repetitions before a simulation is run. Here the 300 runs stay fixed by `eval/dataset.json`, and the planning figures are printed after the run: 475 runs at the observed rate 0.05 and 900 at `delta` 0.1 for a standard error of 0.01. The one-sided exact Clopper-Pearson bound printed beside them (0.0759 for 15 of 300), the digest of per-trial integer outcomes and checker verdicts, and the platform fields are this repository's additions. The pass rule stays `violation_rate <= delta`, and none of these figures gates.
 - **Not implemented**: the other performance measures of table 6 (bias, empirical standard error, mean squared error and the model-based standard error measures) and their Monte Carlo standard errors.
 
 ## 3. Calibration, cascading and model selection
@@ -227,12 +227,12 @@ The source page did not open; this entry rests on the commonly cited formula, a 
 
 Read through the page-fetch tool: the arXiv abstract page and the significance-testing paragraphs of the HTML full text (section IV-C). The rest of the paper was not read.
 
-- **Same**: a change in fusion is tested at the unit of independence rather than per query, with a sign-flip permutation test, and the level is divided among the comparisons (Bonferroni). When the evidence does not separate two methods, no winner is reported.
+- **Same**: a change in fusion is tested at the unit of independence rather than per query, with a sign-flip permutation test, and the level is divided among the chosen weights (Bonferroni); the two metrics are not corrected against each other. When the evidence does not separate two methods, no winner is reported.
 - **Differs**:
   - The unit is the outbound query state, not a company cluster. In default mode distinct queries become the same intent-marker state and receive the same shortlist, so identical (state, gold) pairs count once and each state's differences are summed before testing.
   - In the source the primary test is a clustered bootstrap with 10,000 replicates, and the sign-flip test is a cross-check. Here the sign-flip test (exact over all sign patterns up to 20 differing states, otherwise 20,000 seeded random patterns) is the only test for reciprocal-rank differences. The binary "gold in the rerank pool" metric uses the exact sign test, to which the sign-flip test reduces when every difference is +1 or -1.
   - The source compares a fixed blend with per-query adaptive weighting on an expert-labelled benchmark, and reports from an exploratory comparison that untuned RRF beat an equal-weight blend. Here RRF is compared with convex fusion at the configured `fusion_alpha`, or at up to three weights chosen in advance, on the user's own labels and catalog. Nothing in routing changes.
-  - When fewer states differ than any outcome would need to reach the level (6 at 0.05, 7 with two or three weights), the result is `undecidable` without a test.
+  - When fewer states differ than any outcome would need to reach the level (6 at 0.05, 7 with two or three weights), the verdict is `undecidable` whatever the p-value (the test and its p-value are still printed).
 - **Not implemented**: the clustered bootstrap and its intervals, grouped cross-validation, adaptive per-query weighting, and the source's choice of evidence windows that fit the dense encoder's input length.
 
 ## 5. Caching, privacy and input handling

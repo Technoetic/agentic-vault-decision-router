@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "Meaning-preserving rewrites of the fixed runtime examples in decision_router/evaluate.py, for the report-only perturbation_robustness section. Rules in the code add spacing variants (every space doubled; spaces between Hangul syllables removed) and punctuation variants (a final period; a final exclamation mark). The variants below are written by hand: polite endings, the same word in Hangul or Latin script, a few spacing forms the rules do not produce, and typos. Typos are reported as information, not failures. Nothing here is a label and nothing is sent.",
+  "description": "Meaning-preserving rewrites of the fixed runtime examples in decision_router/evaluate.py, for the report-only perturbation_robustness section. Rules in the code add spacing variants (every space doubled; spaces between Hangul syllables removed) and punctuation variants (a final period; a final exclamation mark). The variants below are written by hand: polite endings, the same word in Hangul or Latin script, one spacing form the rules do not produce, and typos. Typos are reported as information, not failures. Nothing here is a label and nothing is sent.",
   "cases": {
     "draft-ko": [
       {"kind": "polite_ending", "text": "회의 공지문을 써 주세요"},
