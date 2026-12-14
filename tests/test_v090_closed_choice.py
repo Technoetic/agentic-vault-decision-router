@@ -2038,6 +2038,47 @@ class EgressTests(_Tools):
         self.assertEqual(self.telemetry_rows()[-1]["stages"], {})
 
 
+class SingularArmTests(_Tools):
+    """The singular and empty arms of the egress line and the tool footnote, each after an adversarial reply.
+
+    Line coverage cannot show these arms: each conditional expression shares its line with the plural arm.
+    """
+
+    settings = {"telemetry": True, "catalog": [dict(entry) for entry in CATALOG], "report_detail": True,
+                "report_egress": True}
+
+    def test_a_prompt_without_intent_markers(self):
+        top, usage = _extras(PAYLOADS[4])
+        outcome = self.submit("What time is it?", choice("answer", top=top, usage=usage))
+        self.assertTrue(outcome.message.endswith(_egress(
+            "intent markers: none", "requests: decision 1", "question: fixed task list",
+            "judged from intent markers only")), outcome.message)
+        self.assert_clean(outcome)
+
+    def test_a_named_list_of_one_candidate(self):
+        self.adversarial(PAYLOADS[5])
+        outcome = self.submit("도구 후보 재정렬 orders.lookup")
+        self.assertIn("; 1 candidate named in the request; ", outcome.message)
+        self.assertTrue(outcome.message.endswith(
+            "; catalog names and descriptions: 1 entry (embedded 0, reranked 1)."), outcome.message)
+        self.assert_clean(outcome)
+
+    def test_a_whole_catalog_of_one_entry(self):
+        self.config["catalog"] = [dict(CATALOG[0])]
+        self.adversarial(PAYLOADS[6])
+        outcome = self.submit("도구 후보 재정렬 해 줘")
+        self.assertIn("; the whole catalog of 1 entry; ", outcome.message)
+        self.assert_clean(outcome)
+
+    def test_a_single_candidate_search_with_the_egress_line(self):
+        self.config["catalog"] = [dict(CATALOG[0])]
+        self.adversarial(PAYLOADS[7])
+        outcome = self.submit(_Tools.QUERY)
+        self.assertTrue(outcome.message.endswith(
+            "; catalog names and descriptions: 1 entry (embedded 1, reranked 0)."), outcome.message)
+        self.assert_clean(outcome)
+
+
 class MinScoreAbstentionTests(_Tools):
     """rerank_min_score removes every candidate: the reason holds two numbers and a count."""
 
@@ -2368,6 +2409,38 @@ class DailyCapTests(_Capped):
                          + CAP_OVERRIDE)
         self.assert_clean(unpriced)
 
+    # Each hook call runs in a new process, so reply text can reach the cap notice only within its own
+    # submission. The three tests below reach the cost-estimate parts of the notice after a reply.
+
+    def test_a_priced_call_cap_stops_the_review_after_the_reply(self):
+        self.config.update(daily_call_cap=1, cost_prices=ALL_PRICES)
+        top, usage = _extras(PAYLOADS[0])
+        outcome = self.submit(TEXT, choice("write", 0.51, top=top, usage=usage))
+        self.assertEqual(self.calls, [JEV])
+        self.assertEqual(outcome.message, JEV + " | task: write" + REVIEW_CAPPED)
+        self.assertEqual(outcome.notice, _reached(1, ", est. $0.000012") + _attempted(1))
+        self.assert_clean(outcome)
+
+    def test_the_reply_usage_crosses_the_cost_cap(self):
+        self.config.update(daily_cost_cap_usd=0.00001, cost_prices=ALL_PRICES)
+        top, usage = _extras(PAYLOADS[1])
+        outcome = self.submit(TEXT, choice("write", 0.51, top=top, usage=usage))
+        self.assertEqual(self.calls, [JEV])
+        self.assertEqual(outcome.message, JEV + " | task: write" + REVIEW_CAPPED)
+        self.assertEqual(outcome.notice, _reached(1, ", est. $0.000012") + _attempted(1))
+        self.assert_clean(outcome)
+
+    def test_an_unpriced_failure_then_a_reply_and_a_capped_tool_search(self):
+        self.config.update(daily_call_cap=2, cost_prices=ALL_PRICES)
+        top, usage = _extras(PAYLOADS[2])
+        outcome = self.submit(TEXT, status(500, PAYLOADS[3]), choice("needs_tool", top=top, usage=usage))
+        self.assertEqual(self.calls, [JEV, GEMINI])
+        self.assertEqual(outcome.message, GEMINI + " | task: needs_tool" + SEARCH_CAPPED)
+        self.assertEqual(outcome.notice, "Decision Router failed: " + JEV + " (http_error, after_send). "
+                         "Recovered with " + GEMINI + ". "
+                         + _reached(2, ", est. $0.000012, 1 without a cost estimate") + _attempted(2))
+        self.assert_clean(outcome)
+
     def test_unreadable_state_fails_closed(self):
         self.config["daily_call_cap"] = 100
         with patch.object(cache, "_open_usage_db", side_effect=sqlite3.OperationalError("database is locked")):
@@ -2493,12 +2566,13 @@ class TelemetryRecordTests(_Offline):
 
 
 class StateFileTests(_Capped):
-    """Every state writer runs on adversarial replies, and no state file keeps their text or key names.
+    """State writers run on adversarial replies, and no state file keeps their text or key names.
 
     assert_clean searches every state file for CANARY, which every added reply string and key name carries
-    (FixtureTests), and checks every SQLite cell against STATE_TEXT. One submission here runs each writer:
+    (FixtureTests), and checks every SQLite cell against STATE_TEXT. One submission here runs these writers:
     the decision cache, the model and route circuits (success records), the daily usage counts with a cost
-    estimate, the bandit receipt, the catalog vectors and telemetry.
+    estimate, the bandit receipt, the catalog vectors and telemetry. OlderStateWriterTests runs the review
+    feedback on the decision cache and the route circuit's failure record.
     """
 
     settings = {"telemetry": True, "catalog": [dict(entry) for entry in CATALOG], "require_model_attempt": False,
@@ -2524,6 +2598,36 @@ class StateFileTests(_Capped):
                 with closing(sqlite3.connect(self.state / cache.DAILY_USAGE_DB)) as db:
                     self.assertEqual(db.execute("SELECT day, calls, priced FROM daily_usage").fetchall(),
                                      [("2026-12-14", 4, 4)])
+
+
+class OlderStateWriterTests(_Offline):
+    """The two state writers from before v0.11.0 that StateFileTests does not reach, on adversarial replies."""
+
+    settings = {"telemetry": True, "require_model_attempt": False, "decision_cache_ttl": 60,
+                "circuit_failure_threshold": 3}
+
+    def test_a_review_updates_the_decision_cache(self):
+        top, usage = _extras(PAYLOADS[8])
+        with patch.object(cache, "cache_record_feedback", wraps=cache.cache_record_feedback) as feedback:
+            outcome = self.submit(TEXT, choice("write", 0.51, top=top, usage=usage),
+                                  choice("write", top=top, usage=usage))
+        self.assertEqual(feedback.call_count, 1)
+        self.assertEqual(outcome.message, JEV + " | task: write | " + GEMINI + " review: write [agreed]")
+        self.assert_clean(outcome)
+
+    def test_a_failed_review_reaches_the_route_circuit(self):
+        # The route-level record runs (no name argument); malformed_response is not transient, so it writes
+        # nothing, and a leak placed at that site would still be written and caught by assert_clean.
+        top, usage = _extras(PAYLOADS[9])
+        with patch.object(cache, "circuit_record_failure", wraps=cache.circuit_record_failure) as failure:
+            outcome = self.submit(TEXT, choice("write", 0.51, top=top, usage=usage),
+                                  choice(PAYLOADS[0], top=top, usage=usage))
+        self.assertEqual((outcome.failed, outcome.message),
+                         (True, JEV + " | task: write | Review failed: " + GEMINI
+                          + " (malformed_response, after_send)"))
+        self.assertEqual([call.args[0] for call in failure.call_args_list if "name" not in call.kwargs],
+                         ["malformed_response"])
+        self.assert_clean(outcome)
 
 
 class LeakDetectionTests(_Capped):
