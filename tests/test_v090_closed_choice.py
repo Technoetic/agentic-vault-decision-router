@@ -356,9 +356,11 @@ class _Offline(unittest.TestCase):
         if outcome.notice:
             self.assertTrue(NOTICE.fullmatch(outcome.notice), _show(outcome.notice))
         if state:
-            for path in self.state.iterdir():
-                if path.is_file():
-                    self.assertNotIn(CANARY.encode("ascii"), path.read_bytes(), path.name)
+            files = [path for path in self.state.rglob("*") if path.is_file()]
+            if self.config.get("telemetry"):
+                self.assertTrue(files, "telemetry is on, so the route must leave a state file to check")
+            for path in files:
+                self.assertNotIn(CANARY.encode("ascii"), path.read_bytes(), path.name)
         return kind
 
     def check_message(self, message):
