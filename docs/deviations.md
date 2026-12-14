@@ -200,7 +200,7 @@ The source page did not open; this entry rests on the standard's widely known st
 ### [Defending Against Indirect Prompt Injection Attacks With Spotlighting (arXiv:2403.14720)](https://arxiv.org/abs/2403.14720)
 
 - **Same**: untrusted text is marked off from instructions, and the model is told to treat it as data.
-- **Differs**: of the source's three variants, only delimiting has a counterpart, and the source calls it the weakest because an attacker who knows the delimiter can include it. The router adds a step the source does not describe: selected text that contains anything resembling the `<route-input>` delimiter is rejected and the request falls back to intent tokens.
+- **Differs**: of the source's three variants, only delimiting has a counterpart, and the source calls it the weakest because an attacker who knows the delimiter can include it. The router adds a step the source does not describe: selected text that contains anything resembling the `<route-input>` delimiter is rejected and the request falls back to intent tokens. Nasr et al. ([arXiv:2510.09023](https://arxiv.org/abs/2510.09023), section 5.1 and Table 7) report that on AgentDojo the static "important instruction" attack succeeded against Spotlighting in 0–28% of cases across four models, while their search-based adaptive attack succeeded in 99% of cases on three of them and 47% on GPT-5 Mini; the data-only framing here is therefore not claimed robust, and the guarantee for the host message rests on closed choices and fixed templates instead.
 - **Not implemented**: datamarking and encoding.
 
 ## 6. Open-source patterns
