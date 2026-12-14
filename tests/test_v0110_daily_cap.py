@@ -320,6 +320,31 @@ class CostCapTests(_Wire):
                                           "estimate) until 00:00 UTC" + NOTHING_SENT + OVERRIDE)
         self.assertEqual(self.usage_rows(), [("2026-12-14", 2, 1, 0.001)])
 
+    def test_a_cost_that_cannot_be_written_stops_the_rest_of_the_submission(self):
+        # The first reply's cost write cannot open the state: the review is not
+        # sent, the first answer is kept, and the day's row lacks that cost.
+        self.settings = {"daily_cost_cap_usd": 1.0, "cost_prices": ALL_PRICES}
+        real = cache._open_usage_db
+        opened = []
+
+        def write_fails():
+            opened.append(None)
+            if len(opened) == 2:
+                raise sqlite3.OperationalError("database is locked")
+            return real()
+
+        with patch.object(cache, "_open_usage_db", side_effect=write_fails):
+            outcome = self.submit(0.51, 0.95)
+        self.assertEqual(self.calls, [JEV])
+        self.assertFalse(outcome.failed)
+        self.assertEqual(outcome.message, JEV + " | task: write | Review skipped (local daily cap).")
+        self.assertEqual(outcome.notice, "Local daily cap could not be checked (state unavailable); 1 call was "
+                                         "attempted in this submission before the cap and nothing after it.")
+        self.assertEqual(self.usage_rows(), [("2026-12-14", 1, 0, 0.0)])
+        # The next submission reads the state again; the lost cost stays missing.
+        self.assertFalse(self.submit(0.95).failed)
+        self.assertEqual(self.usage_rows(), [("2026-12-14", 2, 1, 0.001)])
+
     def test_tool_calls_are_priced_as_input_tokens(self):
         self.settings = {"daily_cost_cap_usd": 1.0, "cost_prices": ALL_PRICES, "catalog": CATALOG}
         self.submit(text=SEARCH)
@@ -344,6 +369,25 @@ class SharedStateTests(unittest.TestCase):
             with patch.object(cache, "_open_usage_db", side_effect=AssertionError("no read")):
                 with self.assertRaises(ProviderError):
                     second.reserve(JEV)
+
+    def test_a_locked_cost_write_blocks_the_rest_of_the_submission(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"AVDR_STATE_DIR": tmp}):
+            guard = cache.DailyCap(None, 1.0, ALL_PRICES)
+            guard.reserve(JEV)
+            path = Path(tmp) / cache.DAILY_USAGE_DB
+            # Another process holds the write lock past the 0.15 s timeout.
+            with contextlib.closing(sqlite3.connect(path, timeout=0)) as other:
+                other.execute("BEGIN IMMEDIATE")
+                guard.record_usage(JEV, {"input_tokens": 1000, "output_tokens": 0})
+                other.rollback()
+            self.assertEqual(guard.blocked, {"reason": "state_unavailable"})
+            with self.assertRaises(ProviderError) as caught:
+                guard.reserve(GEMINI)
+            self.assertEqual((caught.exception.code, caught.exception.stage), ("local_cap", "before_send"))
+            self.assertEqual(guard.sent, 1)
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT calls, priced, cost_usd FROM daily_usage").fetchall(),
+                                 [(1, 0, 0.0)])
 
     def test_usd_text(self):
         self.assertEqual([cache._usd(v) for v in (0.0, 0.002, 1.5, 12.0, 0.0000004, 3.1234567)],

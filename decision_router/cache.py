@@ -412,7 +412,10 @@ class DailyCap:
     The USD figure is an estimate from the user's `cost_prices` and the token
     usage of validated replies; failed attempts carry no usage and add no cost.
     The call that crosses the cost limit is sent; the next one is not. If the
-    local state cannot be read or written, nothing is sent (fail closed).
+    local state cannot be read or written before a send, nothing is sent (fail
+    closed). If a validated reply's cost cannot be written, nothing more is sent
+    in this submission, but that cost is missing from the day's total, so later
+    submissions can go over the cost limit by that much.
     """
 
     def __init__(self, call_cap: int | None, cost_cap: float | None, prices: dict | None, *, clock=time.time):
@@ -471,7 +474,11 @@ class DailyCap:
                 db.execute("UPDATE daily_usage SET priced = priced + 1, cost_usd = cost_usd + ? WHERE day = ?",
                            (cost, self._day))
         except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError):
-            pass
+            # The reply stays valid, but the day's total now lacks its cost: stop
+            # sending for the rest of this submission instead of spending on an
+            # under-count. The next reserve refuses with the state_unavailable notice.
+            if self.blocked is None:
+                self.blocked = {"reason": "state_unavailable"}
 
     def notice(self, require_model_attempt: bool) -> str:
         """Fixed wording with counts only: what the cap stopped and what this submission already sent."""
