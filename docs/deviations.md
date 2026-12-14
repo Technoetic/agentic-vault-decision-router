@@ -6,10 +6,10 @@ Every row of `references.md` whose role starts with "Adopted" or "Partial adopti
 
 ## How this document was produced, and how far to trust it
 
-- **The repository side** of each entry was written from the code at v0.8.0, read line by line. The entries for UTS #39, gitleaks and detect-secrets were written, and the Reciprocal Rank Fusion entry extended, from the code at v0.10.0. The entries for arXiv:2605.27752, Certifying algorithms, PEP 578, Hypothesis, Metamorphic Testing and the AstroQ object route were written, and the Trust or Escalate, symmetric-q-stability-lean and LiteLLM entries amended, from the code at v0.11.0. Where a statement about the code is covered by a test, the entry names it.
+- **The repository side** of each entry was written from the code at v0.8.0, read line by line. The entries for UTS #39, gitleaks and detect-secrets were written, and the Reciprocal Rank Fusion entry extended, from the code at v0.10.0. The entries for arXiv:2605.27752, Certifying algorithms, PEP 578, Hypothesis, Metamorphic Testing, the AstroQ object route, the simulation tutorial of Morris, White & Crowther, arXiv:2608.00183 and RouterArena were written, and the Trust or Escalate, symmetric-q-stability-lean and LiteLLM entries amended, from the code at v0.11.0. Where a statement about the code is covered by a test, the entry names it.
 - **The source side** of each entry was read through an automated page-fetch tool that answers questions about a page with a small language model. Those answers are summaries. No sentence below is a quotation, and no entry was checked against the source by a person. An entry can therefore misdescribe its source. Treat the source side as a reading aid and read the paper before relying on it.
 - One page did not open through that tool: the ACM page for the Reciprocal Rank Fusion paper. Its entry rests on the widely known content of that source and is marked. For v0.10.0, the UTS #39 page (Revision 34), the Unicode data file `DerivedCoreProperties-18.0.0.txt`, the gitleaks rule file and the detect-secrets plugin file were downloaded as raw text and read directly by the implementing agent (a language model), not through the summarising tool. Those three entries say so. For v0.9.0, the sentence about Nasr et al. in the Spotlighting entry was read the same way, from the arXiv HTML full text.
-- For v0.11.0, no source was opened again while the entries were written. Each of the five verification and calibration entries says what the research record says was read (an abstract, Crossref metadata or the PEP page); the author names in `references.md` were checked against Crossref and the arXiv abstract page. The AstroQ entry was read from the connector's tool descriptions, loaded as text, not through the page-fetch tool.
+- For the v0.11.0 entries on certification, verification and the AstroQ route, no source was opened again while they were written. Each of the five verification and calibration entries says what the research record says was read (an abstract, Crossref metadata or the PEP page); the author names in `references.md` were checked against Crossref and the arXiv abstract page. The AstroQ entry was read from the connector's tool descriptions, loaded as text, not through the page-fetch tool. The three evaluation entries (Morris, White & Crowther; arXiv:2608.00183; RouterArena) were written by the implementing agent, who read the parts each entry names through the page-fetch tool; their titles and authors were checked against Crossref and the arXiv abstract pages.
 - Of arXiv:2612.11578, only the abstract was read. The verification practices were taken from the accompanying repository's own documents.
 
 Each entry uses three labels:
@@ -128,6 +128,14 @@ Read: Crossref metadata only, per the research file. The survey was not read. Th
 - **Differs**: the relations are unit tests on 24 seeded record sets, not a systematic process over a catalogue of relations. The map is squaring, applied to floats. It keeps ties because equal floats map to equal floats, and the generated scores are far enough apart that no two collapse.
 - **Not implemented**: the survey's methods for identifying and prioritising relations, and every other relation.
 
+### [Using simulation studies to evaluate statistical methods (doi:10.1002/sim.8086)](https://doi.org/10.1002/sim.8086)
+
+Read through the page-fetch tool: sections 5.2 (table 6) and 5.3 of the arXiv version ([arXiv:1712.03198v3](https://arxiv.org/abs/1712.03198v3)). The rest of the tutorial was not read.
+
+- **Same**: the Monte Carlo standard error of a proportion estimated from repetitions is sqrt(p(1 - p) / n_sim), which the tutorial gives for coverage, and the number of repetitions for a required standard error is p(1 - p) divided by the square of that standard error, with an expected value for p. `certified_threshold.simulation.monte_carlo` reports both for the violation rate of the 300-run coverage simulation, together with the seed.
+- **Differs**: the tutorial uses the second formula to choose the number of repetitions before a simulation is run. Here the 300 runs stay fixed by `eval/dataset.json`, and the planning figures are printed after the run: 475 runs at the observed rate 0.05 and 900 at `delta` 0.1 for a standard error of 0.01. The one-sided exact Clopper-Pearson bound printed beside them (0.0759 for 15 of 300), the digest of integer outcomes and the platform fields are this repository's additions. The pass rule stays `violation_rate <= delta`, and none of these figures gates.
+- **Not implemented**: the other performance measures of table 6 (bias, empirical standard error, mean squared error and the model-based standard error measures) and their Monte Carlo standard errors.
+
 ## 3. Calibration, cascading and model selection
 
 ### [UCCI: Calibrated Uncertainty for Cost-Optimal LLM Cascade Routing (arXiv:2605.18796)](https://arxiv.org/abs/2605.18796)
@@ -215,6 +223,18 @@ The source page did not open; this entry rests on the commonly cited formula, a 
 - **Same**: the full body of an entry is treated as useful retrieval evidence, beyond its name and description.
 - **Differs**: the source uses the body in both the embedding and the reranking stage, with a retriever and a reranker fine-tuned for it. Here an entry's `body` feeds the local BM25 index only. It is never sent to the embedding or reranking API and never shown to the host.
 
+### [Evidence-Unit Fairness and the Limits of Query-Adaptive Sparse-Dense Fusion in Financial Document Retrieval (arXiv:2608.00183)](https://arxiv.org/abs/2608.00183)
+
+Read through the page-fetch tool: the arXiv abstract page and the significance-testing paragraphs of the HTML full text (section IV-C). The rest of the paper was not read.
+
+- **Same**: a change in fusion is tested at the unit of independence rather than per query, with a sign-flip permutation test, and the level is divided among the comparisons (Bonferroni). When the evidence does not separate two methods, no winner is reported.
+- **Differs**:
+  - The unit is the outbound query state, not a company cluster. In default mode distinct queries become the same intent-marker state and receive the same shortlist, so identical (state, gold) pairs count once and each state's differences are summed before testing.
+  - In the source the primary test is a clustered bootstrap with 10,000 replicates, and the sign-flip test is a cross-check. Here the sign-flip test (exact over all sign patterns up to 20 differing states, otherwise 20,000 seeded random patterns) is the only test for reciprocal-rank differences. The binary "gold in the rerank pool" metric uses the exact sign test, to which the sign-flip test reduces when every difference is +1 or -1.
+  - The source compares a fixed blend with per-query adaptive weighting on an expert-labelled benchmark, and reports from an exploratory comparison that untuned RRF beat an equal-weight blend. Here RRF is compared with convex fusion at the configured `fusion_alpha`, or at up to three weights chosen in advance, on the user's own labels and catalog. Nothing in routing changes.
+  - When fewer states differ than any outcome would need to reach the level (6 at 0.05, 7 with two or three weights), the result is `undecidable` without a test.
+- **Not implemented**: the clustered bootstrap and its intervals, grouped cross-validation, adaptive per-query weighting, and the source's choice of evidence windows that fit the dense encoder's input length.
+
 ## 5. Caching, privacy and input handling
 
 ### [vCache: Verified Semantic Prompt Caching (arXiv:2502.03771)](https://arxiv.org/abs/2502.03771)
@@ -289,6 +309,14 @@ Only the project's README was read, and it does not name the settings below. The
 - **Same**: a transient failure moves to another model, repeated failures open a cooldown window, and cost is estimated per call from token usage.
 - **Differs**: the fallback table has three fixed entries and at most one fallback per model unless `fallback_models` is set. `circuit_allowed_fails` opens the circuit after that many consecutive transient failures plus one. No price table is bundled, so cost is reported only when the user supplies `cost_prices`.
 - **Not implemented**: load balancing across deployments, provider adapters, and spend tracking per key or team (v0.11.0 adds only a local per-day cap on attempts and estimated USD, described under the AstroQ entry).
+
+### [RouterArena: An Open Platform for Comprehensive Comparison of LLM Routers (arXiv:2510.00202)](https://arxiv.org/abs/2510.00202)
+
+Read through the page-fetch tool: the arXiv abstract page and the README of [RouteWorks/RouterArena (Apache-2.0)](https://github.com/RouteWorks/RouterArena). The abstract does not describe the robustness metric. The README does, without naming its noise types. The paper's body was not read.
+
+- **Same**: robustness is how often the router's selection changes after a prompt is perturbed, and measuring it needs no model inference.
+- **Differs**: RouterArena compares many routers on its own benchmark with noise it generates. Here one router is checked on its 13 fixed runtime examples with 103 rewrites: 44 made by rule (doubled spaces, Hangul words joined, a final `.` or `!`) and 59 written by hand in `eval/perturbations.json` (polite endings, the same word in Hangul or Latin script, one spacing rewrite, typos). The selection compared is the router's first step (`tool_rerank`, `tool_search` or the first decision model), and intent-marker changes are reported beside it. Counts are reported per kind and flips are listed per example. No score or rank is computed, typo flips are labelled as information, and the section does not feed `all_pass`.
+- **Not implemented**: RouterArena's other metrics (accuracy, cost, optimality, latency), its dataset, its leaderboard and any comparison across routers. No RouterArena code or data is used.
 
 ## 7. Connector conventions
 
