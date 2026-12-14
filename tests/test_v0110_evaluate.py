@@ -630,6 +630,23 @@ class CompareFusionTests(_Isolated):
                 self.assertEqual(len(pool), 25)
                 self.assertEqual(pool, self.reranked[-1], (fusion, alpha, label["gold"]))
 
+    def test_query_vector_cache_follows_the_hook_retention(self):
+        self.assertEqual(evaluate._read_cached_vectors(["a"]), {})
+        self.assertFalse(self.state.exists())
+        self.assertTrue(evaluate._store_query_vectors([("a", [0.5] * 1024)]))
+        connection = sqlite3.connect(self.state / "vectors.sqlite3")
+        try:
+            with connection:
+                connection.execute("INSERT INTO vectors(digest, value, touched) VALUES (?, ?, ?)",
+                                   ("old", json.dumps([0.25] * 1024), 1))
+        finally:
+            connection.close()
+        self.assertEqual(set(evaluate._read_cached_vectors(["a", "old"])), {"a", "old"})
+        self.assertTrue(evaluate._store_query_vectors([("b", [0.75] * 1024)]))
+        found = evaluate._read_cached_vectors(["a", "b", "old"])
+        self.assertEqual(set(found), {"a", "b"})
+        self.assertEqual(found["b"], [0.75] * 1024)
+
     def test_invalid_input_never_quotes_a_query(self):
         self.labels.write_text(json.dumps([{"query": SECRET, "gold": 5}]), encoding="utf-8")
         code, report = self.compare()

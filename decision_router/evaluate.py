@@ -1144,17 +1144,21 @@ def _read_cached_vectors(digests) -> dict:
 
 
 def _store_query_vectors(rows) -> bool:
-    """Cache query vectors with the hook's retention: rows untouched for 30 days are removed.
+    """Cache query vectors the way catalog.document_vectors adds document vectors.
 
-    Stored as JSON text, which catalog._decode_vector also reads, so a later
-    run ranks with exactly the floats the provider returned, as the hook does
-    with a fresh query embedding. Document vectors stay float32 like the hook's.
+    Rows untouched for 30 days are deleted first, as the hook does on every
+    addition. Vectors are stored as JSON text, which catalog._decode_vector
+    also reads, so a later run ranks with exactly the floats the provider
+    returned, as the hook does with a fresh query embedding. Document vectors
+    stay float32 like the hook's.
     """
     now = int(time.time())
     try:
         connection = catalog._open_cache()
         try:
             with connection:
+                connection.execute("DELETE FROM vectors WHERE touched IS NOT NULL AND touched < ?",
+                                   (now - host.RETENTION_SECONDS,))
                 connection.executemany("INSERT OR REPLACE INTO vectors(digest, value, touched) VALUES (?, ?, ?)",
                                        [(digest, json.dumps(vector), now) for digest, vector in rows])
         finally:
@@ -1328,7 +1332,9 @@ def _live_plan(context: _Context, missing_docs, missing_states, views) -> dict:
         "labelled_queries_sent": 0,
         "paid": "Each request is a paid embedding request. At most "
                 f"{MAX_LIVE_QUERY_EMBEDDINGS} query requests are sent per run.",
-        "cache": "Vectors are cached in vectors.sqlite3 in the state directory and removed after 30 days unused.",
+        "cache": "Vectors are cached in vectors.sqlite3 in the state directory. Query vectors are deleted at the "
+                 "first cache write more than 30 days after they were stored; document vectors follow the hook's "
+                 "own rule.",
     }
 
 
