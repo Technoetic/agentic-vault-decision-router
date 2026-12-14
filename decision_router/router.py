@@ -10,7 +10,7 @@ from . import bandit as bandit_module, cache, calibration, catalog
 from .calibration import CalibrationConfig
 from .inputs import contains_private, prepare, requested, script_class
 from .providers import (Client, EMBED, FALLBACK_ORDER, GEMINI, JEV, ProviderError,
-                        RERANK, TRANSIENT_CODES, WIZ, estimate_cost)
+                        RERANK, STAGE_NAMES, STAGES, TRANSIENT_CODES, WIZ, estimate_cost)
 
 
 TASKS = {
@@ -67,6 +67,15 @@ class Policy:
     tool_provenance: bool = False
     # Selection-steering wording in catalog descriptions: "off", "flag" or "drop".
     catalog_lint: str = "off"
+    # Local caps per UTC day on external call attempts and on estimated USD
+    # (None = nothing is counted and no cap state is written).
+    daily_call_cap: int | None = None
+    daily_cost_cap_usd: float | None = None
+
+
+MAX_DAILY_CALLS = 100_000
+MAX_DAILY_COST_USD = 1_000_000.0
+PRICED_MODELS = frozenset({JEV, WIZ, GEMINI, EMBED, RERANK})
 
 
 def _choice(labels):
@@ -158,6 +167,17 @@ def _policy(settings) -> Policy:
     if not isinstance(lint_mode, str) or lint_mode not in catalog.LINT_MODES:
         raise ValueError("invalid catalog_lint")
 
+    call_cap = settings.get("daily_call_cap")
+    if call_cap is not None and (type(call_cap) is not int or not 1 <= call_cap <= MAX_DAILY_CALLS):
+        raise ValueError("invalid daily_call_cap")
+    cost_cap = settings.get("daily_cost_cap_usd")
+    if cost_cap is not None:
+        # The estimate can count a submission only when every model it may call has a price.
+        if (type(cost_cap) not in (int, float) or not math.isfinite(cost_cap)
+                or not 0 < cost_cap <= MAX_DAILY_COST_USD or set(cost_prices) != PRICED_MODELS):
+            raise ValueError("invalid daily_cost_cap_usd")
+        cost_cap = float(cost_cap)
+
     return Policy(
         allow_selected_text=_opt_bool("allow_selected_text", False),
         sanitize_selected_text=_opt_bool("sanitize_selected_text", False),
@@ -183,6 +203,8 @@ def _policy(settings) -> Policy:
         rrf_k=rrf_k,
         tool_provenance=_opt_bool("tool_provenance", False),
         catalog_lint=lint_mode,
+        daily_call_cap=call_cap,
+        daily_cost_cap_usd=cost_cap,
     )
 
 
@@ -265,6 +287,17 @@ def _tools(client, state, records, source, policy, examples=None, supplied=None,
         else:
             scored = [(i, None) for i in client.rerank(state, [records[name] for name in names])]
     except ProviderError as error:
+        guard = _cap_guard(client)
+        if error.code == "local_cap" and guard is not None:
+            listing = (stages + " | " + _tool_result(names, records, source, max_results=policy.rerank_max_results,
+                                                     found_by=found_by, flags=flags)
+                       + suffix + " | Rerank skipped (local daily cap).")
+            note = guard.notice(policy.require_model_attempt)
+            if guard.sent:
+                return Outcome(listing, False, note)
+            if meta is not None:
+                meta["error_code"] = error.code
+            return Outcome(listing + " " + note, True)
         if meta is not None:
             meta["error_code"] = error.code
         return Outcome(
@@ -330,8 +363,10 @@ def _decide_with_fallback(client, model, state, questions, policy, meta):
             and callable(getattr(client, "time_slice", None))
             and any(not cache.circuit_is_open(name=candidate) for candidate in order[1:])):
         slice_seconds = policy.first_attempt_seconds
-    for candidate in order:
+    for position, candidate in enumerate(order):
         if candidate != model and cache.circuit_is_open(name=candidate):
+            if meta is not None:
+                meta.setdefault("_skipped", {})[candidate] = "circuit_open"
             continue
         try:
             if slice_seconds is not None and candidate == model:
@@ -340,6 +375,9 @@ def _decide_with_fallback(client, model, state, questions, policy, meta):
             else:
                 answers = client.decide(candidate, state, questions)
         except ProviderError as error:
+            if error.code == "local_cap":
+                # Not a provider failure: nothing was sent, and no other model may be tried.
+                raise
             last_error = error
             if meta is not None:
                 meta.setdefault("_failures", []).append(_failure(candidate, error))
@@ -354,6 +392,8 @@ def _decide_with_fallback(client, model, state, questions, policy, meta):
                 # No validated token counts on failure. Never estimate a free retry.
                 if meta is not None:
                     meta["budget_stop"] = "unknown_retry_cost"
+                    if position + 1 < len(order):
+                        meta.setdefault("_skipped", {})[order[position + 1]] = "cost_budget"
                 raise
             continue
         if policy.circuit_failure_threshold > 0:
@@ -421,6 +461,7 @@ def _route(item, settings, policy, client, records, labels, examples, meta, aux=
     fell_back = False
     if first is not None:
         meta["cache_hit"] = True
+        meta.setdefault("_skipped", {})[model] = "cache_hit"
     else:
         answers, model, fell_back = _decide_with_fallback(client, model, state, questions, policy, meta)
         first = answers[qid]
@@ -462,12 +503,18 @@ def _route(item, settings, policy, client, records, labels, examples, meta, aux=
         reason = _review_budget_stop(usage, policy)
         if reason:
             meta["budget_stop"] = reason
+            meta.setdefault("_skipped", {})[GEMINI] = "cost_budget"
             return Outcome(detail + " | Review skipped (budget: " + reason + ").")
     if wants_review:
         meta["escalated"] = True
         try:
             second = client.decide(GEMINI, state, questions)[qid]
         except ProviderError as error:
+            guard = _cap_guard(client)
+            if error.code == "local_cap" and guard is not None:
+                meta["escalated"] = False
+                return Outcome(detail + " | Review skipped (local daily cap).", False,
+                               guard.notice(policy.require_model_attempt))
             meta["error_code"] = error.code
             return Outcome(detail + " | Review failed: " + _failure(GEMINI, error), True)
         arb = calibration.arbitrate_cascade(first, second, first_model=model, second_model=GEMINI, cal=cal)
@@ -489,8 +536,12 @@ def _route(item, settings, policy, client, records, labels, examples, meta, aux=
         meta["route"] = "decision_to_tool"
         try:
             follow = _tools(client, item.state, records, source, policy, examples=examples, meta=meta, aux=aux)
-            return Outcome(detail + " | " + follow.message, follow.failed)
+            return Outcome(detail + " | " + follow.message, follow.failed, follow.notice)
         except ProviderError as error:
+            guard = _cap_guard(client)
+            if error.code == "local_cap" and guard is not None:
+                return Outcome(detail + " | Tool search skipped (local daily cap).", False,
+                               guard.notice(policy.require_model_attempt))
             meta["error_code"] = error.code
             return Outcome(detail + " | Tool search failed: " + _failure(EMBED, error), True)
     return Outcome(detail)
@@ -527,6 +578,44 @@ def _usage_summary(client, policy, meta):
     meta["cost_usd"] = round(math.fsum(charges), 9)
     if meta.get("failed") or meta.get("fallback"):
         meta["cost_incomplete"] = True
+
+
+def _daily_cap(policy):
+    """Return the opt-in local daily cap, or None when neither cap is set (then nothing is written)."""
+    if policy.daily_call_cap is None and policy.daily_cost_cap_usd is None:
+        return None
+    return cache.DailyCap(policy.daily_call_cap, policy.daily_cost_cap_usd, policy.cost_prices)
+
+
+def _cap_guard(client):
+    guard = getattr(client, "send_guard", None)
+    return guard if isinstance(guard, cache.DailyCap) else None
+
+
+def _stage_entries(client, meta):
+    """Per-stage status, wall time and send attempts for opt-in telemetry.
+
+    Attempts and outcomes come from the client's own record. A stage the router
+    decided not to call (cached answer, open circuit, cost budget) is added as
+    "skipped:<reason>". A stage the route never needed is absent.
+    """
+    entries = {}
+    stats = getattr(client, "stage_stats", None)
+    if isinstance(stats, dict):
+        for model, entry in stats.items():
+            name = STAGE_NAMES.get(model)
+            if name is None or not isinstance(entry, dict) or not isinstance(entry.get("status"), str):
+                continue
+            row = {"status": entry["status"], "ms": round(float(entry.get("ms", 0.0)), 2),
+                   "calls": int(entry.get("calls", 0))}
+            if entry["status"].startswith("failed:") and entry.get("send_stage") in STAGES:
+                row["send_stage"] = entry["send_stage"]
+            entries[name] = row
+    for model, reason in (meta.get("_skipped") or {}).items():
+        name = STAGE_NAMES.get(model)
+        if name is not None and name not in entries:
+            entries[name] = {"status": "skipped:" + reason, "ms": 0.0, "calls": 0}
+    return entries
 
 
 def route(prompt):
@@ -566,6 +655,9 @@ def route(prompt):
             return Outcome(warning + "Decision Router circuit open (cooldown active); continuing without remote call.", True)
 
         client = Client(started + 6.0, keep_alive=True) if Client is _REAL_CLIENT else Client(started + 6.0)
+        guard = _daily_cap(policy)
+        if guard is not None:
+            client.send_guard = guard
         try:
             item = prepare(
                 prompt,
@@ -591,6 +683,7 @@ def route(prompt):
             if meta.get("fallback"):
                 notice = ("Decision Router failed: " + ", ".join(meta["_failures"])
                           + ". Recovered with " + meta["model"] + ".")
+            notice = " ".join(filter(None, (notice, result.notice)))
             return Outcome(warning + result.message, bool(warning) or result.failed, notice)
         except ProviderError as error:
             meta["failed"] = True
@@ -602,6 +695,10 @@ def route(prompt):
                     cooldown=policy.circuit_cooldown_seconds,
                     allowed_fails=policy.circuit_allowed_fails,
                 )
+            if error.code == "local_cap" and guard is not None:
+                earlier = meta.get("_failures") or []
+                lead = ("Decision Router request failed: " + ", ".join(earlier) + ". ") if earlier else ""
+                return Outcome(warning + lead + guard.notice(policy.require_model_attempt), True)
             failures = meta.get("_failures") or [
                 _failure(getattr(client, "requested_model", None) or "provider", error)]
             reason = " Retry skipped (budget: unknown cost)." if meta.get("budget_stop") else ""
@@ -609,11 +706,13 @@ def route(prompt):
         finally:
             if policy.telemetry:
                 _usage_summary(client, policy, meta)
+                meta["stages"] = _stage_entries(client, meta)
             close = getattr(client, "close", None)
             if callable(close):
                 close()
     finally:
         if policy.telemetry:
+            meta.setdefault("stages", {})
             meta["latency_ms"] = round((time.monotonic() - started) * 1000.0, 2)
             cache.record_telemetry(meta)
 
