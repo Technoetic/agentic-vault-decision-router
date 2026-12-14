@@ -1502,6 +1502,13 @@ def compare_fusion(labels_path, *, live: bool = False, alphas=None) -> tuple:
     return report, 0
 
 
+def _print_json(value) -> None:
+    # ASCII-only JSON. The report can hold Hangul (perturbation texts, catalog
+    # names), and print() stops with UnicodeEncodeError on a console whose code
+    # page cannot encode it (cp1252, for example). JSON readers get the same text.
+    print(json.dumps(value, ensure_ascii=True, indent=2))
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
@@ -1527,15 +1534,15 @@ def main(argv=None) -> int:
             report, code = compare_fusion(args.compare_fusion, live=args.live, alphas=args.alphas)
         except _FusionInputError as error:
             report, code = {"completed": False, "error": str(error)}, 2
-        print(json.dumps(report, ensure_ascii=False, indent=2))
+        _print_json(report)
         return code
     if args.telemetry:
         summary = cache.telemetry_summary(args.telemetry)
         summary["escalation_rate_vs_rest"] = _escalation_vs_rest(summary)
-        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        _print_json(summary)
         return 0
     report = run_runtime(live=True) if args.live else run_evaluation()
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    _print_json(report)
     # Live label misses are observations. An incomplete measurement is an execution failure.
     return 0 if report["completed" if args.live else "all_pass"] else 1
 

@@ -4,9 +4,13 @@
   the certificate's `calibration_profile_sha256` (D004 and C007).
 - A daily cap still guards the real client when `report_egress` wraps it, and
   the refused call is reported as stopped before sending (D017 and D018).
+- `evaluate` prints its JSON in ASCII, so the Hangul that the perturbation
+  section (C024) and catalog names in `--compare-fusion` (C038) add cannot
+  stop it on a console that has no Hangul (cp1252).
 """
 
 import contextlib
+import io
 import json
 import os
 import sqlite3
@@ -15,7 +19,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from decision_router import cache, calibration, catalog, certify, providers, router
+from decision_router import cache, calibration, catalog, certify, evaluate, providers, router
 from decision_router.providers import EMBED, JEV, RERANK
 
 PROFILES = (
@@ -104,6 +108,55 @@ class CapThroughSendLogTests(_Wire):
         self.assertTrue(outcome.message.startswith("Local daily cap reached (1 call"), outcome.message)
         self.assertTrue(outcome.message.endswith(" | Sent this submission: nothing (1 request stopped before sending)."),
                         outcome.message)
+
+
+class EvaluateConsoleTests(unittest.TestCase):
+    """`evaluate` output on a console whose code page cannot encode Hangul."""
+
+    def setUp(self):
+        exchange = patch.object(providers, "_exchange", side_effect=AssertionError("network disabled"))
+        exchange.start()
+        self.addCleanup(exchange.stop)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.config = self.root / "config.json"
+        env = patch.dict(os.environ, {"AVDR_STATE_DIR": str(self.root / "state"), "AVDR_CONFIG": str(self.config)})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("BIZROUTER_API_KEY", None)
+
+    def run_cp1252(self, argv):
+        raw = io.BytesIO()
+        console = io.TextIOWrapper(raw, encoding="cp1252", errors="strict", newline="\n")
+        with contextlib.redirect_stdout(console):
+            code = evaluate.main(argv)
+        console.flush()
+        text = raw.getvalue().decode("ascii")
+        return code, text, json.loads(text)
+
+    def test_default_report_with_hangul_variants(self):
+        code, text, report = self.run_cp1252([])
+        self.assertEqual(code, 0)
+        self.assertTrue(report["all_pass"])
+        self.assertIn("\\u", text)
+        self.assertIn("\ubbf8\ud305", json.dumps(report["perturbation_robustness"], ensure_ascii=False))
+        self.assertFalse((self.root / "state").exists())
+
+    def test_compare_fusion_plan_with_hangul_catalog_names(self):
+        names = ("\uc77c\uc815.\ucc3e\uae30", "\ud68c\uc758.\uc791\uc131")
+        self.config.write_text(json.dumps({"catalog": [
+            {"name": names[0], "description": "Find calendar events for a day."},
+            {"name": names[1], "description": "Write meeting notes from an agenda."},
+        ]}), encoding="utf-8")
+        labels = self.root / "labels.json"
+        labels.write_text(json.dumps([{"query": "Look up pending purchase orders", "gold": names[0]}]),
+                          encoding="utf-8")
+        code, _, report = self.run_cp1252(["--compare-fusion", str(labels)])
+        self.assertEqual(code, 1)
+        self.assertFalse(report["completed"])
+        self.assertIn(names[0], json.dumps(report, ensure_ascii=False))
+        self.assertFalse((self.root / "state").exists())
 
 
 if __name__ == "__main__":
