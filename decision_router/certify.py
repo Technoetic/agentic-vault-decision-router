@@ -4,20 +4,44 @@ The search for a threshold (`calibration.certify_threshold`) uses floating-point
 arithmetic and is not trusted. Its result is printed as certified only after the
 exact checker in `decision_router/spec.py` accepts it against the same rows.
 `--check` runs that checker alone on a certificate printed earlier.
+
+A certificate also records where the walk down the grid stopped (`stopped_at`)
+and the protocol it was issued under (`protocol`). Both are confirmed here,
+outside `spec.check_certificate`, with the specification's own `counts_at` and
+`step_passes`, so the locked definition of "certified" does not change.
 """
 
 import argparse
 import hashlib
 import json
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 
-from . import calibration, spec
+from . import calibration, catalog, router, spec
 from .providers import GEMINI, JEV, WIZ
 
 MAX_INPUT_BYTES = 4 * 1024 * 1024
 CERTIFICATE_KEYS = ("spec_version", "spec_sha256", "alpha", "delta", "grid", "threshold",
-                    "samples", "accepted", "errors")
+                    "samples", "accepted", "errors", "stopped_at", "protocol")
+PROTOCOL_FIELDS = ("model", "question_templates_sha256", "calibration_profile_sha256")
+GRID_EXHAUSTED = "grid_exhausted"
+# The longest rate `spec.read_rate` accepts.
+MAX_RATE_CHARS = 40
+# delta / planned runs keeps this many significant digits when it has no short exact decimal form.
+PLANNED_DELTA_DIGITS = 6
+# Two placeholder labels stand in for the user's own when the label question is built.
+PLACEHOLDER_LABELS = {"label_a": "first placeholder label", "label_b": "second placeholder label"}
+CHECK_NOTE = ("Checks the counts and the exact binomial test against these rows. It cannot check that the rows "
+              "were drawn like the inputs the router sees, that their labels are right, or that the thresholds "
+              "to try were fixed before the labels were seen.")
+PROTOCOL_NOTE = ("The protocol block names the model given with --model, a digest of the questions the router "
+                 "sends and a digest of the calibration profile the settings give that model. A matching model "
+                 "name does not prove the same model: typesafe/jev-latest is an alias the provider can move.")
+PLANNED_NOTE = ("Each run is certified at effective_delta. When the number of runs or models was fixed before any "
+                "label was seen, all of their statements hold together with probability at least 1 - user_delta "
+                "(union bound). A further run, or a run timed by looking at the labels, is not covered.")
 
 
 def _load_json(path: Path):
@@ -72,55 +96,232 @@ def plain_decimal(value: float) -> str:
     return text if "." in text else text + ".0"
 
 
-def certificate_for(result: dict, grid=None) -> dict:
-    """Restate a certified search result as the claim `spec.check_certificate` decides."""
+def _decimal_text(digits: int, places: int) -> str:
+    """`digits` / 10**places as a plain decimal without trailing zeros."""
+    text = str(digits).rjust(places + 1, "0")
+    whole, tail = text[:len(text) - places], text[len(text) - places:].rstrip("0")
+    return whole + "." + (tail or "0")
+
+
+def _exact_decimal(value: Fraction):
+    """The plain decimal equal to `value`, or None when its expansion does not end."""
+    rest, twos, fives = value.denominator, 0, 0
+    while rest % 2 == 0:
+        rest, twos = rest // 2, twos + 1
+    while rest % 5 == 0:
+        rest, fives = rest // 5, fives + 1
+    if rest != 1:
+        return None
+    places = max(twos, fives)
+    return _decimal_text(value.numerator * 10 ** places // value.denominator, places)
+
+
+def planned_delta(delta: float, runs: int) -> str:
+    """delta / runs as a plain decimal the checker reads, never larger than delta / runs.
+
+    The quotient is kept exactly when it is a short decimal that a float names
+    without change, so one run leaves delta as it is and 0.1 / 4 is 0.025.
+    Otherwise it is rounded down to six significant digits: 0.1 / 3 is 0.0333333.
+    """
+    if type(delta) not in (int, float) or not 0.0 < delta < 0.5:
+        raise ValueError("delta must be in (0, 0.5)")
+    if type(runs) is not int or runs < 1:
+        raise ValueError("--planned-runs must be an integer of at least 1")
+    exact = Fraction(plain_decimal(delta)) / runs
+    text = _exact_decimal(exact)
+    if text is None or len(text) > MAX_RATE_CHARS or plain_decimal(float(text)) != text:
+        zeros = 0
+        while exact * 10 ** (zeros + 1) < 1:
+            zeros += 1
+        places = zeros + PLANNED_DELTA_DIGITS
+        text = _decimal_text(exact.numerator * 10 ** places // exact.denominator, places)
+    if len(text) > MAX_RATE_CHARS or spec.read_rate(text) is None:
+        raise ValueError("delta / --planned-runs is too small to write as a rate")
+    return text
+
+
+def _sha256_json(value) -> str:
+    text = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def question_templates() -> list:
+    """The questions the router sends, built by `router._question` itself, as [question id, question] pairs.
+
+    Each branch is built with fixed placeholder inputs (two placeholder labels for
+    the label question), so the result changes exactly when an instruction, a
+    criterion or the label formatting in the router changes. Key order is kept,
+    as it is in the request body.
+    """
+    def item(selected, *signals):
+        return SimpleNamespace(selected=selected, signals=frozenset(signals))
+
+    built = (router._question(item(False), {}, False),
+             router._question(item(False), PLACEHOLDER_LABELS, True),
+             router._question(item(True, "binary judgment"), {}, False),
+             router._question(item(True, "rubric score"), {}, False))
+    return [[qid, question] for qid, question in built]
+
+
+def question_templates_sha256() -> str:
+    return _sha256_json(question_templates())
+
+
+def calibration_profile(model=None):
+    """The isotonic profile the settings give `model`, or None.
+
+    The settings are read the way the router reads them (`catalog.config`, then
+    `calibration.load_config`). Without a model, the profile of the first
+    decision model is used: the router compares only that model's first
+    judgments with a threshold. Settings that cannot be read, or whose
+    calibration block is invalid, give no profile, as the router then routes
+    with defaults, which have none.
+    """
+    try:
+        cal = calibration.load_config(catalog.config())
+    except (OSError, ValueError, RecursionError, OverflowError):
+        return None
+    return cal.profiles.get(model or JEV)
+
+
+def protocol_for(model=None) -> dict:
+    """What a certificate is bound to besides the specification: model, question templates, profile."""
+    profile = calibration_profile(model)
+    return {"model": model, "question_templates_sha256": question_templates_sha256(),
+            "calibration_profile_sha256": None if profile is None else _sha256_json(profile)}
+
+
+def protocol_differences(issued, current: dict) -> list:
+    """Names of the protocol fields whose recorded value is not the current one. A missing field differs."""
+    if not isinstance(issued, dict):
+        return list(PROTOCOL_FIELDS)
+    missing = object()
+    names = list(PROTOCOL_FIELDS) + sorted(str(key) for key in issued if key not in PROTOCOL_FIELDS)
+    return [name for name in names if issued.get(name, missing) != current.get(name, missing)]
+
+
+def stop_claim(result: dict):
+    """Where the search says its walk stopped: the failing step with its counts, or GRID_EXHAUSTED."""
+    if result.get("stopped_at") is None:
+        return GRID_EXHAUSTED
+    counts = result.get("stopped_with") or {}
+    return {"step": result["stopped_at"], "accepted": counts.get("accepted"), "errors": counts.get("errors")}
+
+
+def _same_claim(claim, expected) -> bool:
+    if expected == GRID_EXHAUSTED:
+        return claim == GRID_EXHAUSTED
+    return (isinstance(claim, dict) and set(claim) == set(expected)
+            and type(claim["accepted"]) is int and type(claim["errors"]) is int
+            and type(claim["step"]) in (int, float) and claim == expected)
+
+
+def confirm_stop(alpha: str, delta: str, grid, threshold, rows, claim) -> dict:
+    """Confirm with `spec.counts_at` and `spec.step_passes` where the fixed-sequence walk stops.
+
+    `threshold` is the certified threshold, or None when nothing was certified;
+    the step looked at is the one after it, or the top step. `claim` is what the
+    certificate or the search recorded (None when nothing was recorded). The
+    counts come from the rows and the test is the specification's exact one.
+    The verdict is "fails" (the walk stops at that step), "grid_exhausted" (the
+    threshold is the last step), "passes" (the walk would have gone on: the
+    search stopped early) or "claim_differs" (the recorded step or counts are not
+    what the rows give). Needs rows, rates and grid the checker accepts.
+    """
+    if threshold is None:
+        step = grid[0]
+    else:
+        index = list(grid).index(threshold)
+        step = grid[index + 1] if index + 1 < len(grid) else None
+    if step is None:
+        found, expected = {"step": None, "verdict": GRID_EXHAUSTED}, GRID_EXHAUSTED
+    else:
+        accepted, errors = spec.counts_at(rows, step)
+        passes = spec.step_passes(accepted, errors, spec.read_rate(alpha), spec.read_rate(delta))
+        found = {"step": step, "accepted": accepted, "errors": errors, "verdict": "passes" if passes else "fails"}
+        expected = {"step": step, "accepted": accepted, "errors": errors}
+    if claim is None:
+        found["recorded"] = False
+    elif not _same_claim(claim, expected):
+        found.update(verdict="claim_differs", stated=claim)
+    return found
+
+
+def certificate_for(result: dict, grid=None, protocol=None) -> dict:
+    """Restate a certified search result as the claim `spec.check_certificate` decides.
+
+    `stopped_at` and `protocol` ride along. The checker does not read them.
+    """
     sequence = calibration.DEFAULT_CERTIFY_GRID if grid is None else grid
     return {
         "spec_version": spec.SPEC_VERSION, "spec_sha256": spec_sha256(),
         "alpha": plain_decimal(result["alpha"]), "delta": plain_decimal(result["delta"]),
         "grid": list(sequence), "threshold": result["threshold"],
         "samples": result["samples"], "accepted": result["accepted"], "errors": result["errors"],
+        "stopped_at": stop_claim(result),
+        "protocol": protocol_for() if protocol is None else dict(protocol),
     }
 
 
-def checked(result: dict, pairs, grid=None) -> dict:
+def checked(result: dict, pairs, grid=None, protocol=None) -> dict:
     """Run the exact checker on a search result and fail closed when it does not accept.
 
-    A result that was not certified has nothing to check. A certified result the
-    checker rejects is reported as not certified, with the search's claim kept
-    under `search_claimed` for diagnosis and no threshold to apply.
+    A certified result the checker rejects is reported as not certified, with the
+    search's claim kept under `search_claimed` for diagnosis and no threshold to
+    apply. Where the walk stopped is confirmed with exact arithmetic for an
+    accepted result (the step after the threshold) and for a result that
+    certified nothing (the top step). When that step passes, the search was more
+    cautious than the walk: the result stands and `discrepancy` says so.
     """
     result = dict(result)
     checker = {"spec_version": spec.SPEC_VERSION, "spec_sha256": spec_sha256(),
                "verdict": "nothing_to_check", "reason": None}
     if result["certified"]:
-        certificate = certificate_for(result, grid)
+        certificate = certificate_for(result, grid, protocol)
         verdict = spec.check_certificate(certificate, pairs)
         if verdict["holds"]:
             checker["verdict"] = "accepted"
             result["certificate"] = certificate
+            checker["stopped_at"] = confirm_stop(certificate["alpha"], certificate["delta"], certificate["grid"],
+                                                 certificate["threshold"], pairs, certificate["stopped_at"])
         else:
             checker.update(verdict="rejected", reason=verdict["reason"], failed_step=verdict["failed_step"])
             result["search_claimed"] = {key: result[key] for key in
                                         ("threshold", "accepted", "errors", "coverage", "upper_bound")}
             result.update(certified=False, threshold=None, accepted=0, errors=0, coverage=0.0,
                           upper_bound=None, reason="checker_rejected")
+    else:
+        alpha, delta = plain_decimal(result["alpha"]), plain_decimal(result["delta"])
+        sequence = list(calibration.DEFAULT_CERTIFY_GRID if grid is None else grid)
+        if spec.read_rate(alpha) is not None and spec.read_rate(delta) is not None:
+            checker["stopped_at"] = confirm_stop(alpha, delta, sequence, None, pairs, stop_claim(result))
+    if checker.get("stopped_at", {}).get("verdict") in ("passes", "claim_differs"):
+        checker["discrepancy"] = "checker_disagrees_with_search"
     result["checker"] = checker
     return result
 
 
-def _check(pairs_path: Path, certificate_path: Path) -> int:
+def _check(pairs_path: Path, certificate_path: Path, model=None) -> int:
     document = _load_json(certificate_path)
     if isinstance(document, dict) and isinstance(document.get("certificate"), dict):
         document = document["certificate"]
-    verdict = spec.check_certificate(document, _load_pairs(pairs_path))
+    rows = _load_pairs(pairs_path)
+    verdict = spec.check_certificate(document, rows)
     digest = spec_sha256()
     issued = document.get("spec_sha256") if isinstance(document, dict) else None
+    current = protocol_for(model)
+    differs = protocol_differences(document.get("protocol") if isinstance(document, dict) else None, current)
+    stop = None
+    if verdict["holds"]:
+        stop = confirm_stop(document["alpha"], document["delta"], document["grid"], document["threshold"],
+                            rows, document.get("stopped_at"))
+    verdict.update(spec_version=spec.SPEC_VERSION, spec_sha256=digest, issued_under_this_spec=issued == digest,
+                   note=CHECK_NOTE)
+    # Added after the keys v0.8.0 printed, which keep their order.
     verdict.update(
-        spec_version=spec.SPEC_VERSION, spec_sha256=digest, issued_under_this_spec=issued == digest,
-        note="Checks the counts and the exact binomial test against these rows. It cannot check that the rows "
-             "were drawn like the inputs the router sees, that their labels are right, or that the thresholds "
-             "to try were fixed before the labels were seen.")
+        protocol=current, issued_under_this_protocol=not differs, protocol_differs=differs,
+        stopped_at=stop, fixed_sequence_result=stop is not None and stop["verdict"] in ("fails", GRID_EXHAUSTED),
+        protocol_note=PROTOCOL_NOTE)
     print(json.dumps(verdict, ensure_ascii=False, indent=2))
     return 0 if verdict["holds"] else 1
 
@@ -135,27 +336,39 @@ def main(argv=None) -> int:
     parser.add_argument("--delta", type=float,
                         help="Chance that the statement fails for this sample (default 0.1, must be below 0.5).")
     parser.add_argument("--model", choices=(JEV, WIZ, GEMINI),
-                        help="Write the result as a per-model threshold for this model.")
+                        help="Write the result as a per-model threshold for this model and name it in the "
+                             "certificate's protocol block. With --check: the model to compare that block with.")
+    parser.add_argument("--planned-runs", type=int, metavar="M",
+                        help="Certify with delta / M, rounded down, for M runs or models planned before any "
+                             "label was seen. Prints both deltas.")
     parser.add_argument("--top", type=float, help="Highest threshold tried (default 0.99).")
     parser.add_argument("--bottom", type=float, help="Lowest threshold tried (default 0.5).")
     parser.add_argument("--step", type=float, help="Distance between tried thresholds (default 0.01).")
     parser.add_argument("--check", metavar="CERTIFICATE",
                         help="Check a certificate printed earlier (the whole output or its \"certificate\" "
                              "object) against the rows, with the exact checker only. Exit status 0 when it "
-                             "holds, 1 when it does not. Takes no other option.")
+                             "holds, 1 when it does not. Takes no other option except --model.")
     args = parser.parse_args(argv)
     try:
         if args.check is not None:
             if any(value is not None for value in
-                   (args.alpha, args.delta, args.model, args.top, args.bottom, args.step)):
-                raise ValueError("--check takes only the rows file and the certificate")
-            return _check(Path(args.pairs), Path(args.check))
+                   (args.alpha, args.delta, args.planned_runs, args.top, args.bottom, args.step)):
+                raise ValueError("--check takes only the rows file, the certificate and --model")
+            return _check(Path(args.pairs), Path(args.check), args.model)
         pairs = _load_pairs(Path(args.pairs))
         grid = _grid(args.top, args.bottom, args.step)
+        delta = 0.1 if args.delta is None else args.delta
+        planned = None
+        if args.planned_runs is not None:
+            effective = planned_delta(delta, args.planned_runs)
+            planned = {"runs": args.planned_runs, "user_delta": plain_decimal(delta),
+                       "effective_delta": effective, "note": PLANNED_NOTE}
+            delta = float(effective)
         result = calibration.certify_threshold(
-            pairs, alpha=0.1 if args.alpha is None else args.alpha,
-            delta=0.1 if args.delta is None else args.delta, grid=grid)
-        result = checked(result, pairs, grid)
+            pairs, alpha=0.1 if args.alpha is None else args.alpha, delta=delta, grid=grid)
+        result = checked(result, pairs, grid, protocol_for(args.model))
+        if planned is not None:
+            result["planned_runs"] = planned
     except (OSError, ValueError, RecursionError) as error:
         print(json.dumps({"error": str(error) or type(error).__name__}, ensure_ascii=False))
         return 2
