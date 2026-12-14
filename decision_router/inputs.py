@@ -1,5 +1,6 @@
 """Build the smallest external input for a submission with Unicode hardening and 3-tier sanitization."""
 
+from bisect import bisect_right
 from dataclasses import dataclass
 import re
 import unicodedata
@@ -49,6 +50,44 @@ PRIVATE = re.compile(
     re.I,
 )
 
+# Selected text only (<route-input> with allow_selected_text). Labels and catalog
+# entries are validated without these rules, so configurations that validated
+# before keep validating. A match hard-blocks the selected text like the rules above.
+#
+# Token formats from the default rules of gitleaks (MIT License, Copyright (c) 2019
+# Zachary Rice; config/gitleaks.toml, minVersion v8.25.0, read 2026-12-14), kept to the
+# formats that can be shorter than the 30-character run above. Lengths and alphabets
+# follow gitleaks; RE2's ASCII \w is spelled out, and the Square rule's closing
+# delimiter list is replaced by "no further token character".
+_GITLEAKS_RULES = (
+    ("gitlab-cicd-job-token", r"glcbt-[0-9A-Za-z]{1,5}_[0-9A-Za-z_-]{20}"),
+    ("gitlab-deploy-token", r"gldt-[0-9A-Za-z_-]{20}"),
+    ("gitlab-feature-flag-client-token", r"glffct-[0-9A-Za-z_-]{20}"),
+    ("gitlab-feed-token", r"glft-[0-9A-Za-z_-]{20}"),
+    ("gitlab-pat", r"glpat-[0-9A-Za-z_-]{20}"),
+    ("gitlab-rrt", r"GR1348941[0-9A-Za-z_-]{20}"),
+    ("gitlab-runner-authentication-token", r"glrt-[0-9A-Za-z_-]{20}"),
+    ("gitlab-scim-token", r"glsoat-[0-9A-Za-z_-]{20}"),
+    ("square-access-token", r"(?<![0-9A-Za-z_])(?:EAAA|sq0atp-)[0-9A-Za-z_-]{22,60}(?![0-9A-Za-z_-])"),
+)
+_SELECTED_TOKENS = re.compile("|".join(pattern for _, pattern in _GITLEAKS_RULES))
+# Password keywords SECRET_HARD_BLOCK lacks. Unlike its keyword rule, a plain space is
+# not a separator: "pwd 명령" or "비번 바꾸는 법" stays selectable, "pwd=..." or
+# "비번: ..." does not. A letter, digit or '/' before passwd/pwd means another word or
+# a path such as /etc/passwd.
+_SELECTED_KEYWORDS = re.compile(r"(?<![A-Za-z0-9/])(?:passwd|pwd)\s*[:=]|(?:비번|패스워드)\s*[:=]", re.I)
+# user:password@ after "://" in any scheme except http(s), whose URLs are already
+# caught or redacted as a whole. The user part may be empty (redis://:password@host).
+# The idea of detect-secrets' BasicAuthDetector (Apache-2.0); no text was copied.
+# Bounded classes without whitespace, ':', '/' and '@' keep it linear.
+_URI_CREDENTIALS = re.compile(r"(?<!http)(?<!https)://[^\s:/@]{0,256}:[^\s:/@]{1,256}@", re.I)
+
+
+def _selected_secret(normalized: str) -> bool:
+    return bool(_SELECTED_TOKENS.search(normalized) or _SELECTED_KEYWORDS.search(normalized)
+                or _URI_CREDENTIALS.search(normalized))
+
+
 # Redactable contextual PII patterns for opt-in Minim 3-tier sanitization (keep / abstract / prune).
 _PII_REDACTORS = (
     (re.compile(r"https?://\S*[?@]\S*", re.I), "<URL>"),
@@ -70,35 +109,82 @@ _KO_NEG_SUFFIX = re.compile(r"^[가-힣\s]{0,6}(?:하지\s*말|하지\s*마|짜�
 _DELIM_SPOOF = re.compile(r"</?\s*route-input\b", re.I)
 _DELIM_TAG = re.compile(r"</?\s*route-input\s*>", re.I)
 
-_HANGUL_FILLERS = frozenset((0x115F, 0x1160, 0x3164, 0xFFA0))
-_STEALTH_SINGLES = frozenset((0x00AD, 0x034F, 0x200B, 0x200C, 0x200D, 0x200E, 0x200F, 0x2060, 0xFEFF))
+# Default_Ignorable_Code_Point, one entry per line of DerivedCoreProperties-18.0.0.txt
+# (Unicode 18.0.0, 2026-08-07; 4,174 code points). UTS #39 Revision 34 removes these
+# characters in internalSkeleton (section 4). Python's unicodedata does not expose the
+# property. The set contains every range the v0.8.0 list named by hand (soft hyphen,
+# CGJ, Hangul fillers, Mongolian FVS 1-3 and MVS, zero-width and BiDi controls,
+# variation selectors, tag characters). Beyond that list and gc=Cf it adds U+17B4..U+17B5,
+# U+180F and reserved code points (U+2065, U+FFF0..U+FFF8, U+E0080..U+E00FF,
+# U+E01F0..U+E0FFF). U+2800 BRAILLE PATTERN BLANK is not in the set.
+_DEFAULT_IGNORABLE = (
+    (0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160),
+    (0x17B4, 0x17B5), (0x180B, 0x180D), (0x180E, 0x180E), (0x180F, 0x180F),
+    (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x2064), (0x2065, 0x2065),
+    (0x2066, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0000), (0xE0001, 0xE0001), (0xE0002, 0xE001F), (0xE0020, 0xE007F),
+    (0xE0080, 0xE00FF), (0xE0100, 0xE01EF), (0xE01F0, 0xE0FFF),
+)
+_DEFAULT_IGNORABLE_STARTS = tuple(low for low, _ in _DEFAULT_IGNORABLE)
 _MAX_RAW_EXCERPT = 4096
+# UTS #39 Revision 34, section 5.4 (Optional Detection): forbid more than four
+# nonspacing marks (gc=Mn or gc=Me) in a row and sequences of the same nonspacing mark.
+_MAX_NONSPACING_RUN = 4
+
+
+def _is_default_ignorable(cp: int) -> bool:
+    idx = bisect_right(_DEFAULT_IGNORABLE_STARTS, cp) - 1
+    return idx >= 0 and cp <= _DEFAULT_IGNORABLE[idx][1]
 
 
 def _is_stealth_or_control(ch: str) -> bool:
-    cp = ord(ch)
     if ch in "\t\r\n":
         return False
-    cat = unicodedata.category(ch)
-    if cat in ("Cf", "Cc"):
-        return True
-    if (0xFE00 <= cp <= 0xFE0F or 0xE0100 <= cp <= 0xE01EF
-            or 0x180B <= cp <= 0x180E
-            or 0xE0000 <= cp <= 0xE007F
-            or 0x202A <= cp <= 0x202E or 0x2066 <= cp <= 0x2069
-            or cp in _STEALTH_SINGLES or cp in _HANGUL_FILLERS):
-        return True
-    return False
+    cp = ord(ch)
+    if cp < 0x00AD:
+        # Below the soft hyphen only C0 controls, DEL and C1 controls can match.
+        return cp < 0x20 or 0x7F <= cp <= 0x9F
+    return unicodedata.category(ch) in ("Cf", "Cc") or _is_default_ignorable(cp)
 
 
 def has_stealth_unicode(text: str) -> bool:
-    """Detect Cf/Cc controls (incl. DEL/C1), BiDi overrides, Variation Selectors, CGJ, Hangul fillers, and Tag chars."""
+    """Detect Cf/Cc controls (incl. DEL/C1) and Default_Ignorable_Code_Point characters.
+
+    The second group covers BiDi controls, variation selectors, CGJ, Hangul fillers,
+    tag characters and the reserved ignorable ranges (Unicode 18.0 table above).
+    """
     return any(_is_stealth_or_control(ch) for ch in text)
 
 
 def normalize_for_scan(text: str) -> str:
-    """NFKC-normalize and strip invisible format/control/VS/CGJ/filler/tag characters before security scanning."""
+    """NFKC-normalize and strip Cf/Cc and Default_Ignorable_Code_Point characters before security scanning."""
     return "".join(ch for ch in unicodedata.normalize("NFKC", text) if not _is_stealth_or_control(ch))
+
+
+def _unusual_selected_unicode(text: str) -> bool:
+    """Selected text only: unassigned code points or unlikely nonspacing-mark sequences.
+
+    gc=Cn is read from this interpreter's Unicode tables (Python 3.10 ships 13.0), so a
+    character newer than those tables counts as unassigned. Marks are counted on the NFD
+    form, so a precomposed letter cannot hide a repeated mark. Hangul syllables and jamo
+    are not marks. Labels and catalog entries are not checked here.
+    """
+    run = 0
+    previous = ""
+    for ch in unicodedata.normalize("NFD", text):
+        category = unicodedata.category(ch)
+        if category == "Cn":
+            return True
+        if category in ("Mn", "Me"):
+            run += 1
+            if run > _MAX_NONSPACING_RUN or ch == previous:
+                return True
+            previous = ch
+        else:
+            run = 0
+            previous = ""
+    return False
 
 
 def script_class(text: str) -> str:
@@ -143,11 +229,19 @@ def _has_luhn_card(text: str) -> bool:
     return False
 
 
-def contains_private(text: str) -> bool:
-    """True when text contains stealth/control Unicode, secrets, RRN, Luhn cards, or PII."""
-    if has_stealth_unicode(text):
+def contains_private(text: str, *, selected_text: bool = False) -> bool:
+    """True when text contains stealth/control Unicode, secrets, RRN, Luhn cards, or PII.
+
+    selected_text=True adds the checks kept for <route-input> text: the extra token,
+    keyword and URI-credential rules, unassigned code points and nonspacing-mark runs.
+    Labels and catalog entries are validated with the default, so a configuration that
+    validated before still validates unless it contains a Default_Ignorable character.
+    """
+    if has_stealth_unicode(text) or (selected_text and _unusual_selected_unicode(text)):
         return True
     normalized = normalize_for_scan(text)
+    if selected_text and _selected_secret(normalized):
+        return True
     return bool(SECRET_HARD_BLOCK.search(normalized) or PRIVATE.search(normalized) or _has_luhn_card(normalized))
 
 
@@ -172,13 +266,16 @@ def _match_signals(command: str) -> frozenset:
 
 
 def sanitize_excerpt_text(text: str) -> tuple[str | None, bool]:
-    """Minim 3-tier sanitization: hard-block secrets/stealth Unicode, abstract PII spans, verify clean."""
-    if len(text) > _MAX_RAW_EXCERPT or has_stealth_unicode(text):
+    """Minim 3-tier sanitization: hard-block secrets/stealth Unicode, abstract PII spans, verify clean.
+
+    Used only for selected text, so the selected-text checks of contains_private apply.
+    """
+    if len(text) > _MAX_RAW_EXCERPT or has_stealth_unicode(text) or _unusual_selected_unicode(text):
         return None, False
     normalized = normalize_for_scan(text).strip()
     if not 0 < len(normalized) <= 1600 or _DELIM_SPOOF.search(normalized):
         return None, False
-    if SECRET_HARD_BLOCK.search(normalized) or _has_luhn_card(normalized):
+    if SECRET_HARD_BLOCK.search(normalized) or _selected_secret(normalized) or _has_luhn_card(normalized):
         return None, False
     redacted = normalized
     changed = False
@@ -187,7 +284,7 @@ def sanitize_excerpt_text(text: str) -> tuple[str | None, bool]:
         if updated != redacted:
             changed = True
             redacted = updated
-    if (not 0 < len(redacted) <= 1600 or SECRET_HARD_BLOCK.search(redacted)
+    if (not 0 < len(redacted) <= 1600 or SECRET_HARD_BLOCK.search(redacted) or _selected_secret(redacted)
             or PRIVATE.search(redacted) or _has_luhn_card(redacted)):
         return None, False
     return redacted, changed
@@ -217,7 +314,7 @@ def prepare(prompt, *, allow_excerpt=False, sanitize_excerpt=False):
             stripped = raw_part.strip()
             if (0 < len(stripped) <= 1600
                     and not _DELIM_SPOOF.search(norm_part)
-                    and not contains_private(stripped)):
+                    and not contains_private(stripped, selected_text=True)):
                 return Input(command, stripped, signals, True, len(stripped) <= 1600, False)
             if sanitize_excerpt:
                 redacted, was_sanitized = sanitize_excerpt_text(raw_part)
