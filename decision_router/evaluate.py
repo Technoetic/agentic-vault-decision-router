@@ -823,8 +823,9 @@ def _first_call(item, context: _Context):
     meta = _probe_meta()
     client = _ProbeClient()
     try:
+        # A fresh aux per input, as router.route builds one per submission.
         router._route(item, context.settings, _probe_policy(context.policy), client, context.records,
-                      context.labels, context.examples, meta, context.aux)
+                      context.labels, context.examples, meta, dict(context.aux))
     except _FirstCall:
         pass
     return meta.get("route"), client.call
@@ -1228,7 +1229,7 @@ def _rerank_pool(item, context: _Context, vector, documents, fusion, alpha):
     with patch.object(catalog, "document_vectors", lambda *args, **kwargs: list(documents)):
         try:
             router._route(item, context.settings, policy, client, context.records, context.labels,
-                          context.examples, _probe_meta(), context.aux)
+                          context.examples, _probe_meta(), dict(context.aux))
         except _FirstCall:
             pass
     return client.pool or []

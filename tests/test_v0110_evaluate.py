@@ -321,6 +321,30 @@ class PerturbationTests(_Isolated):
             self.assertEqual((call[0], call[1]), sent[0], prompt)
             self.assertEqual(route == "decision", call[0] in (JEV, GEMINI, providers.WIZ), prompt)
 
+    def test_each_probe_gets_its_own_aux(self):
+        # router.route builds aux once per submission, so a route that adds to it must not reach the next input.
+        context = evaluate._routing_context(evaluate._SETTINGS)
+        before = dict(context.aux)
+        original = router._route
+        seen = []
+
+        def adding(item, settings, policy, client, records, labels, examples, meta, aux):
+            seen.append(aux)
+            aux["added_by_route"] = item.state
+            return original(item, settings, policy, client, records, labels, examples, meta, aux)
+
+        vector = [1.0] * providers.DIMENSIONS
+        calendar = next(case for case in evaluate._PUBLIC_CASES if case.id == "calendar-ko")
+        with patch.object(router, "_route", adding):
+            for case in evaluate._PUBLIC_CASES[:3]:
+                evaluate._first_call(inputs.prepare(case.prompt), context)
+            pool = evaluate._rerank_pool(inputs.prepare(calendar.prompt), context, vector,
+                                         [vector] * len(context.records), "rrf", 0.5)
+        self.assertTrue(pool)
+        self.assertEqual(len(seen), 4)
+        self.assertEqual(len({id(aux) for aux in seen}), 4)
+        self.assertEqual(context.aux, before)
+
     def test_data_file_is_checked(self):
         written = evaluate._load_perturbations(evaluate.PERTURBATIONS)
         known = {case.id for case in evaluate._PUBLIC_CASES + evaluate._OFFLINE_ONLY}
