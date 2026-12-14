@@ -304,7 +304,10 @@ class RouterPathTests(unittest.TestCase):
 
     def test_a_label_with_a_newly_covered_character_falls_back_to_default_routing(self):
         result = self.route("이 요청을 분류해 줘", {"labels": {"shipping": "Delivery\u17b4", "other": "Other"}})
-        self.assertTrue(result.message.startswith("Invalid local settings; using default routing. "))
+        # v0.11.0 (D010): the notice names the rejected key and its range, never the label.
+        expected = "Invalid local settings (labels: " + router._LABELS_RANGE + "); using default routing. "
+        self.assertTrue(result.message.startswith(expected), ascii(result.message[:300]))
+        self.assertNotIn("Delivery", result.message)
         self.assertIn("| task: ", result.message)
 
     def test_selected_secret_is_never_sent(self):

@@ -12,6 +12,7 @@ import sqlite3
 import sys
 import time
 
+from .calibration import SettingError
 from .host import RETENTION_SECONDS, state_db_path
 from .inputs import contains_private, normalize_for_scan
 
@@ -23,11 +24,21 @@ BUILTIN = [
     {"name": "vault-trace", "description": "Trace a topic over time in the vault."},
 ]
 IDENTIFIER = re.compile(r"^[A-Za-z0-9가-힣][A-Za-z0-9가-힣_.:/-]{0,63}$")
+# IDENTIFIER in words, for settings errors.
+NAME_RULE = "1-64 ASCII letters, digits, Hangul syllables or _.:/- (first character not one of _.:/-)"
 MAX_EXAMPLES = 8
 MAX_EXAMPLE_LEN = 160
 MAX_BODY_LEN = 4000
 FUSIONS = ("rrf", "convex")
 LINT_MODES = ("off", "flag", "drop")
+MAX_CONFIG_BYTES = 131072
+SHORTLIST_SIZE = 25
+_CONFIG_RANGE = f"a UTF-8 JSON object of at most {MAX_CONFIG_BYTES} bytes"
+# Never name the entry: a catalog entry is rejected exactly when private text is found in it.
+_ENTRY_RANGE = (f"a list of at most 128 objects with unique names of {NAME_RULE} "
+                "and descriptions of 1-500 characters, with no private or hidden text")
+_EXAMPLES_RANGE = (f"a list of at most {MAX_EXAMPLES} strings of 1-{MAX_EXAMPLE_LEN} characters, "
+                   "with no private or hidden text")
 
 # Wording that addresses whoever selects a tool instead of describing the tool.
 # ToolTweak (arXiv:2510.02554) and ToolHijacker (arXiv:2504.19793) report that
@@ -86,18 +97,27 @@ def _resolve_config_path():
 
 
 def config():
-    path = _resolve_config_path()
-    if not path.is_absolute():
-        raise ValueError("configuration must have an absolute path")
-    if not path.is_file():
-        return {}
-    with path.open("rb") as fp:
-        data = fp.read(131073)
-    if len(data) > 131072:
-        raise ValueError("oversize configuration")
-    settings = json.loads(data.decode("utf-8-sig"))
+    """Read the settings file. Errors name what is wrong, never the path or the content."""
+    try:
+        path = _resolve_config_path()
+        if not path.is_absolute():
+            variable = "AVDR_CONFIG" if os.environ.get("AVDR_CONFIG") else "AVPR_CONFIG"
+            raise SettingError(variable, "an absolute path")
+        if not path.is_file():
+            return {}
+        with path.open("rb") as fp:
+            data = fp.read(MAX_CONFIG_BYTES + 1)
+    except OSError:
+        raise SettingError("configuration", "a readable file") from None
+    if len(data) > MAX_CONFIG_BYTES:
+        raise SettingError("configuration", _CONFIG_RANGE)
+    try:
+        settings = json.loads(data.decode("utf-8-sig"))
+    except (ValueError, RecursionError):
+        # Decoder messages can quote the bytes they reject; keep only the key.
+        raise SettingError("configuration", _CONFIG_RANGE) from None
     if not isinstance(settings, dict):
-        raise ValueError("invalid configuration")
+        raise SettingError("configuration", _CONFIG_RANGE)
     return settings
 
 
@@ -106,12 +126,12 @@ def _parse_examples(item):
     if examples is None:
         return ()
     if not isinstance(examples, list) or len(examples) > MAX_EXAMPLES:
-        raise ValueError("invalid catalog examples")
+        raise SettingError("catalog[].examples", _EXAMPLES_RANGE)
     cleaned = []
     for ex in examples:
         if (not isinstance(ex, str) or not 0 < len(ex.strip()) <= MAX_EXAMPLE_LEN
                 or contains_private(ex)):
-            raise ValueError("invalid catalog example")
+            raise SettingError("catalog[].examples", _EXAMPLES_RANGE)
         cleaned.append(ex.strip())
     return tuple(cleaned)
 
@@ -120,17 +140,17 @@ def entries_with_examples(settings):
     """Validate catalog entries and return (canonical_records, examples_by_name)."""
     raw = settings.get("catalog", BUILTIN)
     if not isinstance(raw, list) or len(raw) > 128:
-        raise ValueError("invalid catalog")
+        raise SettingError("catalog", _ENTRY_RANGE)
     records = {}
     examples = {}
     for item in raw:
         if not isinstance(item, dict):
-            raise ValueError("invalid catalog entry")
+            raise SettingError("catalog", _ENTRY_RANGE)
         name, description = item.get("name"), item.get("description")
         if (not isinstance(name, str) or not IDENTIFIER.fullmatch(name) or contains_private(name)
                 or not isinstance(description, str) or not 0 < len(description.strip()) <= 500
                 or contains_private(description) or name in records):
-            raise ValueError("invalid catalog entry")
+            raise SettingError("catalog", _ENTRY_RANGE)
         parsed_ex = _parse_examples(item)
         records[name] = json.dumps({"name": name, "description": description}, ensure_ascii=False)
         if parsed_ex:
@@ -161,7 +181,7 @@ def entry_bodies(settings):
             continue
         body = item["body"]
         if not isinstance(body, str) or not 0 < len(body.strip()) <= MAX_BODY_LEN:
-            raise ValueError("invalid catalog body")
+            raise SettingError("catalog[].body", f"a string of 1-{MAX_BODY_LEN} characters")
         if isinstance(item.get("name"), str):
             bodies[item["name"]] = body.strip()
     return bodies
@@ -497,17 +517,39 @@ def candidates(client, query, catalog, *, hybrid: bool = True, rrf_k: int = 60, 
 
 def filter_reranked(names: list[str], scored: list[tuple[int, float | None]], *,
                     min_score: float | None = None, min_gap_ratio: float | None = None,
-                    max_results: int = 5) -> tuple[list[tuple[str, float | None]], bool]:
-    """Apply black-box reranker abstention (arXiv:2402.12997) and dynamic top-k gap pruning."""
+                    max_results: int = 5, stats: dict | None = None) -> tuple[list[tuple[str, float | None]], bool]:
+    """Apply black-box reranker abstention (arXiv:2402.12997) and dynamic top-k gap pruning.
+
+    When `stats` is a dict it receives the counts behind the result: `scored`,
+    `best` (highest score, or None without scores), `below_min_score`,
+    `below_gap_ratio`, `kept` (left before the `max_results` cut) and `reason`
+    ("below_min_score" when every score fell under `min_score`, else None).
+    The returned values do not depend on it.
+    """
     ordered = [(names[idx], score) for idx, score in scored]
+    counts = {"scored": len(ordered), "best": None, "below_min_score": 0, "below_gap_ratio": 0,
+              "kept": 0, "reason": None}
+    if stats is not None:
+        stats.clear()
+        stats.update(counts)
+    else:
+        stats = counts
     if not ordered:
         return [], True
     has_scores = all(score is not None for _, score in ordered)
+    if has_scores:
+        stats["best"] = max(score for _, score in ordered)
     if min_score is not None and has_scores:
+        before = len(ordered)
         ordered = [(n, s) for n, s in ordered if s >= min_score]
+        stats["below_min_score"] = before - len(ordered)
         if not ordered:
+            stats["reason"] = "below_min_score"
             return [], True
     if min_gap_ratio is not None and has_scores and ordered and ordered[0][1] > 0.0:
         cutoff = ordered[0][1] * min_gap_ratio
+        before = len(ordered)
         ordered = [(n, s) for n, s in ordered if s >= cutoff]
+        stats["below_gap_ratio"] = before - len(ordered)
+    stats["kept"] = len(ordered)
     return ordered[:max_results], False

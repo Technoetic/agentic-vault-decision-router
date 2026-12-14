@@ -18,10 +18,12 @@ import secrets
 import sqlite3
 import time
 
+from .calibration import SettingError
 from .host import state_db_path
 from .providers import GEMINI, JEV
 
 ARMS = (JEV, GEMINI)
+_BANDIT_KEYS = ("enabled", "cost_weight", "prior_alpha", "prior_beta", "discount")
 DEFAULT_PRIOR_ALPHA = 1.0
 DEFAULT_PRIOR_BETA = 1.0
 DEFAULT_COST_WEIGHT = 0.1
@@ -42,25 +44,26 @@ def load_config(settings: dict):
     if raw is None:
         return None
     if not isinstance(raw, dict):
-        raise ValueError("invalid bandit")
-    if set(raw) - {"enabled", "cost_weight", "prior_alpha", "prior_beta", "discount"}:
-        raise ValueError("invalid bandit keys")
+        raise SettingError("bandit", "an object")
+    if set(raw) - set(_BANDIT_KEYS):
+        raise SettingError("bandit", "an object with only " + ", ".join(_BANDIT_KEYS))
     if type(raw.get("enabled", False)) is not bool:
-        raise ValueError("invalid bandit enabled")
+        raise SettingError("bandit.enabled", "true or false")
     if not raw.get("enabled", False):
         return None
     cost_weight = raw.get("cost_weight", DEFAULT_COST_WEIGHT)
     if not _valid_prob(cost_weight):
-        raise ValueError("invalid bandit cost_weight")
+        raise SettingError("bandit.cost_weight", "a number from 0 to 1")
     prior_alpha = raw.get("prior_alpha", DEFAULT_PRIOR_ALPHA)
     prior_beta = raw.get("prior_beta", DEFAULT_PRIOR_BETA)
     # Extremely large, finite shape parameters overflow the beta sampler's
     # intermediate products and can leave its rejection loop running forever.
-    if any(type(p) not in (int, float) or not 0 < p <= 1e100 for p in (prior_alpha, prior_beta)):
-        raise ValueError("invalid bandit prior")
+    for name, prior in (("bandit.prior_alpha", prior_alpha), ("bandit.prior_beta", prior_beta)):
+        if type(prior) not in (int, float) or not 0 < prior <= 1e100:
+            raise SettingError(name, "a number above 0 and at most 1e100")
     discount = raw.get("discount", DEFAULT_DISCOUNT)
     if type(discount) not in (int, float) or not MIN_DISCOUNT <= discount <= 1:
-        raise ValueError("invalid bandit discount")
+        raise SettingError("bandit.discount", f"a number from {MIN_DISCOUNT} to 1")
     return BanditConfig(cost_weight=float(cost_weight), prior_alpha=float(prior_alpha),
                         prior_beta=float(prior_beta), discount=float(discount))
 
