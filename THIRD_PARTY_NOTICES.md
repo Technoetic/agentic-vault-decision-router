@@ -1,6 +1,6 @@
 # Third-party notices
 
-The router uses only the Python standard library at run time and bundles no third-party package. This file records material adapted from other projects.
+The router uses only the Python standard library at run time and bundles no third-party package. The router itself is released under the MIT License ([LICENSE](LICENSE)). This file records material adapted from other projects.
 
 ## gitleaks
 

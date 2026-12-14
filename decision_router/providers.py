@@ -25,7 +25,9 @@ MAX_REQUEST = 256 * 1024
 MAX_RESPONSE = 4 * 1024 * 1024
 DIMENSIONS = 1024
 ERRORS = {"missing_api_key", "invalid_input", "unsupported_model", "sensitive_input",
-          "timeout", "authentication", "rate_limit", "http_error", "transport", "malformed_response"}
+          "timeout", "authentication", "rate_limit", "http_error", "transport", "malformed_response",
+          # Raised only by an opt-in local daily cap, before anything is sent.
+          "local_cap"}
 # LiteLLM fallback pattern (pattern only, no dependency): a transient failure
 # retries the next model in the same decision group before giving up. The
 # order is configurable through the router policy (`fallback_models`).
@@ -36,6 +38,8 @@ FALLBACK_ORDER = {
     WIZ: (JEV,),
 }
 STAGES = {"before_send", "send_unknown", "after_send"}
+# Opt-in telemetry names one stage per model route.
+STAGE_NAMES = {EMBED: "embed", RERANK: "rerank", JEV: "jev", GEMINI: "gemini", WIZ: "wiz"}
 
 
 class ProviderError(Exception):
@@ -422,6 +426,11 @@ class Client:
         self.last_usage: dict | None = None
         self.total_usage: dict[str, int] = {}
         self.usage_by_model: dict[str, dict[str, int]] = {}
+        # Per model: outcome, wall time (ms) and send attempts of this client's
+        # operations. Kept in memory; only opt-in telemetry writes it out.
+        self.stage_stats: dict[str, dict] = {}
+        # Optional local daily cap (cache.DailyCap). None counts nothing.
+        self.send_guard = None
         self._pool = _ConnPool() if keep_alive else None
 
     def _record_usage(self, usage: dict) -> None:
@@ -430,6 +439,38 @@ class Client:
         for key, value in usage.items():
             self.total_usage[key] = self.total_usage.get(key, 0) + value
             per_model[key] = per_model.get(key, 0) + value
+        if self.send_guard is not None:
+            self.send_guard.record_usage(self.last_model, usage)
+
+    @contextmanager
+    def _timed(self, model):
+        """Add one operation's wall time, send attempts and outcome to its model's stage entry.
+
+        Status words: "ok", "failed:<code>" (with the send stage of the error),
+        "unavailable:budget" when the submission's deadline had passed before
+        anything was attempted, and "not_attempted:local_cap" when the local
+        daily cap refused the send. A failure is never overwritten by a later ok.
+        """
+        entry = self.stage_stats.setdefault(model, {"status": None, "ms": 0.0, "calls": 0})
+        attempts = entry["calls"]
+        started = time.monotonic()
+        try:
+            yield
+        except ProviderError as error:
+            entry.pop("send_stage", None)
+            if error.code == "local_cap":
+                entry["status"] = "not_attempted:local_cap"
+            elif error.code == "timeout" and error.stage == "before_send" and entry["calls"] == attempts:
+                entry["status"] = "unavailable:budget"
+            else:
+                entry["status"] = "failed:" + error.code
+                entry["send_stage"] = error.stage
+            raise
+        else:
+            if entry["status"] is None:
+                entry["status"] = "ok"
+        finally:
+            entry["ms"] += (time.monotonic() - started) * 1000.0
 
     def close(self) -> None:
         if self._pool is not None:
@@ -475,6 +516,10 @@ class Client:
             raise ProviderError("invalid_input")
         if json.dumps(key, ensure_ascii=False)[1:-1] in serialized:
             raise ProviderError("sensitive_input")
+        if self.send_guard is not None:
+            # Counts this attempt before it is sent, or raises local_cap.
+            self.send_guard.reserve(model)
+        self.stage_stats.setdefault(model, {"status": None, "ms": 0.0, "calls": 0})["calls"] += 1
         token = _ACTIVE_POOL.set(self._pool)
         try:
             return _exchange("api.bizrouter.ai", path, key, body, self.deadline)
@@ -485,58 +530,61 @@ class Client:
         self.last_model = None
         if model not in (JEV, WIZ, GEMINI):
             raise ProviderError("unsupported_model")
-        if not _text(state):
-            raise ProviderError("invalid_input")
-        _questions(questions)
-        reply = self._post(model, "/v1/decisions", {"state": state, "questions": questions})
-        actual = reply.get("model")
-        if actual != model:
-            raise _malformed()
-        answers = reply.get("answers")
-        if not isinstance(answers, dict) or answers.keys() != questions.keys():
-            raise _malformed()
-        usage = _usage(reply, "input_tokens", "output_tokens")
-        for qid, question in questions.items():
-            _answer(answers[qid], question)
-        _remaining(self.deadline, "after_send")
-        self.last_model = actual
-        self._record_usage(usage)
+        with self._timed(model):
+            if not _text(state):
+                raise ProviderError("invalid_input")
+            _questions(questions)
+            reply = self._post(model, "/v1/decisions", {"state": state, "questions": questions})
+            actual = reply.get("model")
+            if actual != model:
+                raise _malformed()
+            answers = reply.get("answers")
+            if not isinstance(answers, dict) or answers.keys() != questions.keys():
+                raise _malformed()
+            usage = _usage(reply, "input_tokens", "output_tokens")
+            for qid, question in questions.items():
+                _answer(answers[qid], question)
+            _remaining(self.deadline, "after_send")
+            self.last_model = actual
+            self._record_usage(usage)
         return answers
 
     def embed(self, texts: list[str], *, query: bool = False) -> list[list[float]]:
         self.last_model = None
-        _texts(texts)
-        reply = self._post(EMBED, "/v1/embeddings",
-                           {"input": texts, "input_type": "query" if query else "document"})
-        rows, usage = _list_data(reply, EMBED, len(texts))
-        vectors = []
-        for row in sorted(rows, key=lambda item: item["index"]):
-            vector = row.get("embedding")
-            if (row.get("object", "embedding") != "embedding" or not isinstance(vector, list)
-                    or len(vector) != DIMENSIONS or not any(vector)
-                    or not all(map(_finite_number, vector))):
-                raise _malformed()
-            vectors.append([float(n) for n in vector])
-        _remaining(self.deadline, "after_send")
-        self.last_model = EMBED
-        self._record_usage(usage)
+        with self._timed(EMBED):
+            _texts(texts)
+            reply = self._post(EMBED, "/v1/embeddings",
+                               {"input": texts, "input_type": "query" if query else "document"})
+            rows, usage = _list_data(reply, EMBED, len(texts))
+            vectors = []
+            for row in sorted(rows, key=lambda item: item["index"]):
+                vector = row.get("embedding")
+                if (row.get("object", "embedding") != "embedding" or not isinstance(vector, list)
+                        or len(vector) != DIMENSIONS or not any(vector)
+                        or not all(map(_finite_number, vector))):
+                    raise _malformed()
+                vectors.append([float(n) for n in vector])
+            _remaining(self.deadline, "after_send")
+            self.last_model = EMBED
+            self._record_usage(usage)
         return vectors
 
     def rerank_scored(self, query: str, documents: list[str]) -> list[tuple[int, float]]:
         """Return (original_index, relevance_score) pairs sorted descending by relevance."""
         self.last_model = None
-        if not _text(query):
-            raise ProviderError("invalid_input")
-        _texts(documents)
-        reply = self._post(RERANK, "/v1/rerank",
-                           {"query": query, "documents": documents, "return_documents": False})
-        rows, usage = _list_data(reply, RERANK, len(documents))
-        if not all(_finite_number(row.get("relevance_score")) for row in rows):
-            raise _malformed()
-        order = sorted(rows, key=lambda row: row["relevance_score"], reverse=True)
-        _remaining(self.deadline, "after_send")
-        self.last_model = RERANK
-        self._record_usage(usage)
+        with self._timed(RERANK):
+            if not _text(query):
+                raise ProviderError("invalid_input")
+            _texts(documents)
+            reply = self._post(RERANK, "/v1/rerank",
+                               {"query": query, "documents": documents, "return_documents": False})
+            rows, usage = _list_data(reply, RERANK, len(documents))
+            if not all(_finite_number(row.get("relevance_score")) for row in rows):
+                raise _malformed()
+            order = sorted(rows, key=lambda row: row["relevance_score"], reverse=True)
+            _remaining(self.deadline, "after_send")
+            self.last_model = RERANK
+            self._record_usage(usage)
         return [(row["index"], float(row["relevance_score"])) for row in order]
 
     def rerank(self, query: str, documents: list[str]) -> list[int]:

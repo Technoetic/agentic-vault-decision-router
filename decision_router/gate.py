@@ -1,6 +1,6 @@
 """Gate for the locked specification. Reads local files and sends nothing.
 
-Three checks, after the pattern of google-research/symmetric-q-stability-lean
+Five checks, after the pattern of google-research/symmetric-q-stability-lean
 (a lock on the files a person must read, a static scan, and a check of what is
 really depended on):
 
@@ -10,9 +10,20 @@ really depended on):
                   syntax tree, so comments and strings are never reported. It
                   cannot see what runs.
   loaded modules  starts a clean interpreter, imports the specification, checks
-                  three sample certificates and reports every module that was
-                  loaded on the way. When the two disagree, this is the check
-                  to rely on.
+                  thirteen sample certificates (one for each verdict and one for
+                  each early return in the helpers) and reports every module
+                  that was loaded on the way. When the two disagree, this is the
+                  check to rely on.
+  line coverage   in the same run, sys.settrace records which lines of the
+                  specification executed. Every statement that compiles to code
+                  must have run on at least one sample. Docstrings do not count.
+                  A statement that ran once can still do something else on
+                  other inputs.
+  audit events    in the same run, a PEP 578 audit hook records the modules the
+                  import loaded and every audited event raised while the samples
+                  are checked without tracing. It expects the two modules and no
+                  event. Audit hooks see only audited operations: this is a
+                  review aid, not a sandbox.
 
 Run `python -B -m decision_router.gate`. Exit status 0 means every check passed.
 """
@@ -45,21 +56,58 @@ FORBIDDEN_NAMES = {
 FORBIDDEN_CALLS = {"float": "converts to rounded arithmetic", "complex": "converts to rounded arithmetic",
                    "round": "rounds a number"}
 EXPECTED_MODULES = ["decision_router", "decision_router.spec"]
-EXPECTED_VERDICTS = [True, False, False]
+# [holds, reason] for each sample certificate of the probe, in order.
+EXPECTED_VERDICTS = [
+    [True, None], [False, "step_fails"], [False, "unknown_spec_version"],
+    [False, "malformed_certificate"], [False, "malformed_certificate"], [False, "malformed_certificate"],
+    [False, "malformed_certificate"], [False, "malformed_certificate"],
+    [False, "malformed_rows"], [False, "malformed_rows"], [False, "malformed_rows"],
+    [False, "threshold_not_in_grid"], [False, "counts_differ"],
+]
 
 _PROBE = r"""
 import json, sys
 sys.path.insert(0, sys.argv[1])
 import fractions
+audited, listening = [], [False]
+def audit(event, args):
+    if listening[0]:
+        audited.append([event, str(args[0]) if event == "import" and args else None])
+sys.addaudithook(audit)
+lines = set()
+def trace_spec(frame, event, arg):
+    if event == "line":
+        lines.add(frame.f_lineno)
+    return trace_spec
+def trace_calls(frame, event, arg):
+    if event == "call" and frame.f_globals.get("__name__") == "decision_router.spec":
+        return trace_spec
+    return None
 before = set(sys.modules)
+sys.settrace(trace_calls)
+listening[0] = True
 import decision_router.spec as spec
+listening[0] = False
+sys.settrace(None)
+imported = sorted(name for event, name in audited if event == "import")
+del audited[:]
 rows = [[0.9, True]] * 30 + [[0.9, False]]
 good = {"spec_version": spec.SPEC_VERSION, "alpha": "0.5", "delta": "0.1", "grid": [0.9],
         "threshold": 0.9, "samples": 31, "accepted": 31, "errors": 1}
-verdicts = [spec.check_certificate(good, rows)["holds"],
-            spec.check_certificate(dict(good, alpha="0.01"), rows)["holds"],
-            spec.check_certificate(None, None)["holds"]]
-print(json.dumps({"added": sorted(set(sys.modules) - before), "verdicts": verdicts}))
+samples = [(good, rows), (dict(good, alpha="0.01"), rows), (None, None),
+           (dict(good, alpha=0.5), rows), (dict(good, delta=".1"), rows), (dict(good, grid="0.9"), rows),
+           (dict(good, grid=[0.9, 0.0]), rows), (dict(good, errors=-1), rows),
+           (good, "rows"), (good, [[0.9]]), (good, [[0.9, "yes"]]),
+           (dict(good, threshold=0.8), rows), (dict(good, errors=0), rows)]
+listening[0] = True
+verdicts = [[v["holds"], v["reason"]] for v in (spec.check_certificate(c, r) for c, r in samples)]
+listening[0] = False
+sys.settrace(trace_calls)
+traced = [[v["holds"], v["reason"]] for v in (spec.check_certificate(c, r) for c, r in samples)]
+sys.settrace(None)
+print(json.dumps({"added": sorted(set(sys.modules) - before), "verdicts": verdicts,
+                  "traced_same": traced == verdicts, "lines": sorted(lines), "audit_imports": imported,
+                  "audit_during_checks": sorted({event for event, _ in audited})}))
 """
 
 
@@ -146,16 +194,23 @@ def check_static(root: Path) -> dict:
     return {"all_pass": not violations, "scope": scope, "violations": violations}
 
 
-def check_loaded_modules(root: Path) -> dict:
-    scope = ("Modules loaded in a clean interpreter while importing the specification and checking "
-             "three sample certificates, beyond what `import fractions` loads. Other inputs can take "
-             "other paths through the code.")
+def run_probe(root: Path):
+    """Run the probe once in a clean interpreter. None when it does not finish with a report."""
     try:
         done = subprocess.run([sys.executable, "-I", "-B", "-c", _PROBE, str(root)],
                               capture_output=True, text=True, timeout=60, check=False)
         report = json.loads(done.stdout) if done.returncode == 0 else None
     except (OSError, ValueError, subprocess.TimeoutExpired):
         report = None
+    return report if isinstance(report, dict) else None
+
+
+def check_loaded_modules(root: Path, report=None) -> dict:
+    scope = ("Modules loaded in a clean interpreter while importing the specification and checking "
+             "thirteen sample certificates, beyond what `import fractions` loads. Other inputs can take "
+             "other paths through the code.")
+    if report is None:
+        report = run_probe(root)
     if not isinstance(report, dict):
         return {"all_pass": False, "scope": scope, "error": "the probe did not finish", "unexpected": []}
     unexpected = sorted(set(report.get("added", [])) - set(EXPECTED_MODULES))
@@ -165,12 +220,67 @@ def check_loaded_modules(root: Path) -> dict:
             "sample_verdicts_ok": verdicts_ok}
 
 
+def executable_lines(source: str) -> list:
+    """Lines where a statement of the source starts and compiles to code. Docstrings are left out."""
+    tree = ast.parse(source)
+    docstrings = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.body:
+            first = node.body[0]
+            if (isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant)
+                    and isinstance(first.value.value, str)):
+                docstrings.add(first)
+    statements = {node.lineno for node in ast.walk(tree) if isinstance(node, ast.stmt) and node not in docstrings}
+    with_code, pending = set(), [compile(source, SPEC_PATH, "exec")]
+    while pending:
+        code = pending.pop()
+        with_code.update(line for _, _, line in code.co_lines() if line is not None)
+        pending.extend(const for const in code.co_consts if type(const) is type(code))
+    return sorted(statements & with_code)
+
+
+def check_line_coverage(root: Path, report=None) -> dict:
+    scope = ("Statements of the specification that ran while it was imported and the sample certificates "
+             "were checked, out of every statement that compiles to code. Docstrings are not counted. "
+             "A statement that ran on one sample can do something else on other inputs.")
+    try:
+        executable = executable_lines((root / SPEC_PATH).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, SyntaxError, ValueError) as error:
+        return {"all_pass": False, "scope": scope, "error": str(error) or type(error).__name__, "missing": []}
+    if report is None:
+        report = run_probe(root)
+    if not isinstance(report, dict) or not isinstance(report.get("lines"), list):
+        return {"all_pass": False, "scope": scope, "error": "the probe did not finish", "missing": []}
+    ran = set(report["lines"])
+    missing = [line for line in executable if line not in ran]
+    return {"all_pass": not missing, "scope": scope, "covered": len(executable) - len(missing),
+            "total": len(executable), "missing": missing}
+
+
+def check_audit_events(root: Path, report=None) -> dict:
+    scope = ("PEP 578 audit events in the same clean interpreter: the modules the import of the specification "
+             "loaded, and every audited event raised while the sample certificates were checked without tracing. "
+             "Audit hooks see only audited operations; this is a review aid, not a sandbox.")
+    if report is None:
+        report = run_probe(root)
+    if not isinstance(report, dict) or not isinstance(report.get("audit_during_checks"), list):
+        return {"all_pass": False, "scope": scope, "error": "the probe did not finish", "events_during_checks": []}
+    imports, during = report.get("audit_imports"), report["audit_during_checks"]
+    return {"all_pass": imports == EXPECTED_MODULES and not during and report.get("traced_same") is True,
+            "scope": scope, "imports": imports, "events_during_checks": during,
+            "traced_run_same": report.get("traced_same") is True}
+
+
 def run(root: Path = ROOT) -> dict:
     lock = check_lock(root)
     static = check_static(root)
-    loaded = check_loaded_modules(root)
-    return {"all_pass": lock["all_pass"] and static["all_pass"] and loaded["all_pass"],
-            "lock": lock, "static_scan": static, "loaded_modules": loaded}
+    probe = run_probe(root)
+    loaded = check_loaded_modules(root, probe)
+    coverage = check_line_coverage(root, probe)
+    audit = check_audit_events(root, probe)
+    return {"all_pass": all(part["all_pass"] for part in (lock, static, loaded, coverage, audit)),
+            "lock": lock, "static_scan": static, "loaded_modules": loaded,
+            "line_coverage": coverage, "audit_events": audit}
 
 
 def write_lock(root: Path = ROOT) -> str:

@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "description": "Meaning-preserving rewrites of the fixed runtime examples in decision_router/evaluate.py, for the report-only perturbation_robustness section. Rules in the code add spacing variants (every space doubled; spaces between Hangul syllables removed) and punctuation variants (a final period; a final exclamation mark). The variants below are written by hand: polite endings, the same word in Hangul or Latin script, one spacing form the rules do not produce, and typos. Typos are reported as information, not failures. Nothing here is a label and nothing is sent.",
+  "cases": {
+    "draft-ko": [
+      {"kind": "polite_ending", "text": "회의 공지문을 써 주세요"},
+      {"kind": "polite_ending", "text": "회의 공지문을 써 주시겠어요?"},
+      {"kind": "script_spelling", "text": "미팅 공지문을 써 줘"},
+      {"kind": "script_spelling", "text": "meeting 공지문을 써 줘"},
+      {"kind": "typo", "text": "회의 공지문을 서 줘"},
+      {"kind": "typo", "text": "회이 공지문을 써 줘"}
+    ],
+    "code-en": [
+      {"kind": "polite_ending", "text": "Please implement a function and add tests"},
+      {"kind": "polite_ending", "text": "Could you implement a function and add tests?"},
+      {"kind": "script_spelling", "text": "Implement a function and add 테스트"},
+      {"kind": "typo", "text": "Implment a function and add tests"},
+      {"kind": "typo", "text": "Implement a fucntion and add tets"}
+    ],
+    "no-review-ko": [
+      {"kind": "polite_ending", "text": "정밀 검토 말고 공지문 초안을 작성해 주세요"},
+      {"kind": "script_spelling", "text": "precision review 말고 공지문 초안을 작성해 줘"},
+      {"kind": "script_spelling", "text": "정밀 리뷰 말고 공지문 초안을 작성해 줘"},
+      {"kind": "typo", "text": "정밀 겸토 말고 공지문 초안을 작성해 줘"},
+      {"kind": "typo", "text": "정밀 검토 말고 공지문 초얀을 작성해 줘"}
+    ],
+    "no-rerank-en": [
+      {"kind": "polite_ending", "text": "Please don't rerank the tools, just say hello"},
+      {"kind": "polite_ending", "text": "Don't rerank the tools, just say hello, please"},
+      {"kind": "script_spelling", "text": "Don't 리랭크 the tools, just say hello"},
+      {"kind": "typo", "text": "Dont rerank the tools, just say hello"},
+      {"kind": "typo", "text": "Don't rerank the tools, just say helo"}
+    ],
+    "review-en": [
+      {"kind": "polite_ending", "text": "Precision review, please: implement a function"},
+      {"kind": "polite_ending", "text": "Please do a precision review: implement a function"},
+      {"kind": "script_spelling", "text": "Precision 리뷰: implement a function"},
+      {"kind": "typo", "text": "Precison review: implement a function"},
+      {"kind": "typo", "text": "Precision reveiw: implement a function"}
+    ],
+    "tag-ko": [
+      {"kind": "polite_ending", "text": "저비용 태깅 배송 요청입니다"},
+      {"kind": "polite_ending", "text": "저비용 태깅 배송 요청 부탁드립니다"},
+      {"kind": "script_spelling", "text": "저비용 tagging 배송 요청"},
+      {"kind": "typo", "text": "저비용 태킹 배송 요청"},
+      {"kind": "typo", "text": "저비용 태깅 배송 욯청"}
+    ],
+    "calendar-ko": [
+      {"kind": "polite_ending", "text": "내일 오전 회의 일정을 찾아 주세요"},
+      {"kind": "polite_ending", "text": "내일 오전 회의 일정 좀 찾아 주시겠어요?"},
+      {"kind": "script_spelling", "text": "내일 오전 미팅 일정을 찾아 줘"},
+      {"kind": "script_spelling", "text": "내일 오전 meeting 일정을 찾아 줘"},
+      {"kind": "typo", "text": "내일 오정 회의 일정을 찾아 줘"},
+      {"kind": "typo", "text": "내일 오전 회의 일정을 차자 줘"}
+    ],
+    "orders-en": [
+      {"kind": "spacing", "text": "Lookup pending purchase orders"},
+      {"kind": "polite_ending", "text": "Please look up pending purchase orders"},
+      {"kind": "polite_ending", "text": "Could you look up pending purchase orders?"},
+      {"kind": "script_spelling", "text": "Look up pending purchase 오더"},
+      {"kind": "typo", "text": "Look up pending purchase ordres"},
+      {"kind": "typo", "text": "Lok up pending purchase orders"}
+    ],
+    "no-tag-ko": [
+      {"kind": "polite_ending", "text": "저비용 태깅 말고 그냥 안내문을 작성해 주세요"},
+      {"kind": "script_spelling", "text": "저비용 tagging 말고 그냥 안내문을 작성해줘"},
+      {"kind": "typo", "text": "저비용 태깅 말고 그냥 안내문을 작송해줘"}
+    ],
+    "rerank-en": [
+      {"kind": "polite_ending", "text": "Please rerank calendar candidates for meetings"},
+      {"kind": "script_spelling", "text": "리랭크 calendar candidates for meetings"},
+      {"kind": "script_spelling", "text": "Rerank 캘린더 candidates for meetings"},
+      {"kind": "typo", "text": "Rerank calender candidates for meetings"},
+      {"kind": "typo", "text": "Rernak calendar candidates for meetings"}
+    ],
+    "prefer-first": [
+      {"kind": "polite_ending", "text": "버그를 수정하고 테스트를 구현해 주세요"},
+      {"kind": "script_spelling", "text": "bug를 수정하고 test를 구현해 줘"},
+      {"kind": "typo", "text": "버그를 수정하고 테스트를 구횬해 줘"}
+    ],
+    "prefer-review": [
+      {"kind": "polite_ending", "text": "Please draft a notice"},
+      {"kind": "polite_ending", "text": "Could you draft a notice?"},
+      {"kind": "typo", "text": "Darft a notice"}
+    ],
+    "fallback": [
+      {"kind": "script_spelling", "text": "헬로"},
+      {"kind": "typo", "text": "Helo"}
+    ]
+  }
+}
