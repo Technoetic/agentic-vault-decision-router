@@ -18,7 +18,7 @@ v0.7.0에서 추가한 설정(`first_attempt_seconds`, `fusion`, `tool_provenanc
 
 v0.8.0은 훅과 설치 파일, 라우팅 동작을 바꾸지 않았습니다. 바뀐 것은 재평가 기준을 계산하는 `certify` 명령의 출력과 저장소 검증 절차입니다. [v0.8.0 릴리스 노트](releases/v0.8.0.md)
 
-v0.9.0은 라우터 코드와 설정을 바꾸지 않았습니다. 판단 기준과 인증 도구, 재정렬 점수를 읽는 법을 README에 더하고, 시험과 GitHub Actions 설정만 바꿨습니다. [v0.9.0 릴리스 노트](releases/v0.9.0.md)
+v0.9.0은 라우터 코드와 설정을 바꾸지 않았습니다. 판단 기준과 인증 도구, 재정렬 점수를 읽는 법과 호스트에 돌아가는 값의 종류를 README에 더하고, 시험, 참고 문헌, GitHub Actions 설정을 바꿨습니다. [v0.9.0 릴리스 노트](releases/v0.9.0.md)
 
 ## Claude Code
 
