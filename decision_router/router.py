@@ -247,7 +247,8 @@ def _tools(client, state, records, source, policy, examples=None, supplied=None,
     if supplied is None:
         names, found_by = catalog.ranked_candidates(
             client, state, records, hybrid=policy.hybrid_search, examples=examples, rrf_k=policy.rrf_k,
-            fusion=policy.fusion, fusion_alpha=policy.fusion_alpha, bodies=aux.get("bodies"))
+            fusion=policy.fusion, fusion_alpha=policy.fusion_alpha, bodies=aux.get("bodies"),
+            lexical_query=aux.get("lexical_query"))
     else:
         names = supplied
         if policy.tool_provenance:
@@ -365,12 +366,31 @@ def _decide_with_fallback(client, model, state, questions, policy, meta):
     raise last_error
 
 
+# The marker that sends a request to tool search names the operation, not its subject.
+_SEARCH_MARKER = "find tools or information"
+
+
+def _lexical_query(item):
+    """Text the local BM25 index scores for this submission.
+
+    A selected span is scored as written, the same text that is embedded and
+    reranked. A default-mode state is a fixed prefix plus the names of the
+    matched intent markers, so BM25 gets only the content words of the markers
+    that describe the subject: no prefix, no search marker, no connector words.
+    The embedded and reranked state itself is unchanged.
+    """
+    if item.selected:
+        return item.state
+    return catalog.descriptor_query(item.signals - {_SEARCH_MARKER})
+
+
 def _route(item, settings, policy, client, records, labels, examples, meta, aux=None):
     precise = requested(item.command, r"정밀\s*(재평가|검토)|gemini-decision-1|\b(second opinion|precision review)\b")
     cheap = requested(item.command, r"저비용\s*(태깅|분류)|bizrouter/wiz|\b(budget tagging|low.cost (tagging|classification))\b")
     wants_low_cost = bool(cheap or (policy.low_cost_tagging and "classification or tagging" in item.signals))
     low_cost = wants_low_cost and bool(labels) and item.short
     source = "user config" if "catalog" in settings else "Agentic Vault built-ins"
+    aux = {**(aux or {}), "lexical_query": _lexical_query(item)}
     rerank = requested(item.command, r"재정렬|리랭|\brerank\b")
     producing_content = not item.signals.isdisjoint({"draft or rewrite", "code or tests", "explain or summarize"})
     expressly_find_tool = requested(

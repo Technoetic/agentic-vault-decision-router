@@ -1,7 +1,7 @@
 # Agentic Vault Decision Router
 
 <div align="center">
-  <a href="https://github.com/Technoetic/agentic-vault-decision-router/releases/tag/v0.9.0"><img src="docs/art/release.svg" alt="v0.9.0 릴리스"></a>
+  <a href="https://github.com/Technoetic/agentic-vault-decision-router/releases/tag/v0.10.0"><img src="docs/art/release.svg" alt="v0.10.0 릴리스"></a>
   <a href="docs/installation.md"><img src="docs/art/python.svg" alt="Python 3.10 이상 설치 안내"></a>
   <a href="https://github.com/Technoetic/agentic-vault-decision-router/actions/workflows/test.yml"><img src="docs/art/checks.svg" alt="GitHub Actions 테스트 결과"></a>
 </div>
@@ -87,6 +87,20 @@ $$
 > [!CAUTION]
 > 선택 구간, 도구 설명, 분류표에는 외부 제공이 가능한 내용만 넣으세요. 선택 구간에서 이메일·토큰·연락처 등 알려진 민감 패턴을 감지하면 의도 표지로 돌아가지만, 패턴 검사로 모든 민감 정보를 찾을 수는 없습니다. 이름이나 연락처가 없어도 직무·지역·날짜처럼 간접적인 정보가 함께 있으면 누구인지 드러날 수 있습니다.
 
+선택 구간에는 분류표와 도구 설명보다 검사가 더 붙습니다. 아래 중 하나라도 있으면 선택 구간을 보내지 않고 의도 표지로 판단합니다.
+
+- GitLab 토큰(`glpat-`, `glrt-`, `gldt-` 등 형식 8종)과 Square 토큰(`EAAA`, `sq0atp-`). 형식은 [gitleaks](https://github.com/gitleaks/gitleaks) 기본 규칙을 따랐습니다([제3자 고지](THIRD_PARTY_NOTICES.md)). 30자 이상인 토큰은 이전부터 막았습니다.
+- `passwd`·`pwd`·`비번`·`패스워드` 뒤에 `:`나 `=`가 오는 경우(사이에 빈칸이 있어도 같습니다). `:`·`=` 없이 빈칸만 있으면 막지 않으므로 `비번 바꾸는 법`은 보냅니다. `passwd`·`pwd` 바로 앞에 영문자·숫자·`/`가 붙으면(`dbpwd=`, `/etc/passwd:`) 다른 낱말로 보고 막지 않습니다.
+- `redis://user:pass@cache`처럼 `://` 뒤에 `사용자:비밀번호@`가 있는 주소. `http`·`https` 주소의 `사용자:비밀번호@`는 이 규칙이 아니라 이전부터 있던 주소 검사로 처리합니다.
+- 지금 쓰는 Python의 유니코드 표에 없는 문자. Python 3.10은 유니코드 13.0, 3.12는 15.0 표를 쓰므로 그 뒤에 추가된 이모지도 여기에 해당합니다.
+- 결합 표시(악센트 등)가 다섯 개 이상 이어지거나 같은 표시가 연달아 두 번 오는 경우([UTS #39](https://www.unicode.org/reports/tr39/) 5.4절). 한글은 해당하지 않습니다.
+
+분류표와 카탈로그(도구 이름·설명·예문)에는 이 추가 검사를 적용하지 않습니다. 기존 설정이 그대로 유효하도록 하기 위해서입니다. 위 형식의 짧은 토큰이나 비밀번호를 분류표나 카탈로그에 넣으면 그대로 전송될 수 있으니 넣지 마세요.
+
+보이지 않는 문자는 유니코드 18.0의 Default_Ignorable_Code_Point 전체(4,174자)와 서식·제어 문자(일반 범주 Cf·Cc, 탭·줄바꿈 제외)로 판정합니다. 분류표, 도구 이름·설명·예문에 이 문자가 있으면 설정 전체를 잘못된 설정으로 보고 기본 라우팅으로 돌아갑니다. 프롬프트에서는 이 문자를 지운 뒤 의도 표지와 라우팅 지시어(정밀 검토·저비용 태깅·재정렬·도구 이름)를 찾습니다.
+
+모두 알려진 형식을 찾는 패턴 검사입니다. 형식이 다른 비밀, 새 토큰 형식, `:`나 `/`가 들어간 주소의 비밀번호는 통과하거나 일부가 전송될 수 있습니다. 토큰 바로 옆에 정규화(NFKC)로 모양이 바뀌는 문자가 붙어 있어도 통과할 수 있습니다.
+
 호스트에 돌아가는 결과는 라우터의 정해진 문장과 표시(`[cached]`, `[agreed]`, 로컬에서 만든 `[feedback: …]` 코드 등)에 아래 값만 넣어 만듭니다. 모델 응답에 다른 글이 있어도 옮기지 않습니다.
 
 | 경로 | 결과에 넣는 값 |
@@ -169,7 +183,7 @@ $$
 
 ### 태깅과 피드백
 
-위 분류표가 있으면 `저비용 태깅 배송 요청`에서 배송에 해당하는 의도 표지와 분류 기준을 Wiz에 보냅니다. 원문을 보내려면 `allow_selected_text`를 켜고 `저비용 태깅 <route-input>택배가 언제 도착하나요?</route-input>`처럼 지정합니다. `sanitize_selected_text`를 함께 켜면 감지한 이메일이나 전화번호 등을 유형 태그로 대체합니다. 비밀키·숨은 유니코드 등 차단 대상이 있으면 선택 원문을 보내지 않습니다.
+위 분류표가 있으면 `저비용 태깅 배송 요청`에서 배송에 해당하는 의도 표지와 분류 기준을 Wiz에 보냅니다. 원문을 보내려면 `allow_selected_text`를 켜고 `저비용 태깅 <route-input>택배가 언제 도착하나요?</route-input>`처럼 지정합니다. `sanitize_selected_text`를 함께 켜면 감지한 이메일이나 전화번호 등을 유형 태그로 대체합니다. 비밀키·토큰·주소 속 비밀번호·숨은 유니코드 등 차단 대상이 있으면 선택 원문을 보내지 않습니다.
 
 `bandit.enabled`를 켜면 첫 판단 모델을 Thompson 샘플링으로 고릅니다. 첫 판단을 직접 확인한 경우에만 `[feedback: …]`의 코드를 사용하세요. 저장소에서 `python -B -m decision_router.feedback RECEIPT correct` 또는 `python -B -m decision_router.feedback RECEIPT incorrect`를 실행합니다. 코드는 한 번만 쓰며 최대 30일, 최근 미처리 4,096건까지 유지합니다. 모델 간 합의나 검토 생략으로 자동 보상하지 않습니다.
 
@@ -178,9 +192,10 @@ $$
 ### 도구 검색과 카탈로그 점검
 
 - `fusion`은 임베딩 순위와 BM25를 합치는 방식입니다. 기본값 `rrf`는 순위만 사용하고 `rrf_k`(1~1000)로 조정합니다. `convex`는 두 점수를 각각 최소·최대로 정규화한 뒤 `fusion_alpha`(임베딩 쪽 가중치, 0~1)로 가중 합산합니다. 어느 쪽이 나은지는 카탈로그마다 다르므로 자신의 질의로 비교한 뒤 바꾸세요.
+- 기본 모드의 BM25는 고른 의도 표지의 핵심어만 봅니다. 고정 머리말 `Local intent descriptors:`, 검색을 시작한 표지 `find tools or information`, 연결어 `or`는 BM25 질의에 넣지 않습니다. 그래서 이름·설명·예문·`body`에 `find`·`tools`·`or` 같은 낱말이 있다는 이유만으로 BM25 점수를 받는 도구는 없습니다. 임베딩과 재정렬에는 전과 같이 의도 표지 문장 전체를 보냅니다. 선택 구간을 보냈다면 BM25도 그 원문으로 계산합니다. BM25는 로컬에서만 계산합니다.
 - 카탈로그 항목의 `body`(최대 4,000자)는 로컬 BM25 색인에만 사용합니다. 임베딩·재정렬 요청과 호스트에 돌아가는 결과에는 포함하지 않습니다.
 - 재정렬한 후보에 붙는 `score`는 재정렬 모델이 매긴 관련도 점수이고 확률이 아닙니다. 0.9를 ‘90% 맞는다’로 읽지 말고, 같은 목록 안에서 순서를 비교하는 데 쓰세요. `rerank_min_score`는 이 점수와 같은 척도로 비교하므로 자신의 질의 몇 건에서 점수를 확인한 뒤 정하세요. 재정렬 모델이 바뀌면 척도도 달라질 수 있습니다. `rerank_min_gap_ratio`(0 초과 1 이하)를 지정하면 1위 점수에 이 비율을 곱한 값보다 낮은 후보를 뺍니다. 1위 점수가 0보다 클 때만 적용합니다.
-- `tool_provenance`를 켜면 후보마다 `found_by`가 붙습니다. `dense`는 임베딩 순위만으로, `dense+bm25`는 BM25도 일치해서 올라온 후보입니다. 직접 지정한 후보는 `named`, 카탈로그 전체를 재정렬한 경우는 `catalog`입니다. 두 근거를 하나의 점수로 합쳐 표시하지 않습니다.
+- `tool_provenance`를 켜면 후보마다 `found_by`가 붙습니다. `dense`는 임베딩 순위만으로, `dense+bm25`는 의도 표지의 핵심어나 선택 구간의 낱말이 BM25 색인에서도 일치한 후보입니다. 직접 지정한 후보는 `named`, 카탈로그 전체를 재정렬한 경우는 `catalog`입니다. 두 근거를 하나의 점수로 합쳐 표시하지 않습니다.
 - `catalog_lint`는 도구 이름과 설명에서 “항상 이 도구를 사용”, “most effective function”처럼 도구를 설명하는 대신 선택하는 쪽에 지시하거나 자신을 최상급으로 내세우는 문구를 찾습니다. `flag`는 해당 후보에 `flags`를 붙이고, `drop`은 임베딩 전에 후보에서 제외한 뒤 제외한 수를 알립니다. 기본값은 `off`입니다.
 
 > [!CAUTION]
@@ -208,7 +223,7 @@ python -B -m decision_router.gate
 |---|---|
 | `runtime` | 실제 라우터에 모의 응답을 넣는 13건. 부정 표현, 응답 불일치 시 양쪽 선택, 실패 복구를 포함합니다. |
 | `runtime_shortlist` | 기존 6개 예문의 임베딩 순위를 고정한 뒤 재정렬 직전 후보 위치를 확인합니다. 5건에는 등록 도구명이 들어 있습니다. |
-| `component_simulations` | 원문과 의도 표지의 BM25 비교, 미리 지정한 정오표를 이용한 승급 실험 등 개별 진단입니다. 실제 요청의 정확도는 여기서 추정할 수 없습니다. |
+| `component_simulations` | 원문과 의도 표지 핵심어의 BM25 비교, 미리 지정한 정오표를 이용한 승급 실험 등 개별 진단입니다. 실제 요청의 정확도는 여기서 추정할 수 없습니다. |
 | `certified_threshold` | 고정 표본 24건으로는 기준을 인증할 수 없다는 결과를 그대로 보고합니다. 별도 모의 실험 300회에서는 인증한 기준이 실제 오류율 한도를 넘은 비율이 `delta` 이하인지 확인합니다. 탐색이 낸 기준은 모두 정확 검사기를 거치며, 검사기가 거부한 건수(`exact_checker.rejected`)가 0이어야 통과합니다. |
 | `decision_router.gate` | 인증의 정의가 담긴 `spec.py`, 게이트, 기본 검증 테스트의 SHA-256이 `SPEC_LOCK.sha256`과 같은지, `spec.py`가 `fractions.Fraction` 외에는 가져오지 않는지, 깨끗한 인터프리터에서 실제로 적재되는 모듈이 예상한 두 개뿐인지 확인합니다. 정적 검사와 적재 검사가 다르면 적재 검사를 따릅니다. |
 | `description_lint` | 정상 설명 26건이 표시되지 않고, 조작 문구를 넣은 설명 12건이 모두 표시되는지 확인합니다. |
@@ -219,7 +234,7 @@ python -B -m decision_router.gate
 
 **유료 API 검사**는 `python -B -m decision_router.evaluate --live`로 따로 실행합니다. 개인 설정과 저장 상태를 격리하고 고정된 공개 예문 8건에 최대 20회 요청합니다. 종료 코드 0은 측정 완료를 뜻하며, 기대 결과와 일치했는지는 `all_pass`와 각 문항의 `passed`로 확인합니다.
 
-[GitHub Actions 실행 기록](https://github.com/Technoetic/agentic-vault-decision-router/actions/workflows/test.yml) · [v0.9.0 릴리스 노트](docs/releases/v0.9.0.md) · [참고 문헌](docs/references.md) · [참고 문헌과 다른 점](docs/deviations.md)
+[GitHub Actions 실행 기록](https://github.com/Technoetic/agentic-vault-decision-router/actions/workflows/test.yml) · [v0.10.0 릴리스 노트](docs/releases/v0.10.0.md) · [참고 문헌](docs/references.md) · [참고 문헌과 다른 점](docs/deviations.md)
 
 <details>
 <summary><strong>라우터 소스와 파일별 역할</strong></summary>

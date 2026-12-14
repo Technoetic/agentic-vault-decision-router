@@ -6,9 +6,9 @@ Every row of `references.md` whose role starts with "Adopted" or "Partial adopti
 
 ## How this document was produced, and how far to trust it
 
-- **The repository side** of each entry was written from the code at v0.8.0, read line by line. Where a statement about the code is covered by a test, the entry names it.
+- **The repository side** of each entry was written from the code at v0.8.0, read line by line. The entries for UTS #39, gitleaks and detect-secrets were written, and the Reciprocal Rank Fusion entry extended, from the code at v0.10.0. Where a statement about the code is covered by a test, the entry names it.
 - **The source side** of each entry was read through an automated page-fetch tool that answers questions about a page with a small language model. Those answers are summaries. No sentence below is a quotation, and no entry was checked against the source by a person. An entry can therefore misdescribe its source. Treat the source side as a reading aid and read the paper before relying on it.
-- Two pages did not open through that tool: the ACM page for the Reciprocal Rank Fusion paper and the Unicode page for UTS #39. Their entries rest on the widely known content of those sources and are marked.
+- One page did not open through that tool: the ACM page for the Reciprocal Rank Fusion paper. Its entry rests on the widely known content of that source and is marked. For v0.10.0, the UTS #39 page (Revision 34), the Unicode data file `DerivedCoreProperties-18.0.0.txt`, the gitleaks rule file and the detect-secrets plugin file were downloaded as raw text and read directly by the implementing agent (a language model), not through the summarising tool. Those three entries say so. For v0.9.0, the sentence about Nasr et al. in the Spotlighting entry was read the same way, from the arXiv HTML full text.
 - Of arXiv:2612.11578, only the abstract was read. The verification practices were taken from the accompanying repository's own documents.
 
 Each entry uses three labels:
@@ -141,6 +141,7 @@ The source page did not open; this entry rests on the commonly cited formula, a 
 
 - **Same**: `reciprocal_rank_fusion` uses that formula with `k = 60` by default (`rrf_k`).
 - **Differs**: only entries with a positive BM25 score get a lexical rank. An entry with no lexical match receives its embedding-rank term alone. When no entry has a lexical match, the embedding order is returned unchanged. Ties are broken by embedding position.
+- **Differs**: in default mode the two fused rankings do not answer the same text. The embedding ranking, and the reranker after it, get the descriptor state: a fixed prefix plus the names of the matched intent markers. BM25 gets only the content words of those markers. It does not get the prefix, the marker that started the search (`find tools or information`) or connector words such as `or` (`router._lexical_query`, `catalog.descriptor_query`). Before v0.10.0 BM25 scored the whole state, so every entry whose text held one of those words received a lexical rank for every request. A selected span (`allow_selected_text`) is the query of all three stages.
 
 ### [Towards Trustworthy Reranking: A Simple yet Effective Abstention Mechanism (arXiv:2402.12997)](https://arxiv.org/abs/2402.12997)
 
@@ -191,11 +192,43 @@ The source page did not open; this entry rests on the commonly cited formula, a 
 
 ### [Unicode Technical Standard #39: Unicode Security Mechanisms](https://www.unicode.org/reports/tr39/)
 
-The source page did not open; this entry rests on the standard's widely known structure.
+Revision 34 (Version 18.0.0, dated 2026-08-27; https://www.unicode.org/reports/tr39/tr39-34.html) was read for v0.10.0. The page text was downloaded, and Table 1, section 3.3, section 4 (`internalSkeleton`), section 5.4 and the list of modifications were read directly. The `Default_Ignorable_Code_Point` ranges were copied from `DerivedCoreProperties-18.0.0.txt` (dated 2026-08-07) of the Unicode Character Database, which defines the property.
 
-- **Same**: text is checked for characters that are invisible or that change how neighbouring text is displayed, before any pattern is applied.
-- **Differs**: the standard's own mechanisms are identifier profiles, confusable detection with skeletons, restriction levels and mixed-script detection. NFKC is defined by Unicode Standard Annex #15, not by this standard. `inputs.py` applies NFKC and then rejects or strips a fixed list of ranges (format and control characters, bidirectional overrides, variation selectors, tag characters, Hangul fillers).
-- **Not implemented**: confusable skeletons, restriction levels and mixed-script detection. `script_class` groups telemetry by script and is not a security check.
+- **Same**:
+  - `internalSkeleton` (section 4) removes `Default_Ignorable_Code_Point` characters. `has_stealth_unicode` reports the same set and `normalize_for_scan` removes it before any pattern is applied, on every path: prompts, selected text, labels and catalog entries. The set is embedded as the 27 ranges of the data file (4,174 code points) because Python's `unicodedata` does not expose the property.
+  - Section 5.4 lists optional checks for unlikely combining-mark sequences: more than four nonspacing marks (general category Mn or Me) in a row, and a repeated nonspacing mark. Selected text that fails either check is not sent.
+- **Differs**:
+  - The standard defines these mechanisms for identifiers and for confusable detection. Here they are applied to free text before it leaves the machine, and a finding blocks the text instead of marking two strings as confusable.
+  - `internalSkeleton` works on NFD. `normalize_for_scan` applies NFKC, which Unicode Standard Annex #15 defines, and then removes the ignorable set. It also removes every `Cf` and `Cc` character except tab, carriage return and line feed, which is wider than the property: for example U+0600..U+0605 and U+FFF9..U+FFFB are format characters that are not default-ignorable.
+  - The mark checks run on the NFD form, so a precomposed letter followed by its own mark counts as a repeat. Section 5.4 names no normalization form. A repeated mark is read as the same mark twice in a row, following the wording section 3.3 uses for quoted strings in e-mail addresses.
+  - Selected text with an unassigned code point (general category Cn) is not sent. Table 1 restricts unassigned characters in identifiers, not in free text, so this rule is the repository's own extension. The category comes from the interpreter's Unicode tables (13.0 on Python 3.10, 15.0 on 3.12), so a character newer than those tables counts as unassigned. The ignorable table is fixed at Unicode 18.0 instead.
+  - The unassigned and mark checks apply to selected text only. Labels and catalog entries are not checked, so a configuration that contains a character newer than an old interpreter's tables keeps validating.
+- **Not implemented**: identifier profiles and restriction levels, confusable skeletons including `bidiSkeleton`, mixed-script and mixed-number detection, and the other suggestions of section 5.4 (checking characters against CLDR exemplar sets, a base letter plus an overlaid mark that looks like the letter alone, and two different sequences that render the same). U+2800 BRAILLE PATTERN BLANK is not default-ignorable and is not caught. `script_class` groups telemetry by script and is not a security check.
+
+### [gitleaks/gitleaks (MIT)](https://github.com/gitleaks/gitleaks)
+
+The default rule file `config/gitleaks.toml` (header `minVersion = "v8.25.0"`), the README and the licence were read as raw text on 2026-12-14. The README says the project is feature complete and will receive security fixes only. The rules come from a project under the MIT License, Copyright (c) 2019 Zachary Rice; the attribution is kept next to `_GITLEAKS_RULES` in `inputs.py`.
+
+- **Same**: nine rules of the default configuration with their prefixes, body lengths and alphabets: `gitlab-cicd-job-token`, `gitlab-deploy-token`, `gitlab-feature-flag-client-token`, `gitlab-feed-token`, `gitlab-pat`, `gitlab-rrt`, `gitlab-runner-authentication-token`, `gitlab-scim-token` and `square-access-token`. As in the source, matching is case-sensitive and the GitLab rules have no boundaries.
+- **Differs**:
+  - Only formats that can be shorter than 30 characters were taken. Every token of the longer GitLab formats (`gitlab-ptt`, `gitlab-incoming-mail-token`, `gitlab-kubernetes-agent-token`, `gitlab-oauth-app-secret`, `gitlab-session-cookie` and the two routable formats) is already blocked by the 30-character run in `SECRET_HARD_BLOCK`.
+  - The source's regular-expression engine treats `\w` as ASCII. The rules spell it out as `[0-9A-Za-z_]`, because Python's `\w` also matches non-ASCII letters.
+  - The Square rule's word boundary is an ASCII look-behind, and its list of closing delimiters (backtick, quotes, whitespace, semicolon, an escaped line break or the end of input) is replaced by "no further token character". A token followed by a comma or a full stop is therefore caught here and not by the source rule.
+  - The source keeps a match only above a Shannon-entropy threshold (3 for the GitLab rules, 2 for Square), after a keyword pre-filter, and then applies allowlists. None of these is used: any match blocks the selected text, and a false match only sends the request back to intent markers.
+  - The rules run on the NFKC form of the selected text, while the raw path sends the text as written. A combining mark directly after a token, or a compatibility character such as a full-width letter directly before a Square token, can change the normalized form so that no rule matches although the sent text still holds the token.
+  - The rules apply to selected text only. Labels and catalog entries are not checked against them.
+- **Not implemented**: the other rules of the configuration, entropy, keyword pre-filtering, allowlists, scanning of files and commits, and reporting what matched.
+
+### [Yelp/detect-secrets (Apache-2.0)](https://github.com/Yelp/detect-secrets)
+
+The plugin file `detect_secrets/plugins/basic_auth.py` and the licence were read as raw text on 2026-12-14. No text was copied; the rule was written anew from the idea.
+
+- **Same**: credentials are found between `://` and `@` whatever the scheme, as a user part, a colon and a non-empty password part. Whitespace, `:`, `/` and `@` are excluded from both parts, so a password that contains `:` or `/` is not caught, as in the source. With `sanitize_selected_text` the e-mail redactor may then still send the user name and the start of such a password.
+- **Differs**:
+  - The source also excludes the other reserved characters and the sub-delimiters of RFC 3986 from both parts and requires a non-empty user. Here a password with characters such as `#`, `?`, `!` or `$` is caught, the user part may be empty (`redis://:password@cache`), and both parts are bounded at 256 characters to keep matching linear.
+  - `http` and `https` are excluded. Earlier versions already block such URLs as a whole in raw selected text or replace them with `<URL>` under `sanitize_selected_text`, and that handling is kept.
+  - The rule applies to selected text only, and a match blocks it. The source records findings in a baseline file for review.
+- **Not implemented**: the other plugins, the entropy detectors, and the baseline and audit workflow.
 
 ### [Defending Against Indirect Prompt Injection Attacks With Spotlighting (arXiv:2403.14720)](https://arxiv.org/abs/2403.14720)
 
