@@ -199,7 +199,7 @@ Revision 34 (Version 18.0.0, dated 2026-08-27; https://www.unicode.org/reports/t
   - Section 5.4 lists optional checks for unlikely combining-mark sequences: more than four nonspacing marks (general category Mn or Me) in a row, and a repeated nonspacing mark. Selected text that fails either check is not sent.
 - **Differs**:
   - The standard defines these mechanisms for identifiers and for confusable detection. Here they are applied to free text before it leaves the machine, and a finding blocks the text instead of marking two strings as confusable.
-  - `internalSkeleton` works on NFD. `normalize_for_scan` applies NFKC, which Unicode Standard Annex #15 defines, and then removes the ignorable set. It also removes every `Cf` and `Cc` character, which is wider than the property: for example U+0600..U+0605 and U+FFF9..U+FFFB are format characters that are not default-ignorable.
+  - `internalSkeleton` works on NFD. `normalize_for_scan` applies NFKC, which Unicode Standard Annex #15 defines, and then removes the ignorable set. It also removes every `Cf` and `Cc` character except tab, carriage return and line feed, which is wider than the property: for example U+0600..U+0605 and U+FFF9..U+FFFB are format characters that are not default-ignorable.
   - The mark checks run on the NFD form, so a precomposed letter followed by its own mark counts as a repeat. Section 5.4 names no normalization form. A repeated mark is read as the same mark twice in a row, following the wording section 3.3 uses for quoted strings in e-mail addresses.
   - Selected text with an unassigned code point (general category Cn) is not sent. Table 1 restricts unassigned characters in identifiers, not in free text, so this rule is the repository's own extension. The category comes from the interpreter's Unicode tables (13.0 on Python 3.10, 15.0 on 3.12), so a character newer than those tables counts as unassigned. The ignorable table is fixed at Unicode 18.0 instead.
   - The unassigned and mark checks apply to selected text only. Labels and catalog entries are not checked, so a configuration that contains a character newer than an old interpreter's tables keeps validating.
@@ -215,6 +215,7 @@ The default rule file `config/gitleaks.toml` (header `minVersion = "v8.25.0"`), 
   - The source's regular-expression engine treats `\w` as ASCII. The rules spell it out as `[0-9A-Za-z_]`, because Python's `\w` also matches non-ASCII letters.
   - The Square rule's word boundary is an ASCII look-behind, and its list of closing delimiters (backtick, quotes, whitespace, semicolon, an escaped line break or the end of input) is replaced by "no further token character". A token followed by a comma or a full stop is therefore caught here and not by the source rule.
   - The source keeps a match only above a Shannon-entropy threshold (3 for the GitLab rules, 2 for Square), after a keyword pre-filter, and then applies allowlists. None of these is used: any match blocks the selected text, and a false match only sends the request back to intent markers.
+  - The rules run on the NFKC form of the selected text, while the raw path sends the text as written. A combining mark directly after a token, or a compatibility character such as a full-width letter directly before a Square token, can change the normalized form so that no rule matches although the sent text still holds the token.
   - The rules apply to selected text only. Labels and catalog entries are not checked against them.
 - **Not implemented**: the other rules of the configuration, entropy, keyword pre-filtering, allowlists, scanning of files and commits, and reporting what matched.
 
@@ -222,10 +223,10 @@ The default rule file `config/gitleaks.toml` (header `minVersion = "v8.25.0"`), 
 
 The plugin file `detect_secrets/plugins/basic_auth.py` and the licence were read as raw text on 2026-12-14. No text was copied; the rule was written anew from the idea.
 
-- **Same**: credentials are found between `://` and `@` whatever the scheme, as a user part, a colon and a non-empty password part. Whitespace, `:`, `/` and `@` are excluded from both parts, so a password that contains `:` is not caught, as in the source.
+- **Same**: credentials are found between `://` and `@` whatever the scheme, as a user part, a colon and a non-empty password part. Whitespace, `:`, `/` and `@` are excluded from both parts, so a password that contains `:` or `/` is not caught, as in the source. With `sanitize_selected_text` the e-mail redactor may then still send the user name and the start of such a password.
 - **Differs**:
   - The source also excludes the other reserved characters and the sub-delimiters of RFC 3986 from both parts and requires a non-empty user. Here a password with characters such as `#`, `?`, `!` or `$` is caught, the user part may be empty (`redis://:password@cache`), and both parts are bounded at 256 characters to keep matching linear.
-  - `http` and `https` are excluded. Since v0.8.0 such URLs are blocked as a whole in raw selected text or replaced with `<URL>` by `sanitize_selected_text`, and that handling is kept.
+  - `http` and `https` are excluded. Earlier versions already block such URLs as a whole in raw selected text or replace them with `<URL>` under `sanitize_selected_text`, and that handling is kept.
   - The rule applies to selected text only, and a match blocks it. The source records findings in a baseline file for review.
 - **Not implemented**: the other plugins, the entropy detectors, and the baseline and audit workflow.
 
