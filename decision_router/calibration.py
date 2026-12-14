@@ -25,6 +25,29 @@ QUALITY_DIALS = {
 }
 
 
+class SettingError(ValueError):
+    """A rejected local setting, named by its key and the range it accepts.
+
+    The message and both attributes are fixed text from the validator. They
+    never carry the rejected value, a label name or a tool name: labels and
+    catalog entries are rejected exactly when private text is found in them.
+    Every settings validator (router, catalog, bandit and this module) raises
+    it; it lives here because this module imports nothing from the package.
+    """
+
+    def __init__(self, key: str, allowed: str):
+        self.key = key
+        self.allowed = allowed
+        super().__init__(f"invalid {key}")
+
+
+_CALIBRATION_KEYS = ("threshold", "min_margin", "models", "escalation_thresholds",
+                     "max_escalations", "cost_budget", "quality_dial")
+_PROFILE_RANGE = ('an object of at most 8 model names, each a list of 1 to 64 bins with only "max_x" and "p" '
+                  "from 0 to 1, max_x increasing and p never decreasing")
+_THRESHOLDS_RANGE = "an object of at most 8 model names, each a number above 0 and at most 1"
+
+
 @dataclass(frozen=True)
 class CalibrationConfig:
     threshold: float = DEFAULT_THRESHOLD
@@ -169,7 +192,9 @@ def expected_calibration_error(pairs: list[tuple[float, float]], bins: int = 10)
 
 
 def _valid_prob(value) -> bool:
-    return type(value) in (int, float) and math.isfinite(value) and 0.0 <= float(value) <= 1.0
+    # The range test comes first: it rejects NaN and infinities, and a huge
+    # integer then fails it instead of overflowing math.isfinite.
+    return type(value) in (int, float) and 0.0 <= value <= 1.0 and math.isfinite(value)
 
 
 def load_config(settings: dict) -> CalibrationConfig:
@@ -178,54 +203,56 @@ def load_config(settings: dict) -> CalibrationConfig:
     if raw is None:
         return CalibrationConfig()
     if not isinstance(raw, dict):
-        raise ValueError("invalid calibration")
-    allowed_keys = {"threshold", "min_margin", "models", "escalation_thresholds",
-                    "max_escalations", "cost_budget", "quality_dial"}
-    if set(raw) - allowed_keys:
-        raise ValueError("invalid calibration keys")
+        raise SettingError("calibration", "an object")
+    if set(raw) - set(_CALIBRATION_KEYS):
+        raise SettingError("calibration", "an object with only " + ", ".join(_CALIBRATION_KEYS))
     dial_name = raw.get("quality_dial", "balanced")
     if not isinstance(dial_name, str) or dial_name not in QUALITY_DIALS:
-        raise ValueError("invalid calibration quality_dial")
+        raise SettingError("calibration.quality_dial", '"cost", "balanced" or "quality"')
     dial = QUALITY_DIALS[dial_name]
     threshold = raw.get("threshold", dial["threshold"])
     if not _valid_prob(threshold) or float(threshold) <= 0.0:
-        raise ValueError("invalid calibration threshold")
+        raise SettingError("calibration.threshold", "a number above 0 and at most 1")
     min_margin = raw.get("min_margin")
     if min_margin is not None and not _valid_prob(min_margin):
-        raise ValueError("invalid calibration min_margin")
+        raise SettingError("calibration.min_margin", "null or a number from 0 to 1")
     max_escalations = raw.get("max_escalations", dial["max_escalations"])
     if type(max_escalations) is not int or not 0 <= max_escalations <= MAX_ESCALATIONS:
-        raise ValueError("invalid calibration max_escalations")
+        raise SettingError("calibration.max_escalations", f"an integer from 0 to {MAX_ESCALATIONS}")
     cost_budget = raw.get("cost_budget")
     if cost_budget is not None:
-        if type(cost_budget) not in (int, float) or not math.isfinite(cost_budget) or float(cost_budget) < 0.0:
-            raise ValueError("invalid calibration cost_budget")
+        try:
+            finite = type(cost_budget) in (int, float) and math.isfinite(cost_budget)
+        except OverflowError:
+            finite = False
+        if not finite or float(cost_budget) < 0.0:
+            raise SettingError("calibration.cost_budget", "null or a finite number of at least 0")
     thresholds_raw = raw.get("escalation_thresholds", {})
     if not isinstance(thresholds_raw, dict) or len(thresholds_raw) > 8:
-        raise ValueError("invalid calibration escalation_thresholds")
+        raise SettingError("calibration.escalation_thresholds", _THRESHOLDS_RANGE)
     escalation_thresholds = {}
     for model_name, value in thresholds_raw.items():
         if not isinstance(model_name, str) or not _valid_prob(value) or float(value) <= 0.0:
-            raise ValueError("invalid calibration escalation_threshold")
+            raise SettingError("calibration.escalation_thresholds", _THRESHOLDS_RANGE)
         escalation_thresholds[model_name] = float(value)
     models_raw = raw.get("models", {})
     if not isinstance(models_raw, dict) or len(models_raw) > 8:
-        raise ValueError("invalid calibration models")
+        raise SettingError("calibration.models", _PROFILE_RANGE)
     profiles = {}
     for model_name, bins_raw in models_raw.items():
         if not isinstance(model_name, str) or not isinstance(bins_raw, list) or not 1 <= len(bins_raw) <= MAX_BINS:
-            raise ValueError("invalid calibration profile")
+            raise SettingError("calibration.models", _PROFILE_RANGE)
         parsed = []
         prev_x = -1.0
         prev_p = -1.0
         for row in bins_raw:
             if not isinstance(row, dict) or set(row) != {"max_x", "p"}:
-                raise ValueError("invalid calibration bin")
+                raise SettingError("calibration.models", _PROFILE_RANGE)
             if not _valid_prob(row["max_x"]) or not _valid_prob(row["p"]):
-                raise ValueError("invalid calibration bin values")
+                raise SettingError("calibration.models", _PROFILE_RANGE)
             x_val, p_val = float(row["max_x"]), float(row["p"])
             if x_val <= prev_x or p_val < prev_p:
-                raise ValueError("non-monotone calibration profile")
+                raise SettingError("calibration.models", _PROFILE_RANGE)
             prev_x, prev_p = x_val, p_val
             parsed.append({"max_x": x_val, "p": p_val})
         profiles[model_name] = parsed
