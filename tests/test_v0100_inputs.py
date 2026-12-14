@@ -159,8 +159,8 @@ class SelectedTextUriCredentialTests(unittest.TestCase):
         self.assertFalse(inputs._selected_secret("git+https://user:tok@github.com/a/b"))
 
     def test_dotted_non_http_hosts_are_now_blocked_instead_of_redacted(self):
-        # v0.8.0 sent "postgres://admin:<EMAIL>/x" here: the e-mail redactor removed the
-        # password but left the user name.
+        # v0.3.0 to v0.9.0 sent "postgres://admin:<EMAIL>/x" here: the e-mail redactor replaced
+        # the password and host but left the user name (and the start of a password with $, ! or #).
         for text in ("postgres://admin:pw@db.example.com/x", "rtsp://admin:12345@192.168.1.10:554/s"):
             with self.subTest(text=text):
                 self.assertTrue(inputs.contains_private(text))
@@ -169,6 +169,21 @@ class SelectedTextUriCredentialTests(unittest.TestCase):
                 self.assertNotIn("admin", item.state)
 
     def test_new_patterns_stay_fast_on_long_adversarial_text(self):
+        # prepare() hands these patterns at most 1,600 characters before NFKC, which can
+        # grow to 28,800 after it, so time each pattern directly on longer text.
+        payloads = ("://" + "a" * 100_000, "x://a:" * 17_000, "://:" + "b" * 100_000, "gl" + "pat-" * 25_000,
+                    "EA" + "AA" * 50_000, "pwd" * 34_000, "pwd" + " " * 100_000,
+                    "\ube44\ubc88" + " " * 100_000, "://" + "a" * 256 + ":" + "b" * 100_000)
+        patterns = {"tokens": inputs._SELECTED_TOKENS, "keywords": inputs._SELECTED_KEYWORDS,
+                    "uri": inputs._URI_CREDENTIALS}
+        for name, pattern in patterns.items():
+            for payload in payloads:
+                with self.subTest(pattern=name, payload=payload[:12]):
+                    start = time.monotonic()
+                    pattern.search(payload)
+                    self.assertLess(time.monotonic() - start, 0.5)
+
+    def test_long_selections_stay_fast_through_prepare(self):
         for payload in ("://" + "a" * 4000, "x://a:" * 650, "://:" + "b" * 3990, "gl" + "pat-" * 800,
                         "EA" + "AA" * 1990, "pwd" * 1300, "a" + "\u0301\u0302" * 1500, "\ufdd0" * 4000):
             with self.subTest(payload=payload[:12]):

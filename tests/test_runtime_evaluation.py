@@ -80,7 +80,7 @@ class RuntimeEvaluationTests(unittest.TestCase):
         diagnostic = result["fixed_dense_query_diagnostic"]
         self.assertEqual((diagnostic["total"], diagnostic["queries_naming_expected"]), (6, 5))
         self.assertEqual(diagnostic["raw_query"], {"hits_at_3": 6, "recall_at_3": 1.0, "mrr_at_3": 0.75})
-        # v0.8.0 scored the whole state and reported mrr_at_3 0.5: the prefix word 'find'
+        # v0.8.0 scored the whole state and reported mrr_at_3 0.5: the search-marker word 'find'
         # gave vault-recall a BM25 score and pushed invoice.refund to rank 2.
         self.assertEqual(diagnostic["default_descriptors"],
                          {"hits_at_3": 4, "recall_at_3": 0.6667, "mrr_at_3": 0.5833})
