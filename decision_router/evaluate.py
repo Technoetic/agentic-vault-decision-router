@@ -1,25 +1,51 @@
 """Offline component simulations and route regressions. Only --live may contact BizRouter."""
 
 import argparse
+import dataclasses
 from dataclasses import dataclass
+from fractions import Fraction
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import platform
 import random
 import re
+import sqlite3
+import sys
 import tempfile
+import time
 from unittest.mock import patch
 
-from . import cache, calibration, catalog, certify, inputs, providers, router
+from . import cache, calibration, catalog, certify, host, inputs, providers, router
+from .host import state_db_path
 from .providers import EMBED, GEMINI, JEV, RERANK, WIZ
 
 
 DEFAULT_DATASET = Path(__file__).resolve().parents[1] / "eval" / "dataset.json"
+PERTURBATIONS = Path(__file__).resolve().parents[1] / "eval" / "perturbations.json"
 MAX_LIVE_REQUESTS = 20
 # Fixed seeds keep every resampled figure identical from run to run.
 BOOTSTRAP_SEED = 20261213
 BOOTSTRAP_RESAMPLES = 1000
+
+# Report-only statistics added in v0.11.0. None of them feeds all_pass. Bounds
+# and p-values are computed with exact integers, so they match on every platform.
+SIMULATION_TARGET_MCSE = Fraction(1, 100)
+# Fixed before any telemetry was read. A convention, not a power calculation.
+TELEMETRY_MIN_DECISIONS = 30
+TELEMETRY_LEVEL = Fraction(1, 20)
+# --compare-fusion: level before Bonferroni, test sizes and the fixed seed.
+FUSION_LEVEL = Fraction(1, 20)
+FUSION_MAX_ALPHAS = 3
+FUSION_ENUMERATION_LIMIT = 20
+FUSION_MONTE_CARLO_DRAWS = 20000
+FUSION_SEED = 20261214
+MAX_LABEL_BYTES = 4 * 1024 * 1024
+MAX_LABEL_ITEMS = 2000
+MAX_LIVE_QUERY_EMBEDDINGS = 100
+LIVE_CALL_SECONDS = 20.0
 
 
 @dataclass(frozen=True)
@@ -376,6 +402,56 @@ def _eval_tool_retrieval(section: dict) -> dict:
     }
 
 
+_BOUND_BITS = 48
+
+
+def _tail_scaled(k: int, n: int, num: int, den: int) -> int:
+    """den**n * P(Bin(n, num/den) <= k), as an exact integer."""
+    rest = den - num
+    return sum(math.comb(n, i) * num ** i * rest ** (n - i) for i in range(k + 1))
+
+
+def _clopper_pearson_upper(successes: int, n: int, tail: Fraction) -> Fraction:
+    """Exact Clopper-Pearson upper bound: the p at which P(X <= successes) falls to `tail`.
+
+    Bisection over multiples of 2**-48 with exact integers. The result is never
+    below the true bound and exceeds it by less than 2**-48.
+    """
+    if n <= 0 or successes >= n:
+        return Fraction(1)
+    den = 1 << _BOUND_BITS
+    full = den ** n
+    low, high = 0, den
+    while high - low > 1:
+        mid = (low + high) // 2
+        if _tail_scaled(successes, n, mid, den) * tail.denominator <= tail.numerator * full:
+            high = mid
+        else:
+            low = mid
+    return Fraction(high, den)
+
+
+def _clopper_pearson_lower(successes: int, n: int, tail: Fraction) -> Fraction:
+    """Exact Clopper-Pearson lower bound: the p at which P(X >= successes) rises to `tail`."""
+    if n <= 0 or successes <= 0:
+        return Fraction(0)
+    den = 1 << _BOUND_BITS
+    full = den ** n
+    keep = 1 - tail
+    low, high = 0, den
+    while high - low > 1:
+        mid = (low + high) // 2
+        if _tail_scaled(successes - 1, n, mid, den) * keep.denominator >= keep.numerator * full:
+            low = mid
+        else:
+            high = mid
+    return Fraction(low, den)
+
+
+def _r4(value: Fraction) -> float:
+    return round(float(value), 4)
+
+
 def _eval_calibration_cascade(section: dict, threshold: float = 0.8) -> dict:
     val = section["validation"]
     test = section["test"]
@@ -430,6 +506,11 @@ def _eval_calibration_cascade(section: dict, threshold: float = 0.8) -> dict:
         return [round(low, 4), round(high, 4)]
 
     surf_ci, rand_ci = interval(surf_draws), interval(rand_draws)
+    # An exact interval needs 0/1 outcomes. The fixture's correctness flags are 0/1.
+    binary = all(value in (0, 1) for value in row_cal)
+    correct = int(sum(row_cal)) if binary else None
+    exact_ci = ([_r4(_clopper_pearson_lower(correct, n, Fraction(1, 40))),
+                 _r4(_clopper_pearson_upper(correct, n, Fraction(1, 40)))] if binary else None)
 
     return {
         "validation_size": len(val),
@@ -457,6 +538,13 @@ def _eval_calibration_cascade(section: dict, threshold: float = 0.8) -> dict:
             "gain_over_random_control_ci95": rand_ci,
             "gain_over_surface_control_excludes_zero": surf_ci[0] > 0.0,
             "gain_over_random_control_excludes_zero": rand_ci[0] > 0.0,
+        },
+        "exact_interval": {
+            "scope": "Reported, not gated. Clopper-Pearson interval for the calibrated cascade accuracy on the same "
+                     "rows. At this size the percentile bootstrap above covers the true accuracy less often than "
+                     "its nominal 95%.",
+            "method": "Clopper-Pearson, two-sided", "level": 0.95, "correct": correct, "rows": n,
+            "calibrated_cascade_acc_ci95": exact_ci,
         },
     }
 
@@ -544,45 +632,102 @@ def _eval_certified_threshold(params: dict, section: dict) -> dict:
     for idx, level in enumerate(levels):
         accepted = levels[:idx + 1]
         true_risk[level["score"]] = math.fsum(1.0 - row["accuracy"] for row in accepted) / len(accepted)
-    rng = random.Random(params["simulation"]["seed"])
+    seed = params["simulation"]["seed"]
+    rng = random.Random(seed)
     trials = params["simulation"]["trials"]
     size = params["simulation"]["sample_size"]
     violations = certified = searched = rejected = 0
     coverage = 0.0
+    # Per trial: search certified, checker verdict, grid index of the accepted threshold, violation.
+    outcomes = []
     for _ in range(trials):
         pairs = []
         for _ in range(size):
             level = levels[int(rng.random() * len(levels))]
             pairs.append((level["score"], rng.random() < level["accuracy"]))
         result = calibration.certify_threshold(pairs, alpha=alpha, delta=delta, grid=grid)
-        searched += result["certified"]
+        search_certified = result["certified"]
+        searched += search_certified
         # The search is not trusted. Only what the exact checker accepts counts as certified.
         result = certify.checked(result, pairs, grid)
-        rejected += result["checker"]["verdict"] == "rejected"
+        verdict = result["checker"]["verdict"]
+        rejected += verdict == "rejected"
+        violated = False
         if result["certified"]:
             certified += 1
             coverage += result["coverage"]
-            violations += true_risk[result["threshold"]] > alpha
+            violated = true_risk[result["threshold"]] > alpha
+            violations += violated
+        outcomes.append([int(search_certified), verdict,
+                         grid.index(result["threshold"]) if result["certified"] else -1, int(violated)])
     rate = violations / trials
+    simulation = {
+        "scope": "Synthetic population with known error rates. Checks the procedure, not any model.",
+        "trials": trials, "sample_size": size,
+        "valid_thresholds": [score for score in grid if true_risk[score] <= alpha],
+        "true_error_rate_by_threshold": {str(score): round(true_risk[score], 4) for score in grid},
+        "certified_trials": certified,
+        "mean_coverage_when_certified": round(coverage / certified, 4) if certified else None,
+        "violations": violations, "violation_rate": round(rate, 4),
+        "within_delta": rate <= delta,
+        "exact_checker": {
+            "scope": "Every threshold the floating-point search certified was checked again against "
+                     "the same rows with the integer arithmetic of decision_router/spec.py.",
+            "search_certified": searched, "accepted": certified, "rejected": rejected,
+        },
+    }
+    simulation["monte_carlo"] = _simulation_precision(violations, trials, delta, seed, size, outcomes)
     return {
         "alpha": alpha, "delta": delta,
         "fixture": {key: fixture[key] for key in
                     ("certified", "threshold", "samples", "stopped_at", "stopped_with", "reason")},
-        "simulation": {
-            "scope": "Synthetic population with known error rates. Checks the procedure, not any model.",
-            "trials": trials, "sample_size": size,
-            "valid_thresholds": [score for score in grid if true_risk[score] <= alpha],
-            "true_error_rate_by_threshold": {str(score): round(true_risk[score], 4) for score in grid},
-            "certified_trials": certified,
-            "mean_coverage_when_certified": round(coverage / certified, 4) if certified else None,
-            "violations": violations, "violation_rate": round(rate, 4),
-            "within_delta": rate <= delta,
-            "exact_checker": {
-                "scope": "Every threshold the floating-point search certified was checked again against "
-                         "the same rows with the integer arithmetic of decision_router/spec.py.",
-                "search_certified": searched, "accepted": certified, "rejected": rejected,
-            },
+        "simulation": simulation,
+    }
+
+
+def _runs_for_mcse(rate: Fraction, target: Fraction) -> int:
+    """Runs a simulation needs so that the Monte Carlo standard error at `rate` is at most `target`."""
+    return math.ceil(rate * (1 - rate) / (target * target))
+
+
+def _simulation_precision(violations, trials, delta, seed, size, outcomes) -> dict:
+    """How precise the coverage simulation is.
+
+    The Monte Carlo standard error of a rate and the number of runs for a
+    target standard error follow Morris, White & Crowther (Statistics in
+    Medicine 2019, doi:10.1002/sim.8086, section 5.2 table 6 and section 5.3
+    equation 1). Report-only: the pass rule stays `violation_rate <= delta`. A
+    rule that fails only when the lower bound exceeds delta was considered and
+    not adopted, because at 300 runs it misses most procedures whose true rate
+    is just above delta.
+    """
+    rate = violations / trials
+    observed = Fraction(violations, trials)
+    stated_delta = Fraction(repr(float(delta)))
+    portable = json.dumps({"seed": seed, "trials": trials, "sample_size": size, "outcomes": outcomes},
+                          sort_keys=True, separators=(",", ":"))
+    return {
+        "scope": "Reported, not gated. How far 300 runs can pin down the violation rate. The pass rule stays "
+                 "violation_rate <= delta.",
+        "violation_rate_mcse": round(math.sqrt(rate * (1.0 - rate) / trials), 4),
+        "violation_rate_upper_bound": {
+            "method": "Clopper-Pearson, one-sided", "level": 0.95,
+            "value": _r4(_clopper_pearson_upper(violations, trials, Fraction(1, 20))),
         },
+        "planning": {
+            "target_mcse": float(SIMULATION_TARGET_MCSE),
+            "rule": "runs = p * (1 - p) / target_mcse ** 2",
+            "runs_at_observed_rate": _runs_for_mcse(observed, SIMULATION_TARGET_MCSE),
+            "runs_at_delta": _runs_for_mcse(stated_delta, SIMULATION_TARGET_MCSE),
+        },
+        "reproducibility": {
+            "seed": seed, "draws": "random.Random(seed).random() only",
+            "python": platform.python_version(), "implementation": platform.python_implementation(),
+            "platform": sys.platform, "machine": platform.machine(),
+        },
+        "portable_counts_sha256": hashlib.sha256(portable.encode("ascii")).hexdigest(),
+        "compare_across_machines": "Compare integer counts, checker verdicts and portable_counts_sha256 only. "
+                                   "Floating-point figures can differ in the last digit between platforms.",
     }
 
 
@@ -608,6 +753,180 @@ def _eval_description_lint(section: dict, catalogs: list) -> dict:
     }
 
 
+@dataclass(frozen=True)
+class _Context:
+    settings: dict
+    policy: router.Policy
+    records: dict
+    labels: dict
+    examples: dict
+    aux: dict
+
+
+def _routing_context(settings: dict) -> _Context:
+    """Validate settings and apply catalog_lint exactly as router.route does. Raises ValueError."""
+    records, examples = catalog.entries_with_examples(settings)
+    labels = router._labels(settings)
+    policy = router._policy(settings)
+    aux = {"bodies": catalog.entry_bodies(settings)}
+    if policy.catalog_lint != "off":
+        flags = catalog.lint_catalog(records)
+        if policy.catalog_lint == "drop":
+            records = {name: raw for name, raw in records.items() if name not in flags}
+            aux["dropped"] = len(flags)
+        else:
+            aux["flags"] = flags
+    return _Context(settings, policy, records, labels, examples, aux)
+
+
+class _FirstCall(Exception):
+    """Raised by the probe clients in place of an outbound call."""
+
+
+class _ProbeClient:
+    """Records the first call the router would send, then stops the route. Nothing is sent."""
+
+    def __init__(self):
+        self.call = None
+
+    def decide(self, model, state, questions):
+        self.call = (model, state, tuple(questions))
+        raise _FirstCall()
+
+    def embed(self, texts, *, query=False):
+        self.call = (EMBED, texts[0] if query and texts else None, ())
+        raise _FirstCall()
+
+    def rerank_scored(self, query, documents):
+        self.call = (RERANK, query, ())
+        raise _FirstCall()
+
+
+def _probe_policy(policy, **changes):
+    # Bandit, decision cache, circuit and time slicing change which model
+    # answers, never which route is taken. With them off nothing reads or
+    # writes local state before the first outbound call.
+    return dataclasses.replace(policy, bandit=None, decision_cache_ttl=0.0, require_model_attempt=True,
+                               first_attempt_seconds=None, circuit_failure_threshold=0, **changes)
+
+
+def _probe_meta():
+    return {"escalated": False, "abstained": False, "cache_hit": False, "circuit_open": False, "failed": False}
+
+
+def _first_call(item, context: _Context):
+    """Run the router's own route selection up to its first outbound call.
+
+    Returns (route, call): route is router meta["route"] ("tool_rerank",
+    "tool_search" or "decision"), call is (model, state sent, question ids) or
+    None when the route ends without a call.
+    """
+    meta = _probe_meta()
+    client = _ProbeClient()
+    try:
+        # A fresh aux per input, as router.route builds one per submission.
+        router._route(item, context.settings, _probe_policy(context.policy), client, context.records,
+                      context.labels, context.examples, meta, dict(context.aux))
+    except _FirstCall:
+        pass
+    return meta.get("route"), client.call
+
+
+_PERTURBATION_KINDS = ("spacing", "punctuation", "polite_ending", "script_spelling", "typo")
+_HANGUL_GAP = re.compile(r"(?<=[가-힣]) +(?=[가-힣])")
+
+
+def _rule_variants(prompt: str) -> list:
+    """Spacing and punctuation variants that keep the meaning of any prompt."""
+    variants = []
+    if " " in prompt:
+        variants.append(("spacing", prompt.replace(" ", "  ")))
+    joined = _HANGUL_GAP.sub("", prompt)
+    if joined != prompt:
+        variants.append(("spacing", joined))
+    if not prompt.endswith((".", "!", "?")):
+        variants.extend((("punctuation", prompt + "."), ("punctuation", prompt + "!")))
+    return variants
+
+
+def _route_signature(prompt: str, context: _Context):
+    item = inputs.prepare(prompt, allow_excerpt=context.policy.allow_selected_text,
+                          sanitize_excerpt=context.policy.sanitize_selected_text)
+    route, call = _first_call(item, context)
+    if route == "decision" and call is not None:
+        route = "decision:" + call[0]
+    return item.signals, route or "none"
+
+
+def _load_perturbations(path: Path) -> dict:
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    known = {case.id: case.prompt for case in _PUBLIC_CASES + _OFFLINE_ONLY}
+    written = data.get("cases") if isinstance(data, dict) else None
+    if not isinstance(written, dict) or set(written) - set(known):
+        raise ValueError("perturbations must be keyed by the fixed case ids")
+    for case_id, entries in written.items():
+        if not isinstance(entries, list):
+            raise ValueError("invalid perturbations for " + case_id)
+        texts = [text for _, text in _rule_variants(known[case_id])]
+        for entry in entries:
+            if (not isinstance(entry, dict) or set(entry) != {"kind", "text"}
+                    or entry["kind"] not in _PERTURBATION_KINDS or not isinstance(entry["text"], str)
+                    or not entry["text"].strip() or entry["text"] in texts or entry["text"] == known[case_id]):
+                raise ValueError("invalid perturbation for " + case_id)
+            texts.append(entry["text"])
+    return written
+
+
+def _eval_perturbations(path: Path = PERTURBATIONS) -> dict:
+    """Do meaning-preserving rewrites of the fixed examples change markers or the route?
+
+    The flip count follows RouterArena (arXiv:2510.00202), which measures
+    robustness as how often a router's choice flips after noise is added to a
+    prompt. The rewrites are this repository's own: spacing, punctuation, polite
+    endings, the same word in Hangul or Latin script, and typos. Report-only.
+    No labels, no model calls: the route comes from the router's own selection,
+    stopped before its first outbound call.
+    """
+    written = _load_perturbations(path)
+    context = _routing_context(_SETTINGS)
+    totals = {kind: {"variants": 0, "marker_flips": 0, "route_flips": 0} for kind in _PERTURBATION_KINDS}
+    examples = []
+    for case in _PUBLIC_CASES + _OFFLINE_ONLY:
+        markers, route = _route_signature(case.prompt, context)
+        variants = _rule_variants(case.prompt) + [(e["kind"], e["text"]) for e in written.get(case.id, [])]
+        flipped = []
+        marker_flips = route_flips = 0
+        for kind, text in variants:
+            got_markers, got_route = _route_signature(text, context)
+            marker_flip, route_flip = got_markers != markers, got_route != route
+            totals[kind]["variants"] += 1
+            totals[kind]["marker_flips"] += marker_flip
+            totals[kind]["route_flips"] += route_flip
+            marker_flips += marker_flip
+            route_flips += route_flip
+            if marker_flip or route_flip:
+                flipped.append({"kind": kind, "text": text, "markers_removed": sorted(markers - got_markers),
+                                "markers_added": sorted(got_markers - markers), "route": got_route})
+        examples.append({"id": case.id, "markers": sorted(markers), "route": route, "variants": len(variants),
+                         "marker_flips": marker_flips, "route_flips": route_flips, "flipped": flipped})
+
+    def combined(kinds):
+        return {field: sum(totals[kind][field] for kind in kinds)
+                for field in ("variants", "marker_flips", "route_flips")}
+
+    return {
+        "scope": "Reported, not gated. Rewrites of the 13 fixed runtime examples that keep their meaning "
+                 "(spacing, punctuation, polite endings, the same word in Hangul or Latin script), plus typos. "
+                 "The route is the router's first step: tool_rerank, tool_search, or decision with its first "
+                 "model. Markers and route are computed locally with the router's own code. Nothing is sent.",
+        "variants": combined(_PERTURBATION_KINDS)["variants"],
+        "meaning_preserving": combined([kind for kind in _PERTURBATION_KINDS if kind != "typo"]),
+        "typo": {**combined(["typo"]), "note": "Typos are information, not failures."},
+        "by_kind": totals,
+        "examples": examples,
+    }
+
+
 def run_evaluation(dataset_path: Path = DEFAULT_DATASET) -> dict:
     data = json.loads(Path(dataset_path).read_text(encoding="utf-8"))
     intent = _eval_intent_negation(data["intent_negation"])
@@ -621,6 +940,8 @@ def run_evaluation(dataset_path: Path = DEFAULT_DATASET) -> dict:
         data["description_lint"], [catalog.BUILTIN, _SETTINGS["catalog"], data["tool_retrieval"]["catalog"]])
     runtime = run_runtime()
     shortlist = _eval_runtime_shortlist(data["tool_retrieval"])
+    # Report-only. It never feeds all_pass.
+    perturbation = _eval_perturbations()
     simulation_pass = (
         intent["passed"] == intent["total"]
         and intent["negation_false_positives"] == 0
@@ -665,19 +986,553 @@ def run_evaluation(dataset_path: Path = DEFAULT_DATASET) -> dict:
         "verified_cache": vcache,
         "certified_threshold": certified,
         "description_lint": lint,
+        "perturbation_robustness": perturbation,
     }
+
+
+def _p_value(p: Fraction) -> float:
+    return float(f"{float(p):.4g}")
+
+
+def _fisher_two_sided(x: int, n: int, total_x: int, total_n: int) -> Fraction:
+    """Two-sided Fisher exact p-value for x of n in one group, total_x of total_n overall.
+
+    Sums the probabilities of every table with the same margins that is no
+    more likely than the observed one. Exact integers, so ties are exact.
+    """
+    rest = total_n - total_x
+    low, high = max(0, n - rest), min(n, total_x)
+    left, right = math.comb(total_x, low), math.comb(rest, n - low)
+    weights = []
+    for a in range(low, high + 1):
+        if a > low:
+            left = left * (total_x - a + 1) // a
+            right = right * (n - a + 1) // (rest - n + a)
+        weights.append(left * right)
+    observed = weights[x - low]
+    return Fraction(sum(weight for weight in weights if weight <= observed), math.comb(total_n, n))
+
+
+def _escalation_vs_rest(summary: dict) -> dict:
+    """Compare each telemetry group's escalation rate with the rest of the decisions.
+
+    Comparing with the overall rate would include the group in its own
+    baseline. Report-only, and no setting reads it.
+    """
+    counts = {key: (bucket.get("decisions", 0), bucket.get("escalated", 0))
+              for key, bucket in summary.get("groups", {}).items()}
+    total_n = sum(n for n, _ in counts.values())
+    total_x = sum(x for _, x in counts.values())
+    rows, eligible = {}, []
+    for key, (n, x) in counts.items():
+        rest_n, rest_x = total_n - n, total_x - x
+        if key == "unknown":
+            rows[key] = {"tested": False, "reason": "rows without this field"}
+        elif not (0 <= x <= n and 0 <= rest_x <= rest_n):
+            rows[key] = {"tested": False, "reason": "inconsistent counts"}
+        elif min(n, rest_n) < TELEMETRY_MIN_DECISIONS:
+            rows[key] = {"tested": False,
+                         "reason": f"fewer than {TELEMETRY_MIN_DECISIONS} decisions in the group or in the rest"}
+        else:
+            eligible.append(key)
+    level = TELEMETRY_LEVEL / len(eligible) if eligible else TELEMETRY_LEVEL
+    for key in eligible:
+        n, x = counts[key]
+        p = _fisher_two_sided(x, n, total_x, total_n)
+        rows[key] = {"tested": True, "decisions": n, "escalated": x, "escalation_rate": round(x / n, 4),
+                     "rest_decisions": total_n - n, "rest_escalated": total_x - x,
+                     "rest_escalation_rate": round((total_x - x) / (total_n - n), 4),
+                     "p_value": _p_value(p), "different": p <= level}
+    return {
+        "scope": "Reported, not gated. Each group's escalation rate against the rest of the decisions, "
+                 "not against the overall rate, which includes the group itself.",
+        "test": "Fisher's exact test, two-sided",
+        "min_decisions_per_side": TELEMETRY_MIN_DECISIONS,
+        "min_decisions_note": "Fixed before any telemetry was read. Smaller groups are listed but not tested.",
+        "groups_tested": len(eligible),
+        "level": float(TELEMETRY_LEVEL),
+        "level_per_group": round(float(level), 6),
+        "multiple_groups": "Several groups are tested at once. Each p-value is compared with the level divided "
+                           "by the number of groups tested (Bonferroni), so the chance of any false difference "
+                           "stays at or below the level.",
+        "groups": dict(sorted(rows.items())),
+    }
+
+
+class _FusionInputError(ValueError):
+    """A labels file or local setting that cannot be compared. Messages never quote a labelled query."""
+
+
+def _load_fusion_labels(path) -> list:
+    try:
+        with Path(path).open("rb") as handle:
+            data = handle.read(MAX_LABEL_BYTES + 1)
+    except OSError:
+        raise _FusionInputError("cannot read the labels file") from None
+    if len(data) > MAX_LABEL_BYTES:
+        raise _FusionInputError("the labels file is larger than 4 MiB")
+    try:
+        rows = json.loads(data.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise _FusionInputError("the labels file is not UTF-8 JSON") from None
+    if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_LABEL_ITEMS:
+        raise _FusionInputError(f"labels must be a JSON list of 1 to {MAX_LABEL_ITEMS} objects")
+    for index, row in enumerate(rows):
+        if (not isinstance(row, dict) or set(row) != {"query", "gold"}
+                or not isinstance(row["query"], str) or not row["query"].strip()
+                or not isinstance(row["gold"], str) or not row["gold"].strip()):
+            raise _FusionInputError(f'label {index} must be {{"query": text, "gold": tool name}}')
+    return rows
+
+
+def _parse_alphas(text: str) -> tuple:
+    values = []
+    for part in text.split(","):
+        try:
+            value = float(part)
+        except ValueError:
+            raise argparse.ArgumentTypeError("alphas must be numbers separated by commas") from None
+        if not (math.isfinite(value) and 0.0 <= value <= 1.0):
+            raise argparse.ArgumentTypeError("each alpha must be between 0 and 1")
+        if value not in values:
+            values.append(value)
+    if len(values) > FUSION_MAX_ALPHAS:
+        raise argparse.ArgumentTypeError(f"at most {FUSION_MAX_ALPHAS} alphas")
+    return tuple(values)
+
+
+_QUERY_NAMESPACE = "\0fusion-eval-query-v1\0"
+
+
+def _document_digests(context: _Context) -> list:
+    # The same keys catalog.document_vectors uses, so the hook's cached vectors are found.
+    digests = []
+    for name, doc in context.records.items():
+        examples = context.examples.get(name)
+        if examples:
+            parsed = json.loads(doc)
+            digests.append(catalog._tdwa_key(parsed["name"], parsed["description"], examples))
+        else:
+            digests.append(catalog._key(doc))
+    return digests
+
+
+def _query_digest(state: str) -> str:
+    # The hook does not cache query vectors. This namespace cannot collide with document keys.
+    return hashlib.sha256((EMBED + _QUERY_NAMESPACE + state).encode("utf-8")).hexdigest()
+
+
+def _read_cached_vectors(digests) -> dict:
+    """Read vectors from the local cache without creating, touching or changing anything."""
+    found = {}
+    try:
+        if not host._resolve_state_dir().is_dir():
+            return found
+        path = state_db_path("vectors.sqlite3")
+        if not path.is_file():
+            return found
+        connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.15)
+        try:
+            for digest in digests:
+                row = connection.execute("SELECT value FROM vectors WHERE digest=?", (digest,)).fetchone()
+                vector = catalog._decode_vector(row[0], providers.DIMENSIONS) if row else None
+                if vector is not None:
+                    found[digest] = vector
+        finally:
+            connection.close()
+    except (sqlite3.Error, OSError, ValueError, TypeError):
+        return {}
+    return found
+
+
+def _store_query_vectors(rows) -> bool:
+    """Cache query vectors the way catalog.document_vectors adds document vectors.
+
+    Rows untouched for 30 days are deleted first, as the hook does on every
+    addition. Vectors are stored as JSON text, which catalog._decode_vector
+    also reads, so a later run ranks with exactly the floats the provider
+    returned, as the hook does with a fresh query embedding. Document vectors
+    stay float32 like the hook's.
+    """
+    now = int(time.time())
+    try:
+        connection = catalog._open_cache()
+        try:
+            with connection:
+                connection.execute("DELETE FROM vectors WHERE touched IS NOT NULL AND touched < ?",
+                                   (now - host.RETENTION_SECONDS,))
+                connection.executemany("INSERT OR REPLACE INTO vectors(digest, value, touched) VALUES (?, ?, ?)",
+                                       [(digest, json.dumps(vector), now) for digest, vector in rows])
+        finally:
+            connection.close()
+    except (sqlite3.Error, OSError, ValueError):
+        return False
+    return True
+
+
+def _state_view(state: str, selected: bool) -> str:
+    # Descriptor states come from a fixed vocabulary. Selected text is the user's own and is never printed.
+    if selected:
+        digest = hashlib.sha256(state.encode("utf-8")).hexdigest()[:12]
+        return f"selected text ({len(state)} characters, sha256 {digest})"
+    return state
+
+
+class _CountingEmbedder:
+    def __init__(self, client):
+        self.client = client
+        self.requests = 0
+
+    def embed(self, texts, *, query=False):
+        self.requests += 1
+        return self.client.embed(texts, query=query)
+
+
+class _PoolClient:
+    """Stands in for the provider and records the rerank pool. Sends nothing.
+
+    The query embedding comes from the local cache. A decision question gets a
+    certain needs_tool answer, so a decision_first input continues into the
+    tool search the router starts after that answer.
+    """
+
+    def __init__(self, vector):
+        self.vector = vector
+        self.pool = None
+
+    def decide(self, model, state, questions):
+        if list(questions) != ["task"]:
+            raise _FirstCall()
+        answer = {"type": "choice", "choice": "needs_tool", "confidence": 1.0,
+                  "probabilities": {name: float(name == "needs_tool") for name in router.TASKS}}
+        return {"task": answer}
+
+    def embed(self, texts, *, query=False):
+        if not query or len(texts) != 1:
+            raise _FirstCall()
+        return [list(self.vector)]
+
+    def rerank_scored(self, query, documents):
+        self.pool = [json.loads(doc)["name"] for doc in documents]
+        raise _FirstCall()
+
+
+def _rerank_pool(item, context: _Context, vector, documents, fusion, alpha):
+    """The candidates the hook would send to the reranker for this input, in order.
+
+    Runs the router's own route with the given fusion. Hybrid search is on for
+    both fusions so that they can differ, and review is off so that a
+    needs_tool answer goes straight to tool search.
+    """
+    policy = _probe_policy(context.policy, hybrid_search=True, fusion=fusion, fusion_alpha=alpha,
+                           calibration=dataclasses.replace(context.policy.calibration, max_escalations=0))
+    client = _PoolClient(vector)
+    with patch.object(catalog, "document_vectors", lambda *args, **kwargs: list(documents)):
+        try:
+            router._route(item, context.settings, policy, client, context.records, context.labels,
+                          context.examples, _probe_meta(), dict(context.aux))
+        except _FirstCall:
+            pass
+    return client.pool or []
+
+
+def _sign_test(differences) -> Fraction:
+    """Two-sided exact sign test over the nonzero differences."""
+    positive = sum(1 for value in differences if value > 0)
+    negative = sum(1 for value in differences if value < 0)
+    m = positive + negative
+    if m == 0:
+        return Fraction(1)
+    tail = sum(math.comb(m, i) for i in range(min(positive, negative) + 1))
+    return min(Fraction(1), Fraction(2 * tail, 2 ** m))
+
+
+def _sign_flip_test(differences, *, seed: int = FUSION_SEED) -> tuple:
+    """Two-sided paired randomization test: flip the sign of each state's difference.
+
+    Enumerates every sign pattern up to FUSION_ENUMERATION_LIMIT nonzero states,
+    otherwise draws FUSION_MONTE_CARLO_DRAWS seeded patterns and reports
+    (hits + 1) / (draws + 1). Exact rational arithmetic in both cases.
+    Returns (p, method).
+    """
+    values = [Fraction(value) for value in differences if value != 0]
+    m = len(values)
+    if m == 0:
+        return Fraction(1), "no nonzero differences"
+    scale = math.lcm(*(value.denominator for value in values))
+    numbers = [(value * scale).numerator for value in values]
+    observed = abs(sum(numbers))
+    if m <= FUSION_ENUMERATION_LIMIT:
+        # |sum| is the same under a global sign flip, so fix the first sign and walk
+        # the other m - 1 signs in Gray-code order: one sign changes per step.
+        signs = [1] * m
+        total = sum(numbers)
+        hits = 1
+        for step in range(1, 1 << (m - 1)):
+            flip = (step & -step).bit_length()
+            signs[flip] = -signs[flip]
+            total += 2 * signs[flip] * numbers[flip]
+            hits += abs(total) >= observed
+        return Fraction(hits, 1 << (m - 1)), "exact sign-flip test, all patterns"
+    rng = random.Random(seed)
+    hits = 0
+    for _ in range(FUSION_MONTE_CARLO_DRAWS):
+        total = sum(number if rng.random() < 0.5 else -number for number in numbers)
+        hits += abs(total) >= observed
+    return (Fraction(hits + 1, FUSION_MONTE_CARLO_DRAWS + 1),
+            f"sign-flip test, {FUSION_MONTE_CARLO_DRAWS} seeded random patterns (seed {seed})")
+
+
+def _min_states(level: Fraction) -> int:
+    """Fewest non-tied states with which a two-sided sign test can reach `level` at all."""
+    m = 1
+    while Fraction(2, 2 ** m) > level:
+        m += 1
+    return m
+
+
+def _metric(pairs_by_state, rrf, convex, test, level) -> dict:
+    differences = {state: sum((convex[pair] - rrf[pair] for pair in pairs), Fraction(0))
+                   for state, pairs in pairs_by_state.items()}
+    values = list(differences.values())
+    positive = sum(1 for value in values if value > 0)
+    negative = sum(1 for value in values if value < 0)
+    if test == "sign":
+        p, method = _sign_test(values), "exact sign test over states"
+    else:
+        p, method = _sign_flip_test(values)
+    pairs = len(rrf)
+    block = {
+        "rrf_mean": _r4(sum(rrf.values(), Fraction(0)) / pairs),
+        "convex_mean": _r4(sum(convex.values(), Fraction(0)) / pairs),
+        "mean_difference_per_state": _r4(sum(values, Fraction(0)) / len(values)),
+        "states_convex_better": positive, "states_rrf_better": negative,
+        "states_tied": len(values) - positive - negative,
+        "test": method, "p_value": _p_value(p),
+    }
+    convex_ahead = positive > negative if test == "sign" else sum(values) > 0
+    if Fraction(2, 2 ** (positive + negative)) > level:
+        block.update(verdict="undecidable", reason="too few states where the fusions differ")
+    elif p <= level:
+        block.update(verdict="convex_better" if convex_ahead else "rrf_better")
+    else:
+        block.update(verdict="undecidable", reason="not significant at this level")
+    return block
+
+
+def _live_plan(context: _Context, missing_docs, missing_states, views) -> dict:
+    plain = [name for name in missing_docs if name not in context.examples]
+    weighted = [name for name in missing_docs if name in context.examples]
+    return {
+        "model": EMBED,
+        "document_requests": math.ceil(len(plain) / 16) + math.ceil(3 * len(weighted) / 16),
+        "documents": missing_docs,
+        "document_text": "Each listed entry's catalog name and description, plus its examples when it has any, "
+                         "as the hook sends them. Bodies are never sent.",
+        "query_requests": len(missing_states),
+        "query_states": [views[state] for state in missing_states],
+        "labelled_queries_sent": 0,
+        "paid": "Each request is a paid embedding request. At most "
+                f"{MAX_LIVE_QUERY_EMBEDDINGS} query requests are sent per run.",
+        "cache": "Vectors are cached in vectors.sqlite3 in the state directory. Query vectors are deleted at the "
+                 "first cache write more than 30 days after they were stored; document vectors follow the hook's "
+                 "own rule.",
+    }
+
+
+def compare_fusion(labels_path, *, live: bool = False, alphas=None) -> tuple:
+    """Compare RRF and convex fusion on the user's labelled queries and catalog. Returns (report, exit code).
+
+    Each query goes through the router's own preparation and route selection.
+    Identical (outbound state, gold) pairs count once, and states are the unit
+    of the tests, because queries with the same state get the same shortlist.
+    Testing at the unit of independence with a sign-flip test and a Bonferroni
+    level follows arXiv:2608.00183, which does this with company clusters.
+    Nothing is sent without --live, and --live sends only outbound states and
+    catalog entries, as the hook would. Raises _FusionInputError on bad input.
+    """
+    rows = _load_fusion_labels(labels_path)
+    try:
+        context = _routing_context(catalog.config())
+    except (ValueError, OSError, RecursionError, OverflowError):
+        raise _FusionInputError("local settings are invalid, so the hook would route without a catalog") from None
+    if len(context.records) < 2:
+        raise _FusionInputError("the catalog needs at least two entries to compare fusions")
+    policy = context.policy
+    alphas = tuple(alphas) if alphas else (policy.fusion_alpha,)
+    level = FUSION_LEVEL / len(alphas)
+    excluded = {"gold_not_in_catalog": 0, "names_tool_or_asks_rerank": 0, "no_tool_search": 0}
+    routes = {"tool_search": 0, "decision_first": 0}
+    pairs, selected = {}, set()
+    for row in rows:
+        gold = row["gold"]
+        if gold not in context.records:
+            excluded["gold_not_in_catalog"] += 1
+            continue
+        item = inputs.prepare(row["query"], allow_excerpt=policy.allow_selected_text,
+                              sanitize_excerpt=policy.sanitize_selected_text)
+        route, call = _first_call(item, context)
+        if route == "tool_rerank":
+            excluded["names_tool_or_asks_rerank"] += 1
+            continue
+        if route == "tool_search":
+            kind = "tool_search"
+        elif route == "decision" and call is not None and "task" in call[2]:
+            kind = "decision_first"
+        else:
+            excluded["no_tool_search"] += 1
+            continue
+        routes[kind] += 1
+        if item.selected:
+            selected.add(item.state)
+        pairs.setdefault((item.state, gold), (item, kind))
+    states = sorted({state for state, _ in pairs})
+    views = {state: _state_view(state, state in selected) for state in states}
+    report = {
+        "scope": "Reported for your labels only. RRF against convex fusion on the shortlist your hook would send "
+                 "to the reranker. Routing is not changed.",
+        "labels": {"rows": len(rows), "included": sum(routes.values()), "included_by_route": routes,
+                   "excluded": excluded, "duplicate_pairs_removed": sum(routes.values()) - len(pairs),
+                   "pairs": len(pairs), "states": len(states)},
+        "catalog": {"source": "user config" if "catalog" in context.settings else "Agentic Vault built-ins",
+                    "entries": len(context.records), "left_out_by_lint": context.aux.get("dropped", 0)},
+        "settings": {"fusion": policy.fusion, "fusion_alpha": policy.fusion_alpha, "rrf_k": policy.rrf_k,
+                     "hybrid_search": policy.hybrid_search},
+        "alphas": list(alphas),
+        "level": float(FUSION_LEVEL),
+        "level_per_alpha": round(float(level), 6),
+        "min_states_that_differ": _min_states(level),
+    }
+    doc_digests = _document_digests(context)
+    query_digests = {state: _query_digest(state) for state in states}
+    cached = _read_cached_vectors(doc_digests + list(query_digests.values())) if states else {}
+    # With nothing to compare, no vector is needed and nothing is planned.
+    missing_docs = ([name for name, digest in zip(context.records, doc_digests) if digest not in cached]
+                    if states else [])
+    missing_states = [state for state in states if query_digests[state] not in cached]
+    sent = {"document_requests": 0, "query_requests": 0}
+    error = None
+    documents = [cached.get(digest) for digest in doc_digests]
+    if live and (missing_docs or missing_states):
+        if not os.environ.get("BIZROUTER_API_KEY"):
+            error = "missing_api_key"
+        else:
+            fresh = []
+            try:
+                if missing_docs:
+                    # The hook's own document path: same inputs, same batching, same cache.
+                    requests = math.ceil(len(missing_docs) * 3 / 16) + 1
+                    counter = _CountingEmbedder(providers.Client(time.monotonic() + LIVE_CALL_SECONDS * requests))
+                    try:
+                        documents = catalog.document_vectors(counter, context.records, providers.DIMENSIONS,
+                                                             examples=context.examples)
+                    finally:
+                        sent["document_requests"] = counter.requests
+                    # Later runs, like later hook calls, read float32 vectors from the cache. Rank with those now.
+                    documents = [catalog._decode_vector(catalog._encode_vector(vector), providers.DIMENSIONS)
+                                 for vector in documents]
+                    missing_docs = []
+                for state in missing_states[:MAX_LIVE_QUERY_EMBEDDINGS]:
+                    client = providers.Client(time.monotonic() + LIVE_CALL_SECONDS)
+                    sent["query_requests"] += 1
+                    fresh.append((query_digests[state], client.embed([state], query=True)[0]))
+            except providers.ProviderError as failure:
+                error = failure.code
+            for digest, vector in fresh:
+                cached[digest] = vector
+            if fresh and not _store_query_vectors(fresh):
+                report["cache_warning"] = "Query vectors could not be cached, so a later run needs --live again."
+            missing_states = [state for state in states if query_digests[state] not in cached]
+    report["live_requests"] = sent
+    if missing_docs or missing_states:
+        report.update(completed=False, live_plan=_live_plan(context, missing_docs, missing_states, views))
+        if error:
+            report["error"] = error
+        report["next_step"] = ("Run again with --live to embed what is missing." if not live else
+                               "Run again with --live to continue." if not error else
+                               "Fix the error, then run again with --live.")
+        return report, 1
+    state_vectors = {state: cached[query_digests[state]] for state in states}
+    fusions = [("rrf", policy.fusion_alpha)] + [("convex", alpha) for alpha in alphas]
+    pools = {}
+    for (state, gold), (item, kind) in pairs.items():
+        for fusion in fusions:
+            key = (state, kind) + fusion
+            if key not in pools:
+                pools[key] = _rerank_pool(item, context, state_vectors[state], documents, *fusion)
+    by_state = {}
+    for pair in pairs:
+        by_state.setdefault(pair[0], []).append(pair)
+
+    def scores(fusion, alpha):
+        hit, rank = {}, {}
+        for pair, (_, kind) in pairs.items():
+            pool = pools[(pair[0], kind, fusion, alpha)]
+            hit[pair] = Fraction(int(pair[1] in pool))
+            rank[pair] = Fraction(1, pool.index(pair[1]) + 1) if pair[1] in pool else Fraction(0)
+        return hit, rank
+
+    results = []
+    if pairs:
+        rrf_hit, rrf_rank = scores("rrf", policy.fusion_alpha)
+        for alpha in alphas:
+            convex_hit, convex_rank = scores("convex", alpha)
+            results.append({
+                "alpha": alpha,
+                "gold_in_rerank_pool": _metric(by_state, rrf_hit, convex_hit, "sign", level),
+                "reciprocal_rank": _metric(by_state, rrf_rank, convex_rank, "sign_flip", level),
+            })
+    notes = [
+        "undecidable means these labels cannot tell the two fusions apart at this level. "
+        "It is not evidence that they are equal.",
+        "Choose alphas before looking at results. The level is divided by the number of alphas (Bonferroni). "
+        "The pool and rank results answer different questions and are not corrected against each other.",
+        "Labelled queries never leave this machine. Only the outbound states listed in a live plan are embedded.",
+    ]
+    if len(context.records) <= 25:
+        notes.append("The catalog has 25 or fewer entries, so every entry reaches the reranker and the pool "
+                     "result cannot differ. Only the order before reranking can.")
+    if routes["decision_first"]:
+        notes.append("decision_first inputs reach tool search only after the decision model answers needs_tool. "
+                     "They are compared as if it did.")
+    if not policy.hybrid_search:
+        notes.append("hybrid_search is off in your settings, so the hook ranks by dense similarity alone. "
+                     "This shows what each fusion would do if it were on.")
+    report.update(completed=True, results=results, notes=notes)
+    return report, 0
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--live", action="store_true",
-                      help="Send only the fixed public cases to BizRouter (up to 20 paid provider requests).")
+                      help="Send only the fixed public cases to BizRouter (up to 20 paid provider requests). "
+                           "With --compare-fusion, embed only the missing catalog entries and outbound states "
+                           "instead (paid, listed by a run without --live).")
     mode.add_argument("--telemetry", choices=("script", "route", "model", "quality_dial", "threshold_source"),
                       help="Summarize this machine's opt-in telemetry by one field. Sends nothing.")
+    parser.add_argument("--compare-fusion", metavar="LABELS.json",
+                        help='Compare RRF and convex fusion on your labelled queries ([{"query": ..., '
+                             '"gold": "tool.name"}, ...]) and your catalog. Sends nothing without --live.')
+    parser.add_argument("--alphas", type=_parse_alphas, metavar="A[,B,C]",
+                        help="Convex weights to compare with RRF, at most 3, chosen before looking at results. "
+                             "Default: the configured fusion_alpha.")
     args = parser.parse_args(argv)
+    if args.alphas is not None and not args.compare_fusion:
+        parser.error("--alphas requires --compare-fusion")
+    if args.compare_fusion and args.telemetry:
+        parser.error("--compare-fusion cannot be combined with --telemetry")
+    if args.compare_fusion:
+        try:
+            report, code = compare_fusion(args.compare_fusion, live=args.live, alphas=args.alphas)
+        except _FusionInputError as error:
+            report, code = {"completed": False, "error": str(error)}, 2
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return code
     if args.telemetry:
-        print(json.dumps(cache.telemetry_summary(args.telemetry), ensure_ascii=False, indent=2))
+        summary = cache.telemetry_summary(args.telemetry)
+        summary["escalation_rate_vs_rest"] = _escalation_vs_rest(summary)
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
     report = run_runtime(live=True) if args.live else run_evaluation()
     print(json.dumps(report, ensure_ascii=False, indent=2))
