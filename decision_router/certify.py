@@ -42,6 +42,11 @@ PROTOCOL_NOTE = ("The protocol block names the model given with --model, a diges
 PLANNED_NOTE = ("Each run is certified at effective_delta. When the number of runs or models was fixed before any "
                 "label was seen, all of their statements hold together with probability at least 1 - user_delta "
                 "(union bound). A further run, or a run timed by looking at the labels, is not covered.")
+MULTI_RISK_SCHEMA = "avdr.multi-risk-ltt/1"
+MULTI_RISK_NOTE = ("Joint FWER <= user_delta via union bound over the downward fixed-sequence test for "
+                   "accepted error rate (<= alpha at delta_error) and the upward fixed-sequence test for "
+                   "escalation rate (<= max_escalation at delta_escalation), using the exact integer test "
+                   "of decision_router/spec.py (Learn then Test, arXiv:2110.01052).")
 
 
 def _load_json(path: Path):
@@ -326,6 +331,91 @@ def _check(pairs_path: Path, certificate_path: Path, model=None) -> int:
     return 0 if verdict["holds"] else 1
 
 
+def certify_multi_risk(pairs, *, alpha: float, delta: float, max_escalation: float,
+                       grid=None, planned_runs: int = 1, protocol=None) -> dict:
+    """Certify a threshold meeting both accepted error <= alpha and escalation <= max_escalation.
+
+    Uses exact integer arithmetic from ``spec.counts_at`` and ``spec.step_passes``
+    without modifying locked ``decision_router/spec.py``. Splits the failure
+    probability equally between the downward fixed-sequence walk (accepted
+    error rate) and the upward fixed-sequence walk (escalation rate, which is
+    monotone in threshold), multiplied by ``planned_runs`` via union bound
+    (Learn then Test, arXiv:2110.01052).
+    """
+    if type(max_escalation) not in (int, float) or not 0.0 < max_escalation < 1.0:
+        raise ValueError("--max-escalation must be in (0, 1)")
+    if type(planned_runs) is not int or planned_runs < 1:
+        raise ValueError("--planned-runs must be an integer of at least 1")
+    max_esc_text = plain_decimal(max_escalation)
+    max_esc_rate = spec.read_rate(max_esc_text)
+    if max_esc_rate is None:
+        raise ValueError("--max-escalation must be a plain decimal in (0, 1)")
+    half_delta_text = planned_delta(delta, 2 * planned_runs)
+    half_delta_rate = spec.read_rate(half_delta_text)
+    half_delta = float(half_delta_text)
+
+    sequence = list(calibration.DEFAULT_CERTIFY_GRID if grid is None else grid)
+    base = calibration.certify_threshold(pairs, alpha=alpha, delta=half_delta, grid=sequence)
+    result = checked(base, pairs, sequence, protocol)
+
+    n = len(pairs)
+    esc_certified = []
+    esc_stopped = {"step": None, "verdict": GRID_EXHAUSTED}
+    for step in reversed(sequence):
+        accepted, _ = spec.counts_at(pairs, step)
+        escalated = n - accepted
+        if spec.step_passes(n, escalated, max_esc_rate, half_delta_rate):
+            esc_certified.append(step)
+        else:
+            esc_stopped = {"step": step, "samples": n, "escalated": escalated, "verdict": "fails"}
+            break
+    esc_set = set(esc_certified)
+
+    err_prefix = []
+    if result["certified"]:
+        for step in sequence:
+            err_prefix.append(step)
+            if step == result["threshold"]:
+                break
+    feasible = [step for step in err_prefix if step in esc_set]
+    certified_both = bool(feasible)
+
+    if certified_both:
+        chosen = feasible[-1]
+        accepted_c, _ = spec.counts_at(pairs, chosen)
+        escalated_c = n - accepted_c
+        esc_rate = round(escalated_c / n, 6) if n else None
+        esc_ub = round(calibration.binomial_upper_bound(escalated_c, n, half_delta), 6) if n else None
+    else:
+        escalated_c = None
+        esc_rate = None
+        esc_ub = None
+        if result["certified"]:
+            result["error_risk_certified_threshold"] = result["threshold"]
+            result.pop("certificate", None)
+            result.update(certified=False, threshold=None, accepted=0, errors=0, coverage=0.0,
+                          upper_bound=None, reason="escalation_bound_above_max")
+
+    result["multi_risk"] = {
+        "schema": MULTI_RISK_SCHEMA,
+        "max_escalation": float(max_escalation),
+        "user_delta": plain_decimal(delta),
+        "planned_runs": planned_runs,
+        "delta_error": half_delta_text,
+        "delta_escalation": half_delta_text,
+        "error_certified_count": len(err_prefix),
+        "escalation_certified_count": len(esc_certified),
+        "feasible_thresholds": feasible,
+        "certified_both": certified_both,
+        "escalated": escalated_c,
+        "escalation_rate": esc_rate,
+        "escalation_upper_bound": esc_ub,
+        "escalation_walk_stopped_at": esc_stopped,
+        "note": MULTI_RISK_NOTE,
+    }
+    return result
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -335,6 +425,9 @@ def main(argv=None) -> int:
                         help="Largest tolerated error rate among answers accepted without review (default 0.1).")
     parser.add_argument("--delta", type=float,
                         help="Chance that the statement fails for this sample (default 0.1, must be below 0.5).")
+    parser.add_argument("--max-escalation", type=float, metavar="RATE",
+                        help="Opt-in 2D Learn-then-Test bound: also certify that escalation rate P(score < threshold) "
+                             "is at most RATE, splitting delta equally between error and escalation walks.")
     parser.add_argument("--model", choices=(JEV, WIZ, GEMINI),
                         help="Write the result as a per-model threshold for this model and name it in the "
                              "certificate's protocol block. With --check: the model to compare that block with.")
@@ -352,21 +445,31 @@ def main(argv=None) -> int:
     try:
         if args.check is not None:
             if any(value is not None for value in
-                   (args.alpha, args.delta, args.planned_runs, args.top, args.bottom, args.step)):
+                   (args.alpha, args.delta, args.max_escalation, args.planned_runs, args.top, args.bottom, args.step)):
                 raise ValueError("--check takes only the rows file, the certificate and --model")
             return _check(Path(args.pairs), Path(args.check), args.model)
         pairs = _load_pairs(Path(args.pairs))
         grid = _grid(args.top, args.bottom, args.step)
         delta = 0.1 if args.delta is None else args.delta
+        alpha = 0.1 if args.alpha is None else args.alpha
         planned = None
-        if args.planned_runs is not None:
-            effective = planned_delta(delta, args.planned_runs)
-            planned = {"runs": args.planned_runs, "user_delta": plain_decimal(delta),
-                       "effective_delta": effective, "note": PLANNED_NOTE}
-            delta = float(effective)
-        result = calibration.certify_threshold(
-            pairs, alpha=0.1 if args.alpha is None else args.alpha, delta=delta, grid=grid)
-        result = checked(result, pairs, grid, protocol_for(args.model))
+        if args.max_escalation is not None:
+            runs = 1 if args.planned_runs is None else args.planned_runs
+            result = certify_multi_risk(
+                pairs, alpha=alpha, delta=delta, max_escalation=args.max_escalation,
+                grid=grid, planned_runs=runs, protocol=protocol_for(args.model))
+            if args.planned_runs is not None:
+                planned = {"runs": runs, "user_delta": plain_decimal(delta),
+                           "effective_delta": result["multi_risk"]["delta_error"], "note": PLANNED_NOTE}
+        else:
+            if args.planned_runs is not None:
+                effective = planned_delta(delta, args.planned_runs)
+                planned = {"runs": args.planned_runs, "user_delta": plain_decimal(delta),
+                           "effective_delta": effective, "note": PLANNED_NOTE}
+                delta = float(effective)
+            result = calibration.certify_threshold(
+                pairs, alpha=alpha, delta=delta, grid=grid)
+            result = checked(result, pairs, grid, protocol_for(args.model))
         if planned is not None:
             result["planned_runs"] = planned
     except (OSError, ValueError, RecursionError) as error:

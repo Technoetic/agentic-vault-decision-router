@@ -8,8 +8,8 @@ import sqlite3
 import time
 
 from .host import state_db_path
-from .providers import (ERRORS, STAGES, TRANSIENT_CODES, ProviderError, _answer as validate_answer,
-                        estimate_cost)
+from .providers import (EMBED, ERRORS, GEMINI, JEV, RERANK, STAGES, TRANSIENT_CODES, WIZ,
+                        ProviderError, _answer as validate_answer, estimate_cost)
 
 
 MAX_CACHE_ENTRIES = 512
@@ -383,6 +383,15 @@ def stage_summary(events: list) -> dict:
 
 DAILY_USAGE_DB = "daily_usage.sqlite3"
 DAILY_USAGE_RETENTION_DAYS = 40
+DAILY_COST_SAMPLE_LIMIT = 200
+BUCKETS = ("cheap", "escalation", "retrieval")
+MODEL_BUCKETS = {
+    JEV: "cheap",
+    WIZ: "cheap",
+    GEMINI: "escalation",
+    EMBED: "retrieval",
+    RERANK: "retrieval",
+}
 
 
 def _utc_day(ts: float) -> str:
@@ -408,8 +417,28 @@ def _open_usage_db():
     return db
 
 
+def _ensure_bucket_table(db) -> None:
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS daily_usage_buckets ("
+        "day TEXT NOT NULL, bucket TEXT NOT NULL, calls INTEGER NOT NULL,"
+        " priced INTEGER NOT NULL, cost_usd REAL NOT NULL, PRIMARY KEY (day, bucket))"
+    )
+
+
+def _ensure_pacing_tables(db) -> None:
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS daily_cost_samples ("
+        "id INTEGER PRIMARY KEY, day TEXT NOT NULL,"
+        " bucket TEXT NOT NULL, cost_usd REAL NOT NULL)"
+    )
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS daily_pacing ("
+        "day TEXT PRIMARY KEY, mu REAL NOT NULL, updates INTEGER NOT NULL)"
+    )
+
+
 class DailyCap:
-    """Opt-in local limit on external calls, and on estimated USD, per UTC day.
+    """Opt-in local limit on external calls, estimated USD, per-bucket caps, and budget pacing per UTC day.
 
     `reserve` runs before every send. It counts the attempt first, so a call
     that later fails, times out or is cancelled is still counted. When a limit
@@ -421,13 +450,23 @@ class DailyCap:
     closed). If a validated reply's cost cannot be written, nothing more is sent
     in this submission, but that cost is missing from the day's total, so later
     submissions can go over the cost limit by that much.
+
+    Optional ``bucket_caps`` applies separate daily call caps to the ``cheap``,
+    ``escalation`` and ``retrieval`` buckets (BioQ 3-bucket quota pattern).
+    Optional ``pacing`` applies online Dual Mirror Descent budget pacing
+    (arXiv:2011.10124) and a quantile tail-cost guard (arXiv:2611.05835) to
+    lower the escalation threshold smoothly when daily spend runs ahead of the
+    UTC-day pace.
     """
 
-    def __init__(self, call_cap: int | None, cost_cap: float | None, prices: dict | None, *, clock=time.time):
+    def __init__(self, call_cap: int | None, cost_cap: float | None, prices: dict | None, *,
+                 clock=time.time, bucket_caps: dict | None = None, pacing: dict | None = None):
         self.call_cap = call_cap
         self.cost_cap = cost_cap
         self.prices = dict(prices or {})
         self.clock = clock
+        self.bucket_caps = {k: v for k, v in (bucket_caps or {}).items() if k in BUCKETS and v is not None}
+        self.pacing = dict(pacing) if pacing else None
         self.sent = 0
         self.blocked: dict | None = None
         self._day: str | None = None
@@ -441,24 +480,49 @@ class DailyCap:
             raise ProviderError("local_cap", "before_send")
         now = self.clock()
         day = _utc_day(now)
+        cutoff = _utc_day(now - DAILY_USAGE_RETENTION_DAYS * 86400)
+        bucket = MODEL_BUCKETS.get(model, "cheap")
         info = None
         try:
             with closing(_open_usage_db()) as db, db:
                 db.execute("BEGIN IMMEDIATE")
-                db.execute("DELETE FROM daily_usage WHERE day < ?",
-                           (_utc_day(now - DAILY_USAGE_RETENTION_DAYS * 86400),))
+                db.execute("DELETE FROM daily_usage WHERE day < ?", (cutoff,))
+                if self.bucket_caps:
+                    _ensure_bucket_table(db)
+                    db.execute("DELETE FROM daily_usage_buckets WHERE day < ?", (cutoff,))
+                if self.pacing is not None:
+                    _ensure_pacing_tables(db)
+                    db.execute("DELETE FROM daily_cost_samples WHERE day < ?", (cutoff,))
+                    db.execute("DELETE FROM daily_pacing WHERE day < ?", (cutoff,))
                 row = db.execute("SELECT calls, priced, cost_usd FROM daily_usage WHERE day=?", (day,)).fetchone()
                 calls, priced, cost = row if row else (0, 0, 0.0)
                 if (type(calls) is not int or type(priced) is not int or type(cost) not in (int, float)
                         or not math.isfinite(cost) or calls < 0 or priced < 0 or cost < 0):
                     raise ValueError("invalid daily usage row")
+                b_cap = self.bucket_caps.get(bucket)
+                b_calls = 0
+                if self.bucket_caps:
+                    b_row = db.execute(
+                        "SELECT calls FROM daily_usage_buckets WHERE day=? AND bucket=?", (day, bucket)
+                    ).fetchone()
+                    b_calls = b_row[0] if b_row else 0
+                    if type(b_calls) is not int or b_calls < 0:
+                        raise ValueError("invalid daily bucket row")
                 if ((self.call_cap is not None and calls >= self.call_cap)
                         or (self.cost_cap is not None and cost >= self.cost_cap)):
                     info = {"reason": "reached", "calls": calls, "priced": priced, "cost_usd": float(cost)}
+                elif b_cap is not None and b_calls >= b_cap:
+                    info = {"reason": "bucket_reached", "bucket": bucket, "bucket_calls": b_calls,
+                            "bucket_cap": b_cap, "calls": calls, "priced": priced, "cost_usd": float(cost)}
                 else:
                     db.execute("INSERT OR IGNORE INTO daily_usage(day, calls, priced, cost_usd)"
                                " VALUES (?, 0, 0, 0.0)", (day,))
                     db.execute("UPDATE daily_usage SET calls = calls + 1 WHERE day = ?", (day,))
+                    if self.bucket_caps:
+                        db.execute("INSERT OR IGNORE INTO daily_usage_buckets(day, bucket, calls, priced, cost_usd)"
+                                   " VALUES (?, ?, 0, 0, 0.0)", (day, bucket))
+                        db.execute("UPDATE daily_usage_buckets SET calls = calls + 1 WHERE day = ? AND bucket = ?",
+                                   (day, bucket))
         except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError):
             info = {"reason": "state_unavailable"}
         if info is not None:
@@ -471,6 +535,7 @@ class DailyCap:
         cost = estimate_cost(model, usage, self.prices)
         if cost is None or self._day is None:
             return
+        bucket = MODEL_BUCKETS.get(model, "cheap")
         try:
             with closing(_open_usage_db()) as db, db:
                 db.execute("BEGIN IMMEDIATE")
@@ -478,12 +543,95 @@ class DailyCap:
                            " VALUES (?, 0, 0, 0.0)", (self._day,))
                 db.execute("UPDATE daily_usage SET priced = priced + 1, cost_usd = cost_usd + ? WHERE day = ?",
                            (cost, self._day))
+                if self.bucket_caps:
+                    _ensure_bucket_table(db)
+                    db.execute("INSERT OR IGNORE INTO daily_usage_buckets(day, bucket, calls, priced, cost_usd)"
+                               " VALUES (?, ?, 0, 0, 0.0)", (self._day, bucket))
+                    db.execute("UPDATE daily_usage_buckets SET priced = priced + 1, cost_usd = cost_usd + ?"
+                               " WHERE day = ? AND bucket = ?", (cost, self._day, bucket))
+                if self.pacing is not None:
+                    _ensure_pacing_tables(db)
+                    db.execute("INSERT INTO daily_cost_samples(day, bucket, cost_usd) VALUES (?, ?, ?)",
+                               (self._day, bucket, float(cost)))
+                    db.execute(
+                        "DELETE FROM daily_cost_samples WHERE day = ? AND bucket = ? AND id NOT IN ("
+                        "SELECT id FROM daily_cost_samples WHERE day = ? AND bucket = ?"
+                        " ORDER BY id DESC LIMIT ?)",
+                        (self._day, bucket, self._day, bucket, DAILY_COST_SAMPLE_LIMIT),
+                    )
         except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError):
             # The reply stays valid, but the day's total now lacks its cost: stop
             # sending for the rest of this submission instead of spending on an
             # under-count. The next reserve refuses with the state_unavailable notice.
             if self.blocked is None:
                 self.blocked = {"reason": "state_unavailable"}
+
+    def pacing_adjustment(self, base_threshold: float) -> dict:
+        """Compute Dual Mirror Descent threshold drop and tail-cost guard for today's UTC budget.
+
+        When overspending relative to the elapsed UTC day fraction, the dual
+        multiplier ``mu`` increases toward 1.0 and lowers the effective
+        escalation threshold (reducing strong-model calls). When under-pacing,
+        ``mu`` relaxes toward 0.0 and leaves ``base_threshold`` unchanged.
+        """
+        if self.pacing is None or (self.cost_cap is None and self.call_cap is None):
+            return {"active": False, "effective_threshold": float(base_threshold), "drop": 0.0,
+                    "mu": 0.0, "tail_cost_guard": False, "tail_cost_q": None, "remaining_usd": None}
+        now = self.clock()
+        day = _utc_day(now)
+        day_fraction = max(1.0 / 1440.0, (now % 86400.0) / 86400.0)
+        step_size = float(self.pacing.get("step_size", 0.25))
+        max_drop = float(self.pacing.get("max_threshold_drop", 0.15))
+        tail_quantile = float(self.pacing.get("tail_quantile", 0.9))
+        use_tail_guard = bool(self.pacing.get("tail_cost_guard", True))
+        try:
+            with closing(_open_usage_db()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                _ensure_pacing_tables(db)
+                row = db.execute("SELECT calls, cost_usd FROM daily_usage WHERE day=?", (day,)).fetchone()
+                calls, cost_usd = (row[0], float(row[1])) if row else (0, 0.0)
+                if type(calls) is not int or calls < 0 or not math.isfinite(cost_usd) or cost_usd < 0.0:
+                    raise ValueError("invalid daily usage row")
+                p_row = db.execute("SELECT mu, updates FROM daily_pacing WHERE day=?", (day,)).fetchone()
+                prev_mu, updates = (float(p_row[0]), int(p_row[1])) if p_row else (0.0, 0)
+                if not math.isfinite(prev_mu) or not 0.0 <= prev_mu <= 1.0:
+                    prev_mu = 0.0
+                spend_fraction = (cost_usd / self.cost_cap) if self.cost_cap is not None else (calls / self.call_cap)
+                # Projected Dual Mirror Descent update onto [0, 1] (arXiv:2011.10124).
+                mu_next = max(0.0, min(1.0, prev_mu + step_size * (spend_fraction - day_fraction)))
+                db.execute("INSERT OR REPLACE INTO daily_pacing(day, mu, updates) VALUES (?, ?, ?)",
+                           (day, mu_next, updates + 1))
+                esc_costs = [float(r[0]) for r in db.execute(
+                    "SELECT cost_usd FROM daily_cost_samples WHERE day=? AND bucket='escalation'",
+                    (day,),
+                ).fetchall() if type(r[0]) in (int, float) and math.isfinite(r[0]) and r[0] >= 0.0]
+        except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError):
+            return {"active": False, "effective_threshold": float(base_threshold), "drop": 0.0,
+                    "mu": 0.0, "tail_cost_guard": False, "tail_cost_q": None, "remaining_usd": None}
+
+        floor = min(float(base_threshold), 0.5 if base_threshold > 0.5 else 0.01)
+        eff = round(max(floor, float(base_threshold) - mu_next * max_drop), 6)
+        drop = round(max(0.0, float(base_threshold) - eff), 6)
+        tail_guard = False
+        tail_q = None
+        remaining_usd = None
+        if self.cost_cap is not None:
+            remaining_usd = max(0.0, self.cost_cap - cost_usd)
+            if use_tail_guard and len(esc_costs) >= 3:
+                q_pct = max(50, min(99, round(tail_quantile * 100)))
+                tail_q = _nearest_rank(sorted(esc_costs), q_pct)
+                tail_guard = remaining_usd < tail_q
+        return {
+            "active": True,
+            "effective_threshold": eff,
+            "drop": drop,
+            "mu": round(mu_next, 6),
+            "spend_fraction": round(spend_fraction, 6),
+            "day_fraction": round(day_fraction, 6),
+            "tail_cost_guard": tail_guard,
+            "tail_cost_q": round(tail_q, 9) if tail_q is not None else None,
+            "remaining_usd": round(remaining_usd, 9) if remaining_usd is not None else None,
+        }
 
     def notice(self, require_model_attempt: bool) -> str:
         """Fixed wording with counts only: what the cap stopped and what this submission already sent."""
@@ -496,6 +644,10 @@ class DailyCap:
                 if unknown > 0:
                     parts.append(f"{unknown} without a cost estimate")
             head = "Local daily cap reached (" + ", ".join(parts) + ") until 00:00 UTC"
+        elif info["reason"] == "bucket_reached":
+            b_calls = info["bucket_calls"]
+            head = (f"Local daily cap reached ({info['bucket']} bucket: "
+                    f"{b_calls} call{'' if b_calls == 1 else 's'}) until 00:00 UTC")
         else:
             head = "Local daily cap could not be checked (state unavailable)"
         if self.sent == 0:

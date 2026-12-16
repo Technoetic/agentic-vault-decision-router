@@ -1557,6 +1557,36 @@ def compare_fusion(labels_path, *, live: bool = False, alphas=None) -> tuple:
     return report, 0
 
 
+def evaluate_hubness(*, k: int = 5) -> tuple[dict, int]:
+    """Measure catalog embedding hubness from locally cached vectors only. Sends nothing."""
+    try:
+        context = _routing_context(catalog.config())
+    except (ValueError, OSError, RecursionError, OverflowError):
+        return {"schema": catalog.HUBNESS_SCHEMA, "analyzed": False,
+                "error": "local settings are invalid"}, 2
+    names = list(context.records.keys())
+    digests = _document_digests(context)
+    cached = _read_cached_vectors(digests)
+    present_names = [name for name, d in zip(names, digests) if d in cached]
+    present_vecs = [cached[d] for d in digests if d in cached]
+    missing = len(names) - len(present_names)
+    if len(present_vecs) < 3:
+        return {
+            "schema": catalog.HUBNESS_SCHEMA,
+            "analyzed": False,
+            "reason": "too_few_cached_vectors",
+            "catalog_entries": len(names),
+            "cached_vectors": len(present_vecs),
+            "missing_vectors": missing,
+        }, 0
+    diag = catalog.hubness_diagnostics(present_names, present_vecs, k=k)
+    diag["catalog_entries"] = len(names)
+    diag["cached_vectors"] = len(present_vecs)
+    diag["missing_vectors"] = missing
+    diag["hubness_norm_configured"] = context.policy.hubness_norm
+    return diag, 0
+
+
 def _print_json(value) -> None:
     # ASCII-only JSON. The report can hold Hangul (perturbation texts, catalog
     # names), and print() stops with UnicodeEncodeError on a console whose code
@@ -1579,6 +1609,9 @@ def main(argv=None) -> int:
     mode.add_argument("--monitor", metavar="ROWS.json",
                       help="Anytime-valid confidence sequences for labelled error and escalation "
                            "rows (JSON list or JSON lines). Sends nothing.")
+    mode.add_argument("--hubness", action="store_true",
+                      help="Report k-occurrence hubness diagnostics over locally cached catalog "
+                           "vectors (CSLS / QB-Norm diagnostic). Sends nothing.")
     parser.add_argument("--compare-fusion", metavar="LABELS.json",
                         help='Compare RRF and convex fusion on your labelled queries ([{"query": ..., '
                              '"gold": "tool.name"}, ...]) and your catalog. Sends nothing without --live.')
@@ -1587,23 +1620,34 @@ def main(argv=None) -> int:
                              "Default: the configured fusion_alpha.")
     parser.add_argument("--clip-weight", type=float,
                         help="With --ope: cap importance weights at this value.")
+    parser.add_argument("--switch-tau", type=float,
+                        help="With --ope: SWITCH-DR importance-weight cutoff (default: 10.0).")
     parser.add_argument("--alpha", type=float, default=0.05,
-                        help="With --monitor: total alpha split between the two sequences "
+                        help="With --monitor or --ope: confidence-sequence error level "
                              "(default: %(default)s).")
+    parser.add_argument("--e-gamma", type=float,
+                        help="With --monitor: E-detector false-alarm parameter gamma "
+                             "(ARL >= 1/gamma, default: 0.01).")
     parser.add_argument("--error-target", type=float,
                         help="With --monitor: alert when the error-rate lower bound exceeds this.")
     parser.add_argument("--escalation-target", type=float,
                         help="With --monitor: alert when the escalation-rate lower bound exceeds this.")
     args = parser.parse_args(argv)
-    if args.clip_weight is not None and not args.ope:
-        parser.error("--clip-weight requires --ope")
-    if not args.monitor and (args.alpha != 0.05 or args.error_target is not None
-                             or args.escalation_target is not None):
-        parser.error("--alpha and target options require --monitor")
+    if (args.clip_weight is not None or args.switch_tau is not None) and not args.ope:
+        parser.error("--clip-weight and --switch-tau require --ope")
+    if not args.monitor and (args.error_target is not None or args.escalation_target is not None
+                             or args.e_gamma is not None):
+        parser.error("--e-gamma and target options require --monitor")
+    if args.alpha != 0.05 and not (args.monitor or args.ope):
+        parser.error("--alpha requires --monitor or --ope")
     if args.alphas is not None and not args.compare_fusion:
         parser.error("--alphas requires --compare-fusion")
-    if args.compare_fusion and (args.telemetry or args.ope or args.monitor):
-        parser.error("--compare-fusion cannot be combined with --telemetry, --ope or --monitor")
+    if args.compare_fusion and (args.telemetry or args.ope or args.monitor or args.hubness):
+        parser.error("--compare-fusion cannot be combined with --telemetry, --ope, --monitor or --hubness")
+    if args.hubness:
+        report, code = evaluate_hubness()
+        _print_json(report)
+        return code
     if args.compare_fusion:
         try:
             report, code = compare_fusion(args.compare_fusion, live=args.live, alphas=args.alphas)
@@ -1612,19 +1656,21 @@ def main(argv=None) -> int:
         _print_json(report)
         return code
     if args.telemetry:
+        events = cache.read_telemetry_events()
         summary = cache.telemetry_summary(args.telemetry)
         summary["escalation_rate_vs_rest"] = _escalation_vs_rest(summary)
-        summary["confidence_sequences"] = _telemetry_confidence_sequences(
-            cache.read_telemetry_events())
+        summary["confidence_sequences"] = _telemetry_confidence_sequences(events)
+        summary["feature_drift"] = monitor.feature_drift_summary(events)
         _print_json(summary)
         return 0
     if args.ope or args.monitor:
         try:
             rows = _load_local_rows(args.ope or args.monitor)
-            report = (shadow.off_policy_evaluation(rows, clip_weight=args.clip_weight)
-                      if args.ope else monitor.summarize_rates(
-                          rows, alpha=args.alpha, error_target=args.error_target,
-                          escalation_target=args.escalation_target))
+            report = (shadow.off_policy_evaluation(
+                rows, clip_weight=args.clip_weight, switch_tau=args.switch_tau, alpha=args.alpha)
+                if args.ope else monitor.summarize_rates(
+                    rows, alpha=args.alpha, error_target=args.error_target,
+                    escalation_target=args.escalation_target, e_gamma=args.e_gamma))
         except (ValueError, RecursionError) as error:
             _print_json({"completed": False, "error": str(error) or type(error).__name__})
             return 2

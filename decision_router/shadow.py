@@ -32,6 +32,8 @@ from .providers import JEV
 SCHEMA = "avdr.shadow/1"
 MAX_SHADOW_BYTES = 256 * 1024
 MAX_OPE_ROWS = 20000
+DEFAULT_SWITCH_TAU = 10.0
+DEFAULT_OPE_ALPHA = 0.05
 ACTIONS = ("accept", "escalate")
 _OVERRIDES = frozenset({"cost_budget", "daily_cap"})
 _EVENT_ID = re.compile(r"^[0-9a-f]{32}$")
@@ -316,18 +318,332 @@ def _cross_fitted_mu(rows: list[dict]) -> tuple[list[float], list[float]]:
     return mu_candidate, mu_logging
 
 
-def off_policy_evaluation(rows, *, clip_weight: float | None = None) -> dict:
+def _online_predictable_mu(rows: list[dict], prior_mean: float) -> tuple[list[float], list[float]]:
+    """Causal online binned reward model using strictly past rows 0..t-1.
+
+    Used by the off-policy confidence sequence so each step's doubly-robust
+    reward model is predictable with respect to past observations (Waudby-Smith
+    et al., arXiv:2210.10768), preserving martingale validity.
+    """
+    mu_candidate = []
+    mu_logging = []
+    action_totals = {False: [0.0, 0], True: [0.0, 0]}
+    bin_totals: dict[tuple[int, bool], list] = {}
+    overall_sum = 0.0
+    overall_n = 0
+
+    def predict(strength, action):
+        overall = overall_sum / overall_n if overall_n else prior_mean
+        total, count = action_totals[action]
+        action_mean = (total + 2.0 * overall) / (count + 2.0)
+        bin_total, bin_count = bin_totals.get((_strength_bin(strength), action), [0.0, 0])
+        return (bin_total + 5.0 * action_mean) / (bin_count + 5.0)
+
+    for row in rows:
+        mu_candidate.append(predict(row["strength"], row["candidate_action"]))
+        mu_logging.append(predict(row["strength"], row["logging_action"]))
+        action = row["logging_action"]
+        reward = row["reward"]
+        action_totals[action][0] += reward
+        action_totals[action][1] += 1
+        key = (_strength_bin(row["strength"]), action)
+        entry = bin_totals.get(key)
+        if entry is None:
+            bin_totals[key] = [reward, 1]
+        else:
+            entry[0] += reward
+            entry[1] += 1
+        overall_sum += reward
+        overall_n += 1
+    return mu_candidate, mu_logging
+
+
+def psis_diagnostics(weights: list[float]) -> dict:
+    """Pareto Smoothed Importance Sampling (PSIS) tail shape diagnostic k-hat.
+
+    Implements the Zhang & Stephens (2009) empirical Bayes Generalized Pareto
+    fit on the upper tail of positive importance weights and Pareto tail
+    smoothing following Vehtari et al. (JMLR 2024, arXiv:1507.02646), in pure
+    standard-library Python. Returns ``k_hat``, ``reliability`` ("good" for
+    k_hat < 0.5, "ok" for < 0.7, "unreliable" for >= 0.7, or
+    "insufficient_tail"), and optional ``smoothed_weights``.
+    """
+    indexed_pos = []
+    for idx, w in enumerate(weights):
+        if type(w) not in (int, float) or not math.isfinite(w) or w < 0.0:
+            raise ValueError("weights must be non-negative finite numbers")
+        if w > 0.0:
+            indexed_pos.append((idx, float(w)))
+    s = len(indexed_pos)
+    if s == 0:
+        return {"k_hat": None, "tail_size": 0, "reliability": "insufficient_tail",
+                "reason": "no_positive_weights", "smoothed_weights": None}
+    indexed_pos.sort(key=lambda pair: pair[1])
+    pos_vals = [w for _, w in indexed_pos]
+    if pos_vals[-1] - pos_vals[0] <= 1e-12:
+        return {"k_hat": 0.0, "tail_size": 0, "reliability": "good",
+                "reason": "constant_weights", "smoothed_weights": [float(w) for w in weights]}
+    m_tail = min(s // 5, math.ceil(3.0 * math.sqrt(s)))
+    if s < 10 or m_tail < 5:
+        return {"k_hat": None, "tail_size": m_tail, "reliability": "insufficient_tail",
+                "reason": "too_few_positive_weights", "smoothed_weights": None}
+    cutoff = pos_vals[s - m_tail - 1] if s > m_tail else pos_vals[0]
+    tail_pairs = indexed_pos[s - m_tail:]
+    excesses = [w - cutoff for _, w in tail_pairs]
+    z_max = excesses[-1]
+    if z_max <= 1e-12:
+        return {"k_hat": 0.0, "tail_size": m_tail, "reliability": "good",
+                "reason": "flat_upper_tail", "smoothed_weights": [float(w) for w in weights]}
+    # Zhang & Stephens (2009) grid for theta = -k / sigma.
+    q_idx = max(0, min(m_tail - 1, int(m_tail / 4.0 + 0.5) - 1))
+    q25 = excesses[q_idx]
+    if q25 <= 1e-12:
+        positives = [z for z in excesses if z > 1e-12]
+        q25 = positives[0] if positives else z_max
+    grid_m = 20 + int(math.sqrt(m_tail))
+    thetas = []
+    log_liks = []
+    for j in range(1, grid_m + 1):
+        theta = (1.0 / z_max) + (1.0 - math.sqrt(grid_m / (j - 0.5))) / (3.0 * q25)
+        if 1.0 - theta * z_max <= 1e-12:
+            continue
+        k_val = math.fsum(math.log1p(-theta * z) for z in excesses) / m_tail
+        if abs(theta) <= 1e-12 or abs(k_val) <= 1e-12:
+            sigma = math.fsum(excesses) / m_tail
+            k_eff = 0.0
+        else:
+            sigma = -k_val / theta
+            k_eff = k_val
+        if sigma <= 1e-15 or not math.isfinite(sigma):
+            continue
+        ll = -m_tail * (math.log(sigma) + k_eff + 1.0)
+        if math.isfinite(ll):
+            thetas.append(theta)
+            log_liks.append(ll)
+    if not thetas:
+        return {"k_hat": None, "tail_size": m_tail, "reliability": "insufficient_tail",
+                "reason": "gpd_fit_failed", "smoothed_weights": None}
+    max_ll = max(log_liks)
+    post_raw = [math.exp(max(-700.0, ll - max_ll)) for ll in log_liks]
+    post_sum = math.fsum(post_raw)
+    theta_hat = math.fsum(w * t for w, t in zip(post_raw, thetas)) / post_sum
+    if 1.0 - theta_hat * z_max <= 1e-12:
+        theta_hat = (1.0 - 1e-9) / z_max
+    k_raw = math.fsum(math.log1p(-theta_hat * z) for z in excesses) / m_tail
+    sigma_hat = (-k_raw / theta_hat) if abs(theta_hat) > 1e-12 else (math.fsum(excesses) / m_tail)
+    # Weakly informative shrinkage toward 0.5 for small tail sizes (Vehtari et al. 2024).
+    k_hat = (m_tail * k_raw + 10.0 * 0.5) / (m_tail + 10.0)
+    smoothed = [float(w) for w in weights]
+    max_raw = pos_vals[-1]
+    for rank, (orig_idx, _) in enumerate(tail_pairs, start=1):
+        p = (rank - 0.5) / m_tail
+        if abs(k_hat) < 1e-8:
+            q_val = cutoff - sigma_hat * math.log1p(-p)
+        else:
+            q_val = cutoff + (sigma_hat / k_hat) * (math.pow(1.0 - p, -k_hat) - 1.0)
+        if not math.isfinite(q_val) or q_val < cutoff:
+            q_val = max_raw
+        smoothed[orig_idx] = min(max_raw, q_val)
+    if k_hat < 0.5:
+        reliability = "good"
+    elif k_hat < 0.7:
+        reliability = "ok"
+    else:
+        reliability = "unreliable"
+    return {
+        "k_hat": round(k_hat, 6),
+        "k_raw": round(k_raw, 6),
+        "tail_size": m_tail,
+        "reliability": reliability,
+        "reason": "fitted",
+        "smoothed_weights": smoothed,
+    }
+
+
+def switch_dr_estimate(rows: list[dict], weights: list[float],
+                       mu_candidate: list[float], mu_logging: list[float],
+                       *, tau: float = DEFAULT_SWITCH_TAU) -> dict:
+    """SWITCH-DR estimator (Wang, Agarwal & Dudik, ICML 2017, arXiv:1612.01205).
+
+    Uses doubly robust correction when ``w_i <= tau`` and falls back to the
+    direct reward model ``mu_candidate`` when ``w_i > tau`` to control weight
+    variance.
+    """
+    if not _valid_number(tau, 0.0, 1e6, inclusive_low=False):
+        raise ValueError("switch_tau must be a positive finite number")
+    tau = float(tau)
+    per_row = []
+    switched = 0
+    for row, weight, mu_c, mu_l in zip(rows, weights, mu_candidate, mu_logging):
+        if weight > tau:
+            switched += 1
+            per_row.append(mu_c)
+        else:
+            per_row.append(mu_c + weight * (row["reward"] - mu_l))
+    estimate = math.fsum(per_row) / len(per_row) if per_row else None
+    return {
+        "estimate": round(estimate, 8) if estimate is not None else None,
+        "tau": tau,
+        "switched_rows": switched,
+        "per_row": per_row,
+    }
+
+
+def off_policy_confidence_sequence(rows: list[dict], weights: list[float], *,
+                                   clip_weight: float | None = None,
+                                   switch_tau: float = DEFAULT_SWITCH_TAU,
+                                   alpha: float = DEFAULT_OPE_ALPHA,
+                                   reward_bounds: tuple[float, float] | None = None) -> dict:
+    """Anytime-valid confidence sequence on policy value gain V(cand) - V(log).
+
+    Uses a strictly predictable (causal online) binned reward model when no
+    external ``mu_candidate``/``mu_logging`` are supplied, bounds each per-row
+    SWITCH-DR difference into [0, 1] using fixed a-priori reward and weight
+    bounds, and applies ``monitor.BettingConfidenceSequence``
+    (arXiv:2102.09540, arXiv:2210.10768, VowpalWabbit/estimators pattern).
+    """
+    from . import monitor
+
+    alpha = monitor._validate_alpha(alpha)
+    if not _valid_number(switch_tau, 0.0, 1e6, inclusive_low=False):
+        raise ValueError("switch_tau must be a positive finite number")
+    if clip_weight is not None and not _valid_number(clip_weight, 0.0, 1e6, inclusive_low=False):
+        raise ValueError("clip_weight must be a positive finite number")
+    if reward_bounds is not None:
+        if (not isinstance(reward_bounds, (list, tuple)) or len(reward_bounds) != 2
+                or not _valid_number(reward_bounds[0], -10.0, 10.0)
+                or not _valid_number(reward_bounds[1], -10.0, 10.0)
+                or float(reward_bounds[0]) >= float(reward_bounds[1])):
+            raise ValueError("reward_bounds must be [low, high] within [-10, 10] with low < high")
+        r_lo, r_hi = float(reward_bounds[0]), float(reward_bounds[1])
+        if any(not (r_lo <= row["reward"] <= r_hi) for row in rows):
+            raise ValueError("row reward outside reward_bounds")
+        bounds_source = "supplied"
+    else:
+        all_unit = all(
+            0.0 <= row["reward"] <= 1.0
+            and (row["mu_candidate"] is None or 0.0 <= row["mu_candidate"] <= 1.0)
+            and (row["mu_logging"] is None or 0.0 <= row["mu_logging"] <= 1.0)
+            for row in rows
+        )
+        if all_unit:
+            r_lo, r_hi = 0.0, 1.0
+            bounds_source = "default_unit"
+        else:
+            r_lo, r_hi = -10.0, 10.0
+            bounds_source = "validator_envelope"
+    span = r_hi - r_lo
+    w_cap = float(switch_tau) if clip_weight is None else min(float(switch_tau), float(clip_weight))
+    supplied_mu = all(row["mu_candidate"] is not None for row in rows)
+    if supplied_mu:
+        mu_c = [max(r_lo, min(r_hi, row["mu_candidate"])) for row in rows]
+        mu_l = [max(r_lo, min(r_hi, row["mu_logging"])) for row in rows]
+        bound = (1.0 + w_cap) * span
+        mu_source = "supplied"
+    else:
+        prior_mean = 0.5 * (r_lo + r_hi)
+        mu_c, mu_l = _online_predictable_mu(rows, prior_mean)
+        mu_c = [max(r_lo, min(r_hi, v)) for v in mu_c]
+        mu_l = [max(r_lo, min(r_hi, v)) for v in mu_l]
+        bound = max(1.0, w_cap - 1.0) * span
+        mu_source = "online_predictable_strength_bin_action"
+
+    switched = 0
+    cf_switch_risk = 0
+    diffs = []
+    cs = monitor.BettingConfidenceSequence(alpha)
+    for row, weight, mc, ml in zip(rows, weights, mu_c, mu_l):
+        if row["logging_action"] != row["candidate_action"]:
+            prop = row["propensity"]
+            if prop is not None and (1.0 - prop) * float(switch_tau) < 1.0 - 1e-12:
+                cf_switch_risk += 1
+        if weight > switch_tau:
+            switched += 1
+            val = mc
+        else:
+            val = mc + weight * (row["reward"] - ml)
+        diff = val - row["reward"]
+        diffs.append(diff)
+        unit = max(0.0, min(1.0, (diff + bound) / (2.0 * bound)))
+        cs.update(unit)
+    u_lo, u_hi = cs.interval()
+    lower = 2.0 * bound * u_lo - bound
+    upper = 2.0 * bound * u_hi - bound
+    mean = math.fsum(diffs) / len(diffs) if diffs else None
+    return {
+        "schema": "avdr.ope-cs/1",
+        "alpha": alpha,
+        "n": len(diffs),
+        "mean_gain": round(mean, 8) if mean is not None else None,
+        "lower": round(lower, 8),
+        "upper": round(upper, 8),
+        "width": round(upper - lower, 8),
+        "bound_half_width": round(bound, 6),
+        "reward_bounds": [r_lo, r_hi],
+        "reward_bounds_source": bounds_source,
+        "reward_model": mu_source,
+        "switched_rows": switched,
+        "counterfactual_switched_risk_rows": cf_switch_risk,
+    }
+
+
+def covariate_balance(rows: list[dict]) -> dict:
+    """Compare covariate balance and support shortfall across strength bins.
+
+    Follows AstroQ's ``POST /controls/sample`` balance and shortfall reporting:
+    checks whether each strength bin where candidate and logging policies
+    disagree also has matched observations to support counterfactual estimation.
+    """
+    bins: dict[int, dict[str, int]] = {}
+    matched_strengths = []
+    differing_strengths = []
+    for row in rows:
+        b = _strength_bin(row["strength"])
+        entry = bins.setdefault(b, {"matched": 0, "differing": 0})
+        if row["logging_action"] == row["candidate_action"]:
+            entry["matched"] += 1
+            if row["strength"] is not None:
+                matched_strengths.append(row["strength"])
+        else:
+            entry["differing"] += 1
+            if row["strength"] is not None:
+                differing_strengths.append(row["strength"])
+    shortfall_bins = [b for b, c in sorted(bins.items()) if c["differing"] > 0 and c["matched"] == 0]
+    m_mean = math.fsum(matched_strengths) / len(matched_strengths) if matched_strengths else None
+    d_mean = math.fsum(differing_strengths) / len(differing_strengths) if differing_strengths else None
+    mean_gap = abs(m_mean - d_mean) if (m_mean is not None and d_mean is not None) else None
+    return {
+        "bins": {str(b): counts for b, counts in sorted(bins.items())},
+        "matched_mean_strength": round(m_mean, 6) if m_mean is not None else None,
+        "differing_mean_strength": round(d_mean, 6) if d_mean is not None else None,
+        "mean_strength_gap": round(mean_gap, 6) if mean_gap is not None else None,
+        "shortfall_bins": [str(b) for b in shortfall_bins],
+        "shortfall": len(shortfall_bins),
+    }
+
+
+def off_policy_evaluation(rows, *, clip_weight: float | None = None,
+                          switch_tau: float | None = None,
+                          alpha: float = DEFAULT_OPE_ALPHA,
+                          reward_bounds: tuple[float, float] | None = None) -> dict:
     """Estimate a candidate policy's mean reward from logged actions.
 
     Rows whose candidate action differs from the logged action need a
     propensity below 1: a deterministic log gives that counterfactual no
     support, so the estimators return null instead of a biased number.
     ``clip_weight`` optionally caps importance weights, trading bias for
-    variance; the cap is reported when used.
+    variance; ``switch_tau`` sets the SWITCH-DR weight cutoff (default 10.0).
+    Also reports PSIS k-hat weight-tail diagnostics, an anytime-valid
+    confidence sequence on policy value gain, a conservative promotion gate,
+    and strength-bin covariate balance / shortfall.
     """
     parsed = _validate_ope_rows(rows)
     if clip_weight is not None and not _valid_number(clip_weight, 0.0, 1e6, inclusive_low=False):
         raise ValueError("clip_weight must be a positive finite number")
+    eff_tau = DEFAULT_SWITCH_TAU if switch_tau is None else float(switch_tau)
+    if not _valid_number(eff_tau, 0.0, 1e6, inclusive_low=False):
+        raise ValueError("switch_tau must be a positive finite number")
+    balance = covariate_balance(parsed)
     result = {
         "schema": "avdr.ope/1",
         "rows": len(parsed),
@@ -339,13 +655,22 @@ def off_policy_evaluation(rows, *, clip_weight: float | None = None) -> dict:
         "ips": None,
         "snips": None,
         "doubly_robust": None,
+        "switch_dr": None,
+        "switch_tau": eff_tau,
+        "switch_dr_switched_rows": 0,
+        "psis_ips": None,
+        "psis": None,
+        "gain_cs": None,
+        "promotion_gate": "hold",
+        "covariate_balance": balance,
         "reward_model": None,
         "effective_sample_size": None,
         "max_weight": None,
         "clip_weight": float(clip_weight) if clip_weight is not None else None,
         "reason": None,
         "note": ("Rewards are user-supplied. IPS/SNIPS need the recorded propensity to be "
-                 "the true logging probability; doubly robust also uses a reward model. "
+                 "the true logging probability; doubly robust and SWITCH-DR also use a reward "
+                 "model. PSIS k-hat flags heavy importance-weight tails (>= 0.7 unreliable). "
                  "None of these repairs unlogged confounding or missing support."),
     }
     if not parsed:
@@ -377,6 +702,12 @@ def off_policy_evaluation(rows, *, clip_weight: float | None = None) -> dict:
     result["snips"] = round(math.fsum(
         weight * row["reward"] for weight, row in zip(weights, parsed)) / weight_sum, 8) \
         if weight_sum > 0 else None
+    psis_full = psis_diagnostics(weights)
+    smoothed = psis_full.pop("smoothed_weights")
+    result["psis"] = psis_full
+    if smoothed is not None:
+        result["psis_ips"] = round(math.fsum(
+            w * row["reward"] for w, row in zip(smoothed, parsed)) / count, 8)
     if all(row["mu_candidate"] is not None for row in parsed):
         mu_candidate = [row["mu_candidate"] for row in parsed]
         mu_logging = [row["mu_logging"] for row in parsed]
@@ -388,6 +719,23 @@ def off_policy_evaluation(rows, *, clip_weight: float | None = None) -> dict:
         mu_c + weight * (row["reward"] - mu_l)
         for weight, row, mu_c, mu_l in zip(weights, parsed, mu_candidate, mu_logging)
     ) / count, 8)
+    sw = switch_dr_estimate(parsed, weights, mu_candidate, mu_logging, tau=eff_tau)
+    result["switch_dr"] = sw["estimate"]
+    result["switch_dr_switched_rows"] = sw["switched_rows"]
+    gain_cs = off_policy_confidence_sequence(
+        parsed, weights, clip_weight=clip_weight, switch_tau=eff_tau,
+        alpha=alpha, reward_bounds=reward_bounds)
+    result["gain_cs"] = gain_cs
+    psis_ok = psis_full["reliability"] in ("good", "ok")
+    unbiased_cs = (gain_cs["switched_rows"] == 0
+                   and gain_cs["counterfactual_switched_risk_rows"] == 0
+                   and clip_weight is None)
+    if gain_cs["lower"] > 0.0 and psis_ok and unbiased_cs:
+        result["promotion_gate"] = "promote"
+    elif gain_cs["upper"] < 0.0 and psis_ok and unbiased_cs:
+        result["promotion_gate"] = "reject"
+    else:
+        result["promotion_gate"] = "hold"
     result["effective_sample_size"] = round(
         weight_sum * weight_sum / math.fsum(weight * weight for weight in weights), 4) \
         if weight_sum > 0 else 0.0

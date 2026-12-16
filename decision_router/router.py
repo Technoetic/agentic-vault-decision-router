@@ -72,6 +72,12 @@ class Policy:
     # (None = nothing is counted and no cap state is written).
     daily_call_cap: int | None = None
     daily_cost_cap_usd: float | None = None
+    # Per-bucket daily call caps: {"cheap", "escalation", "retrieval"} (None = off).
+    daily_bucket_caps: dict | None = None
+    # Online Dual Mirror Descent budget pacing + tail-cost guard (None = off).
+    budget_pacing: dict | None = None
+    # Dense embedding hubness mitigation: "off" (default), "csls", or "qbnorm".
+    hubness_norm: str = "off"
     # Show each judgment's strength with its basis and rule, and a footnote on
     # how tool suggestions were counted, cut and ordered.
     report_detail: bool = False
@@ -86,6 +92,7 @@ class Policy:
 MAX_DAILY_CALLS = 100_000
 MAX_DAILY_COST_USD = 1_000_000.0
 PRICED_MODELS = frozenset({JEV, WIZ, GEMINI, EMBED, RERANK})
+_PACING_KEYS = ("enabled", "step_size", "max_threshold_drop", "tail_quantile", "tail_cost_guard")
 
 # Never name a label: labels are rejected exactly when private text is found in them.
 _LABELS_RANGE = (f"an empty object or 2 to 32 labels whose names are {catalog.NAME_RULE} and whose "
@@ -95,6 +102,10 @@ _PRICES_RANGE = (f"an object of at most 8 of {JEV}, {WIZ}, {GEMINI}, {EMBED}, {R
 _CALL_CAP_RANGE = f"null or an integer from 1 to {MAX_DAILY_CALLS}"
 _COST_CAP_RANGE = ("null or a number above 0 and at most 1000000, and only when cost_prices has all of "
                    f"{JEV}, {WIZ}, {GEMINI}, {EMBED}, {RERANK}")
+_BUCKET_CAPS_RANGE = (f"null or an object with keys from {', '.join(cache.BUCKETS)}, "
+                      f"each null or an integer from 1 to {MAX_DAILY_CALLS}")
+_PACING_RANGE = ("null or an object with only enabled, step_size (0..5], max_threshold_drop [0..0.4], "
+                 "tail_quantile [0.5..0.99] and tail_cost_guard; enabled requires daily_call_cap or daily_cost_cap_usd")
 
 
 def _choice(labels):
@@ -222,6 +233,9 @@ def _policy(settings) -> Policy:
     lint_mode = settings.get("catalog_lint", "off")
     if not isinstance(lint_mode, str) or lint_mode not in catalog.LINT_MODES:
         raise SettingError("catalog_lint", '"off", "flag" or "drop"')
+    hubness_norm = settings.get("hubness_norm", "off")
+    if not isinstance(hubness_norm, str) or hubness_norm not in catalog.HUBNESS_MODES:
+        raise SettingError("hubness_norm", '"off", "csls" or "qbnorm"')
 
     call_cap = settings.get("daily_call_cap")
     if call_cap is not None and (type(call_cap) is not int or not 1 <= call_cap <= MAX_DAILY_CALLS):
@@ -236,6 +250,47 @@ def _policy(settings) -> Policy:
         if not finite or not 0 < cost_cap <= MAX_DAILY_COST_USD or set(cost_prices) != PRICED_MODELS:
             raise SettingError("daily_cost_cap_usd", _COST_CAP_RANGE)
         cost_cap = float(cost_cap)
+
+    bucket_caps_raw = settings.get("daily_bucket_caps")
+    bucket_caps = None
+    if bucket_caps_raw is not None:
+        if not isinstance(bucket_caps_raw, dict) or set(bucket_caps_raw) - set(cache.BUCKETS):
+            raise SettingError("daily_bucket_caps", _BUCKET_CAPS_RANGE)
+        parsed_buckets = {}
+        for bname, bval in bucket_caps_raw.items():
+            if bval is None:
+                continue
+            if type(bval) is not int or not 1 <= bval <= MAX_DAILY_CALLS:
+                raise SettingError("daily_bucket_caps", _BUCKET_CAPS_RANGE)
+            parsed_buckets[bname] = bval
+        if parsed_buckets:
+            bucket_caps = parsed_buckets
+
+    pacing_raw = settings.get("budget_pacing")
+    pacing = None
+    if pacing_raw is not None:
+        if not isinstance(pacing_raw, dict) or set(pacing_raw) - set(_PACING_KEYS):
+            raise SettingError("budget_pacing", _PACING_RANGE)
+        if type(pacing_raw.get("enabled", False)) is not bool:
+            raise SettingError("budget_pacing.enabled", "true or false")
+        if pacing_raw.get("enabled", False):
+            if call_cap is None and cost_cap is None:
+                raise SettingError("budget_pacing", _PACING_RANGE)
+            step_size = _finite_req(pacing_raw.get("step_size", 0.25), 0.0, 5.0,
+                                    inclusive_low=False, key="budget_pacing.step_size")
+            max_drop = _finite_req(pacing_raw.get("max_threshold_drop", 0.15), 0.0, 0.4,
+                                   key="budget_pacing.max_threshold_drop")
+            tail_q = _finite_req(pacing_raw.get("tail_quantile", 0.9), 0.5, 0.99,
+                                 key="budget_pacing.tail_quantile")
+            tail_guard = pacing_raw.get("tail_cost_guard", True)
+            if type(tail_guard) is not bool:
+                raise SettingError("budget_pacing.tail_cost_guard", "true or false")
+            pacing = {
+                "step_size": step_size,
+                "max_threshold_drop": max_drop,
+                "tail_quantile": tail_q,
+                "tail_cost_guard": tail_guard,
+            }
 
     return Policy(
         allow_selected_text=_opt_bool("allow_selected_text", False),
@@ -265,6 +320,9 @@ def _policy(settings) -> Policy:
         catalog_lint=lint_mode,
         daily_call_cap=call_cap,
         daily_cost_cap_usd=cost_cap,
+        daily_bucket_caps=bucket_caps,
+        budget_pacing=pacing,
+        hubness_norm=hubness_norm,
         report_detail=_opt_bool("report_detail", False),
         report_egress=_opt_bool("report_egress", False),
         shadow=shadow_module.load_config(settings),
@@ -442,7 +500,7 @@ def _tools(client, state, records, source, policy, examples=None, supplied=None,
         names, found_by = catalog.ranked_candidates(
             client, state, records, hybrid=policy.hybrid_search, examples=examples, rrf_k=policy.rrf_k,
             fusion=policy.fusion, fusion_alpha=policy.fusion_alpha, bodies=aux.get("bodies"),
-            lexical_query=aux.get("lexical_query"))
+            lexical_query=aux.get("lexical_query"), hubness_norm=policy.hubness_norm)
     else:
         names = supplied
         if policy.tool_provenance:
@@ -686,10 +744,24 @@ def _route(item, settings, policy, client, records, labels, examples, meta, aux=
     # There are two decision rungs. A recovery completes this ladder and
     # cannot be used to retry or corroborate a model from the same chain.
     reviewable = model == JEV and not fell_back and cal.max_escalations > 0
+    eff_threshold = None
+    eff_source = None
+    tail_guard = False
+    if reviewable:
+        base_threshold = calibration.threshold_for(model, cal)
+        base_source = calibration.threshold_source(model, cal)
+        guard = _cap_guard(client)
+        if guard is not None and guard.pacing is not None:
+            pace = guard.pacing_adjustment(base_threshold)
+            eff_threshold = pace["effective_threshold"]
+            eff_source = ("paced:" + base_source) if pace["drop"] > 0.0 else base_source
+            tail_guard = bool(pace["tail_cost_guard"])
+        else:
+            eff_threshold = base_threshold
+            eff_source = base_source
     detail = f"{model} | {qid}: {_render(first)}"
     if policy.report_detail:
-        rule = ((calibration.threshold_for(model, cal), calibration.threshold_source(model, cal))
-                if reviewable else None)
+        rule = ((eff_threshold, eff_source) if reviewable else None)
         detail += _strength_note(first, model, cal, rule, _no_review_reason(model, fell_back))
     if meta["cache_hit"]:
         detail += " [cached]"
@@ -704,16 +776,23 @@ def _route(item, settings, policy, client, records, labels, examples, meta, aux=
 
     if reviewable:
         # Carry the applied threshold and where it came from with the result.
-        meta["threshold"] = calibration.threshold_for(model, cal)
-        meta["threshold_source"] = calibration.threshold_source(model, cal)
-    wants_review = reviewable and calibration.should_escalate(first, model=model, cal=cal)
+        meta["threshold"] = eff_threshold
+        meta["threshold_source"] = eff_source
+    if reviewable and eff_threshold != calibration.threshold_for(model, cal):
+        margin_value = calibration.margin(first)
+        wants_review = (
+            calibration.reliability(first, model, cal) < eff_threshold
+            or (cal.min_margin is not None and margin_value is not None and margin_value < cal.min_margin)
+        )
+    else:
+        wants_review = reviewable and calibration.should_escalate(first, model=model, cal=cal)
     if reviewable and policy.shadow is not None:
         margin_value = calibration.margin(first)
         margin_trigger = (cal.min_margin is not None and margin_value is not None
                           and margin_value < cal.min_margin)
         shadow_decision = shadow_module.decide(
             strength=calibration.reliability(first, model, cal),
-            current_threshold=calibration.threshold_for(model, cal),
+            current_threshold=eff_threshold,
             candidate_threshold=policy.shadow.threshold,
             margin_trigger=margin_trigger,
             epsilon=policy.shadow.epsilon,
@@ -725,7 +804,7 @@ def _route(item, settings, policy, client, records, labels, examples, meta, aux=
             "model": model,
             "strength": calibration.reliability(first, model, cal),
             "margin": margin_value,
-            "current_threshold": calibration.threshold_for(model, cal),
+            "current_threshold": eff_threshold,
             "candidate_threshold": policy.shadow.threshold,
             "logging_action": shadow_decision["logging_action"],
             "candidate_action": shadow_decision["candidate_action"],
@@ -736,6 +815,13 @@ def _route(item, settings, policy, client, records, labels, examples, meta, aux=
         }
         detail += f" [shadow: {meta['_shadow']['event_id']}]"
     decision = first
+    if wants_review and tail_guard:
+        meta["budget_stop"] = "tail_cost_guard"
+        meta.setdefault("_skipped", {})[GEMINI] = "cost_budget"
+        if "_shadow" in meta:
+            meta["_shadow"].update(logging_action="accept", propensity=None,
+                                   override="cost_budget")
+        return Outcome(detail + " | Review skipped (budget: tail_cost_guard).")
     if wants_review and cal.cost_budget is not None:
         usage = None if meta["cache_hit"] else getattr(client, "last_usage", None)
         reason = _review_budget_stop(usage, policy)
@@ -826,10 +912,14 @@ def _usage_summary(client, policy, meta):
 
 
 def _daily_cap(policy):
-    """Return the opt-in local daily cap, or None when neither cap is set (then nothing is written)."""
-    if policy.daily_call_cap is None and policy.daily_cost_cap_usd is None:
+    """Return the opt-in local daily cap, or None when no cap or pacing is set (then nothing is written)."""
+    if (policy.daily_call_cap is None and policy.daily_cost_cap_usd is None
+            and not policy.daily_bucket_caps and policy.budget_pacing is None):
         return None
-    return cache.DailyCap(policy.daily_call_cap, policy.daily_cost_cap_usd, policy.cost_prices)
+    return cache.DailyCap(
+        policy.daily_call_cap, policy.daily_cost_cap_usd, policy.cost_prices,
+        bucket_caps=policy.daily_bucket_caps, pacing=policy.budget_pacing,
+    )
 
 
 def _cap_guard(client):

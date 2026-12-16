@@ -6,7 +6,7 @@ Every row of `references.md` whose role starts with "Adopted" or "Partial adopti
 
 ## How this document was produced, and how far to trust it
 
-- **The repository side** of each entry was written from the code at v0.8.0, read line by line. The entries for UTS #39, gitleaks and detect-secrets were written, and the Reciprocal Rank Fusion entry extended, from the code at v0.10.0. The entries for arXiv:2605.27752, Certifying algorithms, PEP 578, Hypothesis, Metamorphic Testing, the AstroQ object route, the simulation tutorial of Morris, White & Crowther, arXiv:2608.00183 and RouterArena were written, and the Trust or Escalate, symmetric-q-stability-lean and LiteLLM entries amended, from the code at v0.11.0. The entries for scikit-learn calibration, betacal, dcurves, Howard et al., Ramdas et al., Open Bandit Pipeline and confseq were written from the code at v0.12.0; their source side rests on the 2026-12-15 survey record (titles, licences and the named methods) and no source code was copied. Where a statement about the code is covered by a test, the entry names it.
+- **The repository side** of each entry was written from the code at v0.8.0, read line by line. The entries for UTS #39, gitleaks and detect-secrets were written, and the Reciprocal Rank Fusion entry extended, from the code at v0.10.0. The entries for arXiv:2605.27752, Certifying algorithms, PEP 578, Hypothesis, Metamorphic Testing, the AstroQ object route, the simulation tutorial of Morris, White & Crowther, arXiv:2608.00183 and RouterArena were written, and the Trust or Escalate, symmetric-q-stability-lean and LiteLLM entries amended, from the code at v0.11.0. The entries for scikit-learn calibration, betacal, dcurves, Howard et al., Ramdas et al., Open Bandit Pipeline and confseq were written from the code at v0.12.0; their source side rests on the 2026-12-15 survey record (titles, licences and the named methods) and no source code was copied. The Section 8 entries (Venn-Abers, Dual Mirror Descent, tail-cost routing, Learn then Test 2D, CSLS, QB-Norm, scikit-hubness, E-detectors, PSIS, SWITCH-DR, off-policy confidence sequences, and the AstroQ/BioQ endpoint contracts) were written from the code at v0.13.0 and the 2026-12-16 live-verified arXiv/GitHub/AstroQ/BioQ audit record, with no source code copied. Where a statement about the code is covered by a test, the entry names it.
 - **The source side** of each entry was read through an automated page-fetch tool that answers questions about a page with a small language model. Those answers are summaries. No sentence below is a quotation, and no entry was checked against the source by a person. An entry can therefore misdescribe its source. Treat the source side as a reading aid and read the paper before relying on it.
 - One page did not open through that tool: the ACM page for the Reciprocal Rank Fusion paper. Its entry rests on the widely known content of that source and is marked. For v0.10.0, the UTS #39 page (Revision 34), the Unicode data file `DerivedCoreProperties-18.0.0.txt`, the gitleaks rule file and the detect-secrets plugin file were downloaded as raw text and read directly by the implementing agent (a language model), not through the summarising tool. Those three entries say so. For v0.9.0, the sentence about Nasr et al. in the Spotlighting entry was read the same way, from the arXiv HTML full text.
 - For the v0.11.0 entries on certification, verification and the AstroQ route, no source was opened again while they were written. Each of the five verification and calibration entries says what the research record says was read (an abstract, Crossref metadata or the PEP page); the author names in `references.md` were checked against Crossref and the arXiv abstract page. The AstroQ entry was read from the connector's tool descriptions, loaded as text, not through the page-fetch tool. The three evaluation entries (Morris, White & Crowther; arXiv:2608.00183; RouterArena) were written by the implementing agent, who read the parts each entry names through the page-fetch tool; their titles and authors were checked against Crossref and the arXiv abstract pages.
@@ -370,3 +370,107 @@ Read from the AstroQ connector's tool descriptions for the object, known, new an
 - **Same**: betting confidence sequences for a bounded mean, updated incrementally as observations arrive.
 - **Differs**: the source is a C++ library with Python bindings and several boundary constructions. Here the sequence is standard-library Python: two one-sided plug-in betting wealths per grid point, alpha split between sides and again between the two monitored rates. No code is copied and no dependency is added.
 - **Not implemented**: the source's other boundaries (empirical Bernstein, hedged capital) and its sequential tests.
+
+## 8. v0.13.0 additions: E-detectors, PSIS/SWITCH-DR/OPE CS, Venn-Abers, pacing, hubness, 2D LTT, and readiness checks
+
+### [Venn-Abers predictors (Vovk & Petej, UAI 2014, arXiv:1211.0025)](https://arxiv.org/abs/1211.0025)
+
+- **Same**: for each test score `x`, exact isotonic regression (PAVA) is fitted twice with virtual observations `(x, 0)` and `(x, 1)` to produce multiprobability interval `[p0, p1]` and regularized probability `p = p1 / (1 - p0 + p1)`.
+- **Differs**: implemented in pure standard-library Python inside `fit_profile.py` (`venn_abers_intervals`, `venn_abers_summary`) as an accompanying uncertainty report beside the four point-calibration candidates (`beta`, `platt`, `temperature`, `isotonic`) rather than replacing the runtime 64-bin profile format. Scores are rounded to 6 decimal places before tie-pooling, matching `fit_isotonic`.
+- **Not implemented**: transductive Venn-Abers re-fitting of an underlying classifier or runtime multi-probability escalation rules.
+
+### [Large-scale probabilistic predictors with and without guarantees of validity (Vovk et al., NeurIPS 2015, arXiv:1511.00213)](https://arxiv.org/abs/1511.00213)
+
+- **Same**: Inductive Venn-Abers (IVAP) splits the labelled sequence into an earlier calibration set and a held-out evaluation set to report multiprobability intervals `[p0, p1]` without retraining the base model.
+- **Differs**: uses the same chronological train/validation split already used by `fit_profile.py` (holding out the final 30% in time order rather than random splitting), and reports interval width summaries (`mean_width`, `median_width`, `max_width`) and fixed-grid intervals beside proper-score validation metrics.
+- **Not implemented**: Cross-Venn-Abers (CVAP) K-fold geometric-mean aggregation and multiclass Venn-Abers extensions.
+
+### [The Best of Many Worlds: Dual Mirror Descent for Online Allocation Problems (Balseiro, Lu & Mirrokni, arXiv:2011.10124)](https://arxiv.org/abs/2011.10124)
+
+- **Same**: maintains a dual budget multiplier `mu >= 0` updated online against the target spend pace so resource allocation tightens smoothly when consumption runs ahead of schedule and relaxes when consumption lags behind.
+- **Differs**: the router is a short-lived hook process, so `mu` is persisted per UTC day in local SQLite (`daily_pacing`) and projected onto `[0, 1]` using Euclidean projected subgradient updates `mu <- clip(mu + step_size * (spend_fraction - day_fraction), 0, 1)` against `daily_cost_cap_usd` (or `daily_call_cap`). The multiplier maps linearly to a bounded escalation threshold drop (`max_threshold_drop`, floored at `0.5`) rather than solving a multi-resource LP over reward estimates. Opt-in and off by default.
+- **Not implemented**: non-Euclidean entropy/KL mirror maps, multi-resource coupling across heterogeneous constraints, and adversarial-vs-stochastic regret tuning.
+
+### [Pathwise-Budgeted LLM Routing: Online Allocation with K-Bit Tail-Cost Learning (arXiv:2611.05835)](https://arxiv.org/abs/2611.05835)
+
+- **Same**: accounts for heavy-tailed escalation costs before committing a strong-model call near a daily budget boundary.
+- **Differs**: instead of K-bit quantized tail-cost estimators, tracks up to 200 recent per-day estimated escalation costs in SQLite (`daily_cost_samples`), computes the empirical nearest-rank quantile (`tail_quantile`, default `0.9`, once at least 3 escalation samples exist), and skips Gemini escalation with `budget_stop: "tail_cost_guard"` when remaining daily USD falls below that quantile. Opt-in inside `budget_pacing` and off by default.
+- **Not implemented**: K-bit feedback protocols, pathwise regret bounds, or per-query token-length prediction models.
+
+### [Learn then Test: Calibrating Predictive Algorithms to Achieve Risk Control (Angelopoulos et al., arXiv:2110.01052)](https://arxiv.org/abs/2110.01052)
+
+- **Same**: controls family-wise error rate (FWER) across multiple risk functions simultaneously by combining finite-sample valid p-values over a pre-specified hyperparameter grid.
+- **Differs**: implemented opt-in via `certify.py --max-escalation` strictly outside locked `spec.py` (`SPEC_LOCK.sha256` unchanged). Splits `delta` equally via union bound (also multiplying by `--planned-runs`) across two exact integer fixed-sequence walks built on `spec.counts_at` and `spec.step_passes`: a downward walk for accepted error rate `<= alpha` and an upward walk for escalation rate `P(score < threshold) <= max_escalation` (which is monotonically non-decreasing in threshold). Selects the lowest threshold in the intersection, or fails closed with `escalation_bound_above_max`.
+- **Not implemented**: general non-monotone multi-dimensional hyperparameter graphs, Holm/graphical testing procedures, or continuous loss bounds beyond binary error and escalation indicators.
+
+### [Word Translation Without Parallel Data (Conneau et al., ICLR 2018, arXiv:1710.04087)](https://arxiv.org/abs/1710.04087)
+
+- **Same**: Cross-domain Similarity Local Scaling (CSLS) penalizes hub targets by subtracting their mean cosine similarity to their `k` nearest neighbors (`2 * cos(q, d) - r_T(d)`).
+- **Differs**: applied opt-in (`hubness_norm: "csls"`, default `"off"`) to dense tool-catalog scores before hybrid fusion in `catalog.py`. When no separate querybank probe vectors are provided, `r_T(d)` is computed over the catalog's own peer document vectors so zero extra embedding API calls are sent. The query-side constant `r_S(q)` is omitted because it does not change document ordering for a single query.
+- **Not implemented**: adversarial bilingual alignment, Procrustes refinement, or bipartite matching.
+
+### [Cross Modal Retrieval with Querybank Normalisation (Bogolin et al., CVPR 2022, arXiv:2112.12777)](https://arxiv.org/abs/2112.12777)
+
+- **Same**: Dynamic Inverted Softmax (QB-Norm) normalizes each document's query similarity against a bank of background similarities using a temperature-scaled softmax to demote universal hubs.
+- **Differs**: implemented opt-in (`hubness_norm: "qbnorm"`, default `"off"`) in log space inside `catalog.py` (`hubness_normalize_scores`) with fixed default `temperature = 0.1`. Falls back cleanly to peer catalog vectors when no querybank probes are supplied, avoiding extra API calls.
+- **Not implemented**: offline gallery-level dynamic querybank selection, dual-softmax over full query batches, or learned temperature tuning.
+
+### [VarIr/scikit-hubness (BSD-3-Clause)](https://github.com/VarIr/scikit-hubness)
+
+- **Same**: quantifies embedding hubness with k-occurrence skewness and the Robin Hood hubness index over nearest-neighbor occurrence counts.
+- **Differs**: implemented as a small pure-stdlib offline diagnostic (`catalog.hubness_diagnostics` and `evaluate.py --hubness`) reading only locally cached catalog vectors from `vectors.sqlite3` (leave-one-out over catalog vectors or supplied probes). Reports `hubness_warning` when skewness `> 1.0` or Robin Hood index `> 0.4`. No code is copied and no dependency is added.
+- **Not implemented**: approximate nearest-neighbor indexes, mutual proximity, local scaling transforms, or scikit-learn estimator interfaces.
+
+### [E-detectors: a nonparametric framework for sequential change detection (Shin, Ramdas & Rinaldo, arXiv:2203.03532)](https://arxiv.org/abs/2203.03532)
+
+- **Same**: constructs sequential Shiryaev-Roberts (`R_t = e_t * (R_{t-1} + 1)`) and CUSUM (`C_t = e_t * max(C_{t-1}, 1)`) e-detectors from valid e-values under the pre-change null `E[X_t | F_{t-1}] <= target`, achieving `ARL_0 >= 1 / gamma` when stopping at `1 / gamma`.
+- **Differs**: uses a fixed 5-point discrete uniform mixture of positive approximate-Kelly betting fractions targeting upward shifts `{0.05, 0.10, 0.20, 0.35, 0.50}` (clipped to `0.9 / target`) tracked in log space (`BettingEDetector` in `monitor.py`). Report-only via `evaluate --monitor --error-target / --escalation-target [--e-gamma]`; does not trigger automatic recalibration.
+- **Not implemented**: two-sided or downward changepoints, continuous/predictable mixture weights learned online, or unbounded sub-Gaussian/exponential-family e-values.
+
+### [Pareto Smoothed Importance Sampling (Vehtari et al., JMLR 2024, arXiv:1507.02646)](https://arxiv.org/abs/1507.02646)
+
+- **Same**: fits a Generalized Pareto Distribution (GPD) to the upper tail of positive importance weights using the Zhang & Stephens (2009) empirical Bayes profile likelihood with weak shrinkage toward `0.5`, reports tail shape `k_hat` (`< 0.5` good, `< 0.7` ok, `>= 0.7` unreliable), and computes truncated Pareto-smoothed importance weights (`psis_ips`).
+- **Differs**: pure standard-library Python inside `shadow.py` (`psis_diagnostics`) applied to off-policy evaluation weights rather than Bayesian LOO-CV posterior draws; constant positive weights short-circuit directly to `k_hat = 0.0` (`"good"`), and tails with fewer than 10 positive weights report `"insufficient_tail"`.
+- **Not implemented**: MCMC effective sample size (`S_eff`), Pareto-smoothed LOO-CV, or moment matching.
+
+### [Optimal and Adaptive Off-policy Evaluation in Contextual Bandits (Wang, Agarwal & Dudík, ICML 2017, arXiv:1612.01205)](https://arxiv.org/abs/1612.01205)
+
+- **Same**: SWITCH-DR uses the doubly robust estimate when importance weight `w_i <= tau` and switches to the direct reward model `mu_candidate` when `w_i > tau` to prevent extreme propensity ratios from inflating variance.
+- **Differs**: uses a fixed configurable cutoff `tau` (default `10.0`, adjustable via `--switch-tau`) instead of data-driven MSE minimization over a grid of candidate cutoffs, and forces `promotion_gate` to `"hold"` whenever any row is switched so truncation bias cannot trigger an automatic `"promote"` verdict.
+- **Not implemented**: adaptive risk-minimizing `tau` selection or SWITCH-IPS without a reward model.
+
+### [Off-policy Confidence Sequences (Karampatziakis, Mineiro & Ramdas, ICML 2021, arXiv:2102.09540)](https://arxiv.org/abs/2102.09540)
+
+- **Same**: provides an anytime-valid confidence sequence for off-policy value comparison that stays simultaneously valid under continuous monitoring of shadow logs.
+- **Differs**: scales bounded per-row SWITCH-DR differences `v_i - r_i` into `[0, 1]` using fixed a-priori reward and weight bounds and feeds them into `monitor.BettingConfidenceSequence` (`off_policy_confidence_sequence` in `shadow.py`), paired with a conservative `promotion_gate` (`"promote"` / `"hold"` / `"reject"`). Does not solve the paper's dual log-optimal betting optimization directly on unbounded importance ratios.
+- **Not implemented**: asymptotic empirical-Bernstein or direct dual-optimization importance-weighted confidence sequences without a finite weight envelope.
+
+### [Anytime-valid off-policy inference for contextual bandits (Waudby-Smith et al., ACM/IMS JDS 2024, arXiv:2210.10768)](https://arxiv.org/abs/2210.10768)
+
+- **Same**: fits the doubly-robust reward model sequentially from past observations `0..t-1` only (`_online_predictable_mu`) so each doubly-robust difference stays predictable and preserves martingale validity for the confidence sequence.
+- **Differs**: uses a lightweight online shrunk strength-bin/action mean rather than arbitrary online regression models, and pairs it with bounded betting martingales (`BettingConfidenceSequence`) rather than asymptotic variance-adaptive confidence sequences (AsympCS). The point `doubly_robust` estimate in `off_policy_evaluation` keeps the v0.12.0 5-fold cross-fitted model for backward compatibility.
+- **Not implemented**: non-stationary contextual policy comparison, AsympCS, or inverse-propensity stabilization across changing logging policies.
+
+### [AstroQ API documentation: controls/sample route (AstroQ, astroq.us/docs)](https://astroq.us/docs#post-controls-sample)
+
+- **Same**: reports covariate balance across strata and explicit `shortfall` counts when a comparison group lacks matched controls.
+- **Differs**: applied inside `shadow.covariate_balance` over strength bins comparing matched vs differing rows in logged off-policy evaluation data (`shortfall` counts strength bins that have differing rows with zero matched observations). No control sampling is performed and no AstroQ endpoint is called.
+- **Not implemented**: Mahalanobis/caliper control matching, multi-feature tolerance constraints, or automated sample augmentation.
+
+### [AstroQ API documentation: revisit and object/anomalies routes (AstroQ, astroq.us/docs)](https://astroq.us/docs#get-revisit)
+
+- **Same**: checks ordinary known explanations before surfacing an unexplained anomaly, recording `explanations_tried` and marking explainable alerts as `needs_confirmation`.
+- **Differs**: implemented as `monitor.triage_alert` for routing rate alerts, checking five fixed operational conditions (`uncalibrated_raw`, `fallback_recovered`, `budget_override`, `alias_unpinned`, `low_independent_runs`) from caller-supplied flags/context. Report-only and never echoes user text or calls AstroQ.
+- **Not implemented**: astronomical cross-matching, catalog lookup rules, or multi-survey anomaly scoring.
+
+### [AstroQ API documentation: ready route and LayerInfo (AstroQ, astroq.us/docs)](https://astroq.us/docs#get-ready)
+
+- **Same**: exposes a pre-flight readiness check separating declared static `facts` from `measured` local state with explicit `passed`/`degraded`/`failed` status.
+- **Differs**: implemented as an offline CLI command `python -B -m decision_router.doctor` (never imported by `router.py`) that checks `BIZROUTER_API_KEY` presence (boolean only), local config validity, read-only SQLite/JSONL state, and optional `--certificate` protocol parity. Sends no network traffic and is not an HTTP health endpoint.
+- **Not implemented**: remote service liveness probes, database migration checks, or multi-layer astronomical coverage metadata.
+
+### [BioQ API specification: 3-bucket quota, engine integrity, and independent-run guard (BioQ, bioq.bio/llms-full.txt)](https://bioq.bio/llms-full.txt)
+
+- **Same**: splits daily call budgets across three separate resource buckets, checks whether the local vector index covers the declared source catalog, and flags low independent-run counts before treating an alert as confirmed.
+- **Differs**: the three buckets are mapped to the router's own models (`cheap`: Jev/Wiz, `escalation`: Gemini, `retrieval`: Embed/Rerank) via opt-in `daily_bucket_caps` stored lazily in `daily_usage.sqlite3`; index-vs-source integrity runs read-only inside `doctor.py` comparing catalog digests against `vectors.sqlite3`; the minimum-independent-runs guard (`default: 3`) lives inside `monitor.triage_alert`. Nothing calls BioQ and no BioQ code or data is used.
+- **Not implemented**: per-tier remote quota headers, full DuckDB/Parquet manifest hashes, or statistical meta-analysis across experimental runs.
