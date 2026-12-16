@@ -27,6 +27,7 @@ from .providers import GEMINI, JEV, WIZ
 
 
 SCHEMA = "avdr.calibration-profile/1"
+VENN_ABERS_SCHEMA = "avdr.venn-abers/1"
 MAX_INPUT_BYTES = 4 * 1024 * 1024
 MAX_PAIRS = 20000
 MIN_PAIRS = 40
@@ -337,6 +338,117 @@ def net_benefit(predictions: list[float], labels: list[int], threshold: float) -
     }
 
 
+def _pava_exact_with_virtual(sorted_grouped: list[tuple[float, float, float]],
+                             query_x: float, virtual_y: float) -> float:
+    """Exact Pool-Adjacent-Violators isotonic value at ``query_x`` with virtual label ``virtual_y``."""
+    qx = round(max(0.0, min(1.0, float(query_x))), 6)
+    blocks: list[list[float]] = []
+    inserted = False
+
+    def push(x_val: float, sum_y: float, count: float, has_query: bool) -> None:
+        blocks.append([sum_y, count, 1.0 if has_query else 0.0])
+        while len(blocks) >= 2 and (blocks[-2][0] / blocks[-2][1]) >= (blocks[-1][0] / blocks[-1][1]):
+            right = blocks.pop()
+            left = blocks[-1]
+            left[0] += right[0]
+            left[1] += right[1]
+            left[2] = 1.0 if (left[2] > 0.0 or right[2] > 0.0) else 0.0
+
+    for x_val, sum_y, count in sorted_grouped:
+        if not inserted and qx < x_val:
+            push(qx, virtual_y, 1.0, True)
+            inserted = True
+        if not inserted and qx == x_val:
+            push(x_val, sum_y + virtual_y, count + 1.0, True)
+            inserted = True
+        else:
+            push(x_val, sum_y, count, False)
+    if not inserted:
+        push(qx, virtual_y, 1.0, True)
+    for sum_y, count, has_query in blocks:
+        if has_query > 0.0:
+            return max(0.0, min(1.0, sum_y / count))
+    return max(0.0, min(1.0, virtual_y))
+
+
+def venn_abers_intervals(cal_rows: list[tuple[float, int]],
+                         eval_scores: list[float]) -> list[dict]:
+    """Inductive Venn-Abers prediction intervals [p0, p1] and regularized point p.
+
+    Follows Vovk & Petej (UAI 2014, arXiv:1211.0025) and Vovk et al. (NeurIPS
+    2015, arXiv:1511.00213), in the spirit of ip200/venn-abers (MIT) and
+    ptocca/VennABERS (MIT). For each score ``x``, exact isotonic regression is
+    fitted with virtual point ``(x, 0)`` to get ``p0`` and ``(x, 1)`` to get
+    ``p1``, guaranteeing ``0 <= p0 <= p <= p1 <= 1`` where
+    ``p = p1 / (1 - p0 + p1)``.
+    """
+    validated = validate_pairs(cal_rows)
+    if not validated:
+        raise ValueError("calibration rows must be non-empty")
+    grouped: dict[float, list[float]] = {}
+    for score, label in validated:
+        x = round(max(0.0, min(1.0, float(score))), 6)
+        entry = grouped.get(x)
+        if entry is None:
+            grouped[x] = [float(label), 1.0]
+        else:
+            entry[0] += float(label)
+            entry[1] += 1.0
+    sorted_grouped = [(x, vals[0], vals[1]) for x, vals in sorted(grouped.items())]
+    cache: dict[float, tuple[float, float, float]] = {}
+    out = []
+    for raw_score in eval_scores:
+        if type(raw_score) not in (int, float) or not math.isfinite(raw_score) or not 0.0 <= raw_score <= 1.0:
+            raise ValueError("eval scores must be numbers from 0 to 1")
+        qx = round(float(raw_score), 6)
+        cached = cache.get(qx)
+        if cached is None:
+            p0 = _pava_exact_with_virtual(sorted_grouped, qx, 0.0)
+            p1 = _pava_exact_with_virtual(sorted_grouped, qx, 1.0)
+            if p1 < p0:
+                p1 = p0
+            p_reg = p1 / (1.0 - p0 + p1)
+            cached = (p0, p1, p_reg)
+            cache[qx] = cached
+        p0, p1, p_reg = cached
+        out.append({
+            "score": qx,
+            "p0": round(p0, 8),
+            "p1": round(p1, 8),
+            "p": round(p_reg, 8),
+            "width": round(p1 - p0, 8),
+        })
+    return out
+
+
+def venn_abers_summary(train: list[tuple[float, int]],
+                       validation: list[tuple[float, int]]) -> dict:
+    """Summarize inductive Venn-Abers intervals on held-out validation rows and fixed grid points."""
+    if not validation:
+        raise ValueError("validation rows must be non-empty")
+    val_scores = [score for score, _ in validation]
+    val_labels = [label for _, label in validation]
+    intervals = venn_abers_intervals(train, val_scores)
+    widths = sorted(entry["width"] for entry in intervals)
+    p_regs = [entry["p"] for entry in intervals]
+    n = len(widths)
+    median_width = widths[n // 2] if n % 2 == 1 else 0.5 * (widths[n // 2 - 1] + widths[n // 2])
+    grid = venn_abers_intervals(train, list(_NET_BENEFIT_THRESHOLDS))
+    return {
+        "schema": VENN_ABERS_SCHEMA,
+        "calibration_rows": len(train),
+        "validation_rows": len(validation),
+        "mean_width": round(math.fsum(widths) / n, 8),
+        "median_width": round(median_width, 8),
+        "max_width": round(widths[-1], 8),
+        "validation": _metrics(p_regs, val_labels),
+        "grid": grid,
+        "note": ("Inductive Venn-Abers multiprobability intervals [p0, p1] and regularized point "
+                 "probability p = p1 / (1 - p0 + p1). Narrower intervals reflect denser local "
+                 "calibration support."),
+    }
+
+
 def _class_counts(rows: list[tuple[float, int]]) -> tuple[int, int]:
     positives = sum(label for _, label in rows)
     return len(rows) - positives, positives
@@ -408,6 +520,7 @@ def fit_profile(pairs, *, model: str = JEV, validation_fraction: float = 0.3,
         "brier_decomposition": brier_decomposition(identity_predictions, validation_labels),
         "net_benefit": net_benefit(identity_predictions, validation_labels, float(threshold)),
     }
+    result["venn_abers"] = venn_abers_summary(train, validation)
 
     fitted = {}
     for method in _METHODS:

@@ -417,7 +417,9 @@ class TelemetryGroupTests(_Isolated):
         report = json.loads(out)
         added = report.pop("escalation_rate_vs_rest")
         sequences = report.pop("confidence_sequences")  # added in v0.12.0, report-only
+        drift = report.pop("feature_drift")  # added in v0.13.0, report-only
         self.assertEqual(sequences["per_sequence_alpha"], 0.025)
+        self.assertEqual(drift["schema"], "avdr.feature-drift/1")
         self.assertEqual(report, cache.telemetry_summary("script"))
         self.assertEqual((added["groups_tested"], added["level_per_group"], added["min_decisions_per_side"]),
                          (2, 0.025, 30))

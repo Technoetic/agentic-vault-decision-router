@@ -31,6 +31,8 @@ MAX_EXAMPLE_LEN = 160
 MAX_BODY_LEN = 4000
 FUSIONS = ("rrf", "convex")
 LINT_MODES = ("off", "flag", "drop")
+HUBNESS_MODES = ("off", "csls", "qbnorm")
+HUBNESS_SCHEMA = "avdr.hubness/1"
 MAX_CONFIG_BYTES = 131072
 SHORTLIST_SIZE = 25
 _CONFIG_RANGE = f"a UTF-8 JSON object of at most {MAX_CONFIG_BYTES} bytes"
@@ -469,8 +471,126 @@ def convex_fusion(dense_order: list[str], dense_scores: dict[str, float], lexica
                   key=lambda name: (-(alpha * dense[name] + (1.0 - alpha) * lexical[name]), dense_pos[name]))
 
 
+def _cosine(a: list[float], b: list[float]) -> float:
+    na = math.sqrt(math.fsum(x * x for x in a)) or 1.0
+    nb = math.sqrt(math.fsum(y * y for y in b)) or 1.0
+    return math.fsum(x * y for x, y in zip(a, b)) / (na * nb)
+
+
+def hubness_normalize_scores(query_sims: list[float], doc_vectors: list[list[float]],
+                             probe_vectors: list[list[float]] | None = None, *,
+                             mode: str = "csls", k: int = 10, temperature: float = 0.1) -> list[float]:
+    """Mitigate embedding hubness in dense tool retrieval via CSLS or QB-Norm.
+
+    - ``"csls"`` (Conneau et al., ICLR 2018, arXiv:1710.04087): subtracts each
+      document's mean similarity to its ``k`` nearest neighbours
+      (``2 * cos(q, d) - r_T(d)``). Uses ``probe_vectors`` when at least two
+      are provided, otherwise peer catalog vectors (zero extra API calls).
+    - ``"qbnorm"`` (Bogolin et al., CVPR 2022, arXiv:2112.12777): Dynamic
+      Inverted Softmax over background similarities with inverse temperature
+      ``1 / temperature``, computed in log space so it cannot overflow.
+    """
+    if mode not in HUBNESS_MODES:
+        raise ValueError("invalid hubness_norm")
+    if len(query_sims) != len(doc_vectors):
+        raise ValueError("query_sims and doc_vectors must have the same length")
+    if mode == "off" or len(doc_vectors) < 2:
+        return [float(s) for s in query_sims]
+    if type(k) is not int or k < 1:
+        raise ValueError("k must be a positive integer")
+    if type(temperature) not in (int, float) or not math.isfinite(temperature) or temperature <= 0.0:
+        raise ValueError("temperature must be a positive finite number")
+    use_probes = probe_vectors is not None and len(probe_vectors) >= 2
+    norm_docs = [_normalize(v) for v in doc_vectors]
+    norm_probes = [_normalize(v) for v in probe_vectors] if use_probes else None
+    n = len(norm_docs)
+    out = []
+    if mode == "csls":
+        for idx, (sim, dvec) in enumerate(zip(query_sims, norm_docs)):
+            if norm_probes is not None:
+                bg = [math.fsum(x * y for x, y in zip(dvec, p)) for p in norm_probes]
+            else:
+                bg = [math.fsum(x * y for x, y in zip(dvec, norm_docs[j]))
+                      for j in range(n) if j != idx]
+            bg.sort(reverse=True)
+            k_eff = min(k, len(bg))
+            mean_nb = math.fsum(bg[:k_eff]) / k_eff if k_eff else 0.0
+            out.append(2.0 * float(sim) - mean_nb)
+        return out
+    beta = 1.0 / float(temperature)
+    for idx, (sim, dvec) in enumerate(zip(query_sims, norm_docs)):
+        if norm_probes is not None:
+            bg = [math.fsum(x * y for x, y in zip(dvec, p)) for p in norm_probes]
+        else:
+            bg = [math.fsum(x * y for x, y in zip(dvec, norm_docs[j]))
+                  for j in range(n) if j != idx]
+        logits = [beta * float(sim)] + [beta * b for b in bg]
+        peak = max(logits)
+        denom = math.fsum(math.exp(max(-700.0, z - peak)) for z in logits)
+        out.append(math.exp(max(-700.0, logits[0] - peak)) / denom)
+    return out
+
+
+def hubness_diagnostics(names: list[str], doc_vectors: list[list[float]],
+                        probe_vectors: list[list[float]] | None = None, *, k: int = 5) -> dict:
+    """Measure k-occurrence skewness and Robin Hood hubness index (scikit-hubness pattern).
+
+    Uses ``probe_vectors`` as queries when at least two are provided, otherwise
+    leave-one-out similarity across the catalog's own document vectors.
+    """
+    if len(names) != len(doc_vectors):
+        raise ValueError("names and doc_vectors must have the same length")
+    if type(k) is not int or k < 1:
+        raise ValueError("k must be a positive integer")
+    n = len(doc_vectors)
+    if n < 3:
+        return {
+            "schema": HUBNESS_SCHEMA,
+            "analyzed": False,
+            "reason": "too_few_documents",
+            "documents": n,
+        }
+    use_probes = probe_vectors is not None and len(probe_vectors) >= 2
+    norm_docs = [_normalize(v) for v in doc_vectors]
+    queries = [_normalize(v) for v in probe_vectors] if use_probes else norm_docs
+    k_eff = min(k, n if use_probes else n - 1)
+    counts = [0] * n
+    for q_idx, qvec in enumerate(queries):
+        sims = []
+        for d_idx, dvec in enumerate(norm_docs):
+            if not use_probes and d_idx == q_idx:
+                continue
+            sims.append((math.fsum(x * y for x, y in zip(qvec, dvec)), d_idx))
+        sims.sort(key=lambda pair: pair[0], reverse=True)
+        for _, d_idx in sims[:k_eff]:
+            counts[d_idx] += 1
+    total = sum(counts)
+    mean = total / n
+    var = math.fsum((c - mean) ** 2 for c in counts) / n
+    std = math.sqrt(var)
+    skewness = (math.fsum((c - mean) ** 3 for c in counts) / n) / (std ** 3) if std > 1e-12 else 0.0
+    denom_rh = 2.0 * (total - mean)
+    robin_hood = math.fsum(abs(c - mean) for c in counts) / denom_rh if denom_rh > 1e-12 else 0.0
+    ranked = sorted(zip(names, counts), key=lambda pair: (-pair[1], pair[0]))
+    return {
+        "schema": HUBNESS_SCHEMA,
+        "analyzed": True,
+        "documents": n,
+        "queries": len(queries),
+        "source": "querybank_probes" if use_probes else "catalog_leave_one_out",
+        "k": k_eff,
+        "k_occurrence_skewness": round(skewness, 6),
+        "robin_hood_index": round(robin_hood, 6),
+        "max_occurrence": max(counts),
+        "zero_occurrence_docs": sum(1 for c in counts if c == 0),
+        "hubness_warning": skewness > 1.0 or robin_hood > 0.4,
+        "top_hubs": [{"name": name, "occurrences": count} for name, count in ranked[:5]],
+    }
+
+
 def ranked_candidates(client, query, catalog, *, hybrid: bool = True, rrf_k: int = 60, examples=None,
-                      fusion: str = "rrf", fusion_alpha: float = 0.5, bodies=None, lexical_query=None):
+                      fusion: str = "rrf", fusion_alpha: float = 0.5, bodies=None, lexical_query=None,
+                      hubness_norm: str = "off", probe_vectors=None):
     """Retrieve up to 25 candidates and say which retriever supports each one.
 
     Returns (names, found_by). `found_by` maps a name to "dense+bm25" when the
@@ -481,6 +601,8 @@ def ranked_candidates(client, query, catalog, *, hybrid: bool = True, rrf_k: int
     """
     if fusion not in FUSIONS:
         raise ValueError("invalid fusion")
+    if hubness_norm not in HUBNESS_MODES:
+        raise ValueError("invalid hubness_norm")
     query_vector = client.embed([query], query=True)[0]
     vectors = document_vectors(client, catalog, len(query_vector), examples=examples)
     query_length = math.sqrt(math.fsum(x * x for x in query_vector)) or 1.0
@@ -489,8 +611,12 @@ def ranked_candidates(client, query, catalog, *, hybrid: bool = True, rrf_k: int
         length = math.sqrt(math.fsum(x * x for x in vector)) or 1.0
         return math.fsum(x * y for x, y in zip(query_vector, vector)) / (query_length * length)
 
-    ranked = sorted(((name, similarity(vector)) for name, vector in zip(catalog, vectors)),
-                    key=lambda pair: pair[1], reverse=True)
+    raw_sims = [similarity(vector) for vector in vectors]
+    if hubness_norm != "off":
+        dense_vals = hubness_normalize_scores(raw_sims, vectors, probe_vectors, mode=hubness_norm)
+    else:
+        dense_vals = raw_sims
+    ranked = sorted(zip(catalog, dense_vals), key=lambda pair: pair[1], reverse=True)
     order = [name for name, _ in ranked]
     found_by = {name: "dense" for name in order}
     if hybrid:
@@ -508,11 +634,13 @@ def ranked_candidates(client, query, catalog, *, hybrid: bool = True, rrf_k: int
 
 
 def candidates(client, query, catalog, *, hybrid: bool = True, rrf_k: int = 60, examples=None,
-               fusion: str = "rrf", fusion_alpha: float = 0.5, bodies=None, lexical_query=None):
+               fusion: str = "rrf", fusion_alpha: float = 0.5, bodies=None, lexical_query=None,
+               hubness_norm: str = "off", probe_vectors=None):
     """Retrieve up to 25 candidate tools via dense cosine similarity, fused with BM25 when enabled."""
     return ranked_candidates(client, query, catalog, hybrid=hybrid, rrf_k=rrf_k, examples=examples,
                              fusion=fusion, fusion_alpha=fusion_alpha, bodies=bodies,
-                             lexical_query=lexical_query)[0]
+                             lexical_query=lexical_query, hubness_norm=hubness_norm,
+                             probe_vectors=probe_vectors)[0]
 
 
 def filter_reranked(names: list[str], scored: list[tuple[int, float | None]], *,
