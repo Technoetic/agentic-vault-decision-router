@@ -1,6 +1,6 @@
 # 설치와 첫 제출
 
-이미 Agentic Vault를 쓰는 호스트에 이 저장소를 추가로 설치합니다. 호스트가 실행되는 환경에서 `python --version`이 3.10 이상이어야 합니다. 패키지를 설치할 때 별도로 받을 Python 라이브러리는 없습니다. macOS·Linux에서 `python3`만 제공하는 경우 `python3 -m venv .venv`로 가상 환경을 만들고 `source .venv/bin/activate`를 실행한 터미널에서 호스트를 시작할 수 있습니다.
+Claude Code·Codex CLI·Antigravity CLI(`agy`) 호스트에 단독으로 또는 Agentic Vault와 함께 설치합니다. 호스트가 실행되는 환경에서 `python --version`이 3.10 이상이어야 합니다. 패키지를 설치할 때 별도로 받을 Python 라이브러리는 없습니다. macOS·Linux에서 `python3`만 제공하는 경우 `python3 -m venv .venv`로 가상 환경을 만들고 `source .venv/bin/activate`를 실행한 터미널에서 호스트를 시작할 수 있습니다.
 
 **v0.2.0부터 라우터에 필요한 키는 `BIZROUTER_API_KEY` 하나입니다.** 호스트 CLI를 시작할 환경에 이 변수를 설정하면 Jev를 포함한 다섯 모델을 모두 BizRouter를 통해 호출합니다. Claude Code·Codex·Antigravity가 원래 작업을 수행하는 데 필요한 로그인이나 모델 인증은 각 호스트에서 별도로 설정하세요.
 
@@ -109,8 +109,8 @@ GitHub Actions의 **Plugin tests**에서 **Run workflow**를 열어 `verify_host
 
 v0.15.0에서 저장소와 플러그인 공식 이름이 `agentic-vault-decision-router`에서 `decision-router`로 개명되었습니다. 호스트별로 기존 플러그인을 제거한 뒤 새 이름으로 설치하세요.
 
-- **Claude Code:** `claude plugin uninstall agentic-vault-decision-router@agentic-vault-decision-router` 후 위 Claude Code 설치 명령 실행
-- **Codex CLI:** `codex plugin remove agentic-vault-decision-router@agentic-vault-decision-router` 후 위 Codex CLI 설치 명령 실행
+- **Claude Code:** `claude plugin uninstall agentic-vault-decision-router@agentic-vault-decision-router` (필요 시 기존 마켓플레이스 `claude plugin marketplace remove agentic-vault-decision-router` 정리) 후 위 Claude Code 설치 명령 실행
+- **Codex CLI:** `codex plugin remove agentic-vault-decision-router@agentic-vault-decision-router` (필요 시 기존 마켓플레이스 `codex plugin marketplace remove agentic-vault-decision-router` 정리) 후 위 Codex CLI 설치 명령 실행
 - **Antigravity CLI:** `agy plugin uninstall agentic-vault-decision-router` 후 위 Antigravity CLI 설치 명령 실행
 
 기존 설정 파일(`~/.agentic-vault-decision-router/config.json`, `~/.agentic-vault-prompt-router/config.json`), 상태 디렉토리(`~/.agentic-vault-decision-router/state`, `~/.agentic-vault-prompt-router/state`), 환경변수(`AVDR_CONFIG`, `AVDR_STATE_DIR`, `AVPR_CONFIG`, `AVPR_STATE_DIR`)는 새 기본 경로(`~/.decision-router/`, `DR_CONFIG`, `DR_STATE_DIR`)가 없을 때 순서대로 자동 폴백해 읽습니다.

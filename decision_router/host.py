@@ -21,8 +21,12 @@ def _lstat_or_none(path):
         return None
 
 
+def _is_link_or_reparse(info):
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
 def _is_real_dir(info):
-    return stat.S_ISDIR(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & 0x400)
+    return stat.S_ISDIR(info.st_mode) and not _is_link_or_reparse(info)
 
 
 def _resolve_state_dir():
@@ -39,8 +43,14 @@ def _resolve_state_dir():
         return primary
     if _lstat_or_none(primary) is not None:
         return primary
-    for legacy_name in (".agentic-vault-decision-router", ".agentic-vault-prompt-router"):
+    legacy_names = (".agentic-vault-decision-router", ".agentic-vault-prompt-router")
+    for idx, legacy_name in enumerate(legacy_names):
         legacy = Path.home() / legacy_name / "state"
+        legacy_parent = _lstat_or_none(legacy.parent)
+        if legacy_parent is not None and not _is_real_dir(legacy_parent):
+            if _is_link_or_reparse(legacy_parent) or idx < len(legacy_names) - 1:
+                return legacy
+            continue
         if _lstat_or_none(legacy) is not None:
             return legacy
     return primary

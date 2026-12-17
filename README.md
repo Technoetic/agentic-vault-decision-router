@@ -8,7 +8,7 @@
 
 ![Decision Router — Claude Code, Codex, Antigravity의 프롬프트를 판단과 도구 검색으로 연결합니다.](docs/art/hero.svg)
 
-평소처럼 프롬프트를 입력하면 **문서 작성에는 Jev가 작업 유형을 판단하고, 일정 조회에는 OpenToolSearch가 쓸 만한 도구를 찾습니다.** 결과를 받은 Claude Code, Codex 또는 Antigravity CLI(`agy`)가 원래 작업을 이어갑니다. [Agentic Vault](https://github.com/Technoetic/agentic-vault)와 함께 설치하는 플러그인이며, 별도 슬래시 명령 없이 작동합니다.
+평소처럼 프롬프트를 입력하면 **문서 작성에는 Jev가 작업 유형을 판단하고, 일정 조회에는 OpenToolSearch가 쓸 만한 도구를 찾습니다.** 결과를 받은 Claude Code, Codex 또는 Antigravity CLI(`agy`)가 원래 작업을 이어갑니다. 단독으로 설치하거나 [Agentic Vault](https://github.com/Technoetic/agentic-vault)와 함께 설치해 쓸 수 있으며, 별도 슬래시 명령 없이 작동합니다.
 
 **호스트별 설치**　[Claude Code](docs/installation.md#claude-code) · [Codex CLI](docs/installation.md#codex-cli) · [Antigravity CLI](docs/installation.md#antigravity-cli)
 

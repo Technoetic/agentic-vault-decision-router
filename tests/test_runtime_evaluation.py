@@ -101,12 +101,15 @@ class RuntimeEvaluationTests(unittest.TestCase):
             private = Path(tmp) / "private.json"
             private.write_text('{"catalog":[],"allow_selected_text":true}', encoding="utf-8")
             with patch.dict(os.environ, {"DR_CONFIG": str(private), "DR_STATE_DIR": tmp,
-                                         "AVDR_CONFIG": str(private), "AVDR_STATE_DIR": tmp}):
+                                         "AVDR_CONFIG": str(private), "AVDR_STATE_DIR": tmp,
+                                         "AVPR_CONFIG": str(private), "AVPR_STATE_DIR": tmp}):
                 report = evaluate.run_runtime(live=True)
                 self.assertEqual(os.environ["DR_CONFIG"], str(private))
                 self.assertEqual(os.environ["DR_STATE_DIR"], tmp)
                 self.assertEqual(os.environ["AVDR_CONFIG"], str(private))
                 self.assertEqual(os.environ["AVDR_STATE_DIR"], tmp)
+                self.assertEqual(os.environ["AVPR_CONFIG"], str(private))
+                self.assertEqual(os.environ["AVPR_STATE_DIR"], tmp)
                 self.assertEqual(list(Path(tmp).iterdir()), [private])
         self.assertTrue(report["all_pass"], report)
         self.assertEqual(report["total"], 8)

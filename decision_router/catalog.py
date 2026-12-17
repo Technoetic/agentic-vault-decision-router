@@ -13,7 +13,7 @@ import sys
 import time
 
 from .calibration import SettingError
-from .host import RETENTION_SECONDS, _is_real_dir, _lstat_or_none, state_db_path
+from .host import RETENTION_SECONDS, _is_link_or_reparse, _is_real_dir, _lstat_or_none, state_db_path
 from .inputs import contains_private, normalize_for_scan
 
 
@@ -99,11 +99,17 @@ def _resolve_config_path():
     primary = (Path.home() / ".decision-router" / "config.json").expanduser()
     parent_info = _lstat_or_none(primary.parent)
     if parent_info is not None and not _is_real_dir(parent_info):
-        return primary
+        return None
     if _path_exists_lstat(primary):
         return primary
-    for legacy_name in (".agentic-vault-decision-router", ".agentic-vault-prompt-router"):
+    legacy_names = (".agentic-vault-decision-router", ".agentic-vault-prompt-router")
+    for idx, legacy_name in enumerate(legacy_names):
         legacy = (Path.home() / legacy_name / "config.json").expanduser()
+        legacy_parent = _lstat_or_none(legacy.parent)
+        if legacy_parent is not None and not _is_real_dir(legacy_parent):
+            if _is_link_or_reparse(legacy_parent) or idx < len(legacy_names) - 1:
+                return None
+            continue
         if _path_exists_lstat(legacy):
             return legacy
     return primary
@@ -113,6 +119,8 @@ def config():
     """Read the settings file. Errors name what is wrong, never the path or the content."""
     try:
         path = _resolve_config_path()
+        if path is None:
+            return {}
         if not path.is_absolute():
             variable = _config_env_var() or "DR_CONFIG"
             raise SettingError(variable, "an absolute path")
