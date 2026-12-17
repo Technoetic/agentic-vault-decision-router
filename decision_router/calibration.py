@@ -42,10 +42,18 @@ class SettingError(ValueError):
 
 
 _CALIBRATION_KEYS = ("threshold", "min_margin", "models", "escalation_thresholds",
-                     "max_escalations", "cost_budget", "quality_dial")
+                     "max_escalations", "cost_budget", "quality_dial", "venn_abers", "arbitrage_gate")
 _PROFILE_RANGE = ('an object of at most 8 model names, each a list of 1 to 64 bins with only "max_x" and "p" '
                   "from 0 to 1, max_x increasing and p never decreasing")
 _THRESHOLDS_RANGE = "an object of at most 8 model names, each a number above 0 and at most 1"
+_VENN_ABERS_RANGE = ('an object of at most 8 model names, each a list of 1 to 64 intervals with only "max_x", "p0" '
+                     "and \"p1\" from 0 to 1, max_x increasing and p0 not above p1")
+_ARBITRAGE_RANGE = ("an object with only enabled (true or false), max_width (0 to 1) and min_p0 (0 to 1)")
+DEFAULT_ARBITRAGE_GATE = {"enabled": False, "max_width": 0.25, "min_p0": 0.8}
+UNLABELED_BUDGET_SCHEMA = "avdr.unlabeled-budget/1"
+UNLABELED_BUDGET_NOTE = ("The threshold was chosen on an unlabeled local log by a discrete grid search under an escalation-rate "
+                         "budget. It carries no finite-sample guarantee on the error rate of accepted answers; keep the "
+                         "labelled fixed-sequence certification (certify with rows and --alpha/--delta) for that.")
 
 
 @dataclass(frozen=True)
@@ -61,6 +69,10 @@ class CalibrationConfig:
     max_escalations: int = 1
     cost_budget: float | None = None
     quality_dial: str = "balanced"
+    # Venn-Abers multiprobability intervals per model (fit_profile apply block) and
+    # the opt-in Conformal Arbitrage gate that escalates wide or low-p0 judgments.
+    venn_abers: dict = field(default_factory=dict)
+    arbitrage_gate: dict = field(default_factory=lambda: dict(DEFAULT_ARBITRAGE_GATE))
 
 
 def strength(answer: dict) -> float:
@@ -256,6 +268,42 @@ def load_config(settings: dict) -> CalibrationConfig:
             prev_x, prev_p = x_val, p_val
             parsed.append({"max_x": x_val, "p": p_val})
         profiles[model_name] = parsed
+    venn_raw = raw.get("venn_abers", {})
+    if not isinstance(venn_raw, dict) or len(venn_raw) > 8:
+        raise SettingError("calibration.venn_abers", _VENN_ABERS_RANGE)
+    venn_abers = {}
+    for model_name, intervals_raw in venn_raw.items():
+        if (not isinstance(model_name, str) or not isinstance(intervals_raw, list)
+                or not 1 <= len(intervals_raw) <= MAX_BINS):
+            raise SettingError("calibration.venn_abers", _VENN_ABERS_RANGE)
+        parsed_intervals = []
+        prev_x = -1.0
+        for row in intervals_raw:
+            if not isinstance(row, dict) or set(row) != {"max_x", "p0", "p1"}:
+                raise SettingError("calibration.venn_abers", _VENN_ABERS_RANGE)
+            if not all(_valid_prob(row[key]) for key in ("max_x", "p0", "p1")):
+                raise SettingError("calibration.venn_abers", _VENN_ABERS_RANGE)
+            x_val, p0_val, p1_val = float(row["max_x"]), float(row["p0"]), float(row["p1"])
+            if x_val <= prev_x or p0_val > p1_val:
+                raise SettingError("calibration.venn_abers", _VENN_ABERS_RANGE)
+            prev_x = x_val
+            parsed_intervals.append({"max_x": x_val, "p0": p0_val, "p1": p1_val})
+        venn_abers[model_name] = parsed_intervals
+    arbitrage_raw = raw.get("arbitrage_gate")
+    arbitrage_gate = dict(DEFAULT_ARBITRAGE_GATE)
+    if arbitrage_raw is not None:
+        if not isinstance(arbitrage_raw, dict) or set(arbitrage_raw) - {"enabled", "max_width", "min_p0"}:
+            raise SettingError("calibration.arbitrage_gate", _ARBITRAGE_RANGE)
+        if "enabled" in arbitrage_raw and type(arbitrage_raw["enabled"]) is not bool:
+            raise SettingError("calibration.arbitrage_gate", _ARBITRAGE_RANGE)
+        for key in ("max_width", "min_p0"):
+            if key in arbitrage_raw and not _valid_prob(arbitrage_raw[key]):
+                raise SettingError("calibration.arbitrage_gate", _ARBITRAGE_RANGE)
+        arbitrage_gate = {
+            "enabled": arbitrage_raw.get("enabled", False),
+            "max_width": float(arbitrage_raw.get("max_width", DEFAULT_ARBITRAGE_GATE["max_width"])),
+            "min_p0": float(arbitrage_raw.get("min_p0", DEFAULT_ARBITRAGE_GATE["min_p0"])),
+        }
     return CalibrationConfig(
         threshold=float(threshold),
         min_margin=float(min_margin) if min_margin is not None else None,
@@ -264,6 +312,8 @@ def load_config(settings: dict) -> CalibrationConfig:
         max_escalations=max_escalations,
         cost_budget=float(cost_budget) if cost_budget is not None else None,
         quality_dial=dial_name,
+        venn_abers=venn_abers,
+        arbitrage_gate=arbitrage_gate,
     )
 
 
@@ -304,6 +354,130 @@ def should_escalate(answer: dict, *, model: str, cal: CalibrationConfig,
         if m is not None and m < cal.min_margin:
             return True
     return False
+
+
+def venn_abers_lookup(score: float, intervals: list[dict] | None) -> dict | None:
+    """Return the stored Venn-Abers interval whose max_x covers `score`, else the last one."""
+    if not intervals:
+        return None
+    value = max(0.0, min(1.0, float(score)))
+    for entry in intervals:
+        if value <= entry["max_x"]:
+            return entry
+    return intervals[-1]
+
+
+def arbitrage_decision(answer: dict, model: str, cal: CalibrationConfig) -> dict | None:
+    """Evaluate the opt-in Conformal Arbitrage gate for one first judgment.
+
+    Returns None when the gate is disabled or the model has no Venn-Abers
+    interval profile (so a user who only turns the setting on is untouched).
+    Otherwise returns only numbers and a fixed reason word: ``ok``, ``width``,
+    ``min_p0`` or ``width_and_min_p0``.
+    """
+    gate = cal.arbitrage_gate or DEFAULT_ARBITRAGE_GATE
+    if not gate.get("enabled", False):
+        return None
+    entry = venn_abers_lookup(strength(answer), cal.venn_abers.get(model))
+    if entry is None:
+        return None
+    p0 = float(entry["p0"])
+    p1 = float(entry["p1"])
+    width = p1 - p0
+    too_wide = width > float(gate.get("max_width", DEFAULT_ARBITRAGE_GATE["max_width"]))
+    low_p0 = p0 < float(gate.get("min_p0", DEFAULT_ARBITRAGE_GATE["min_p0"]))
+    if too_wide and low_p0:
+        reason = "width_and_min_p0"
+    elif too_wide:
+        reason = "width"
+    elif low_p0:
+        reason = "min_p0"
+    else:
+        reason = "ok"
+    return {"p0": round(p0, 6), "p1": round(p1, 6), "width": round(width, 6), "reason": reason}
+
+
+def unlabeled_budget_search(rows, *, rate: float, grid=None) -> dict:
+    """Pick a threshold on an unlabeled (s_jev, s_gemini, agreed) log within an escalation budget.
+
+    C3PO-style probabilistic cost constraint (arXiv:2511.07396): escalate when
+    s_jev < threshold; among thresholds whose escalation rate stays at or below
+    ``rate``, choose the one with the lowest disagreement rate among accepted
+    rows (ties: lower escalation rate, then higher threshold). This is a
+    discrete search on unlabeled data and reports ``guarantee: none``.
+    """
+    if type(rate) not in (int, float) or not math.isfinite(rate) or not 0.0 <= float(rate) <= 1.0:
+        raise ValueError("--unlabeled-budget must be a number from 0 to 1")
+    sequence = DEFAULT_CERTIFY_GRID if grid is None else tuple(grid)
+    if not 1 <= len(sequence) <= MAX_CERTIFY_GRID:
+        raise ValueError("invalid grid")
+    previous = math.inf
+    for value in sequence:
+        if type(value) not in (int, float) or not 0.0 < value <= 1.0 or value >= previous:
+            raise ValueError("certification grid must be strictly descending in (0, 1]")
+        previous = value
+    if not isinstance(rows, (list, tuple)):
+        raise ValueError("rows must be a JSON list")
+    parsed = []
+    for row in rows:
+        if isinstance(row, dict) and set(row) == {"s_jev", "s_gemini", "agreed"}:
+            s_jev, s_gemini, agreed = row["s_jev"], row["s_gemini"], row["agreed"]
+        elif isinstance(row, (list, tuple)) and len(row) == 3:
+            s_jev, s_gemini, agreed = row
+        else:
+            raise ValueError("rows must be {s_jev, s_gemini, agreed} objects or 3-item lists")
+        if not _valid_prob(s_jev) or not _valid_prob(s_gemini):
+            raise ValueError("scores must be numbers from 0 to 1")
+        if type(agreed) is bool:
+            agree = agreed
+        elif type(agreed) is int and agreed in (0, 1):
+            agree = bool(agreed)
+        else:
+            raise ValueError("agreed must be true/false or 1/0")
+        parsed.append((float(s_jev), float(s_gemini), agree))
+        if len(parsed) > MAX_CERTIFY_PAIRS:
+            raise ValueError("too many rows")
+    n = len(parsed)
+    result = {
+        "schema": UNLABELED_BUDGET_SCHEMA,
+        "guarantee": "none",
+        "rate": float(rate),
+        "threshold": None,
+        "samples": n,
+        "escalated": 0,
+        "accepted": 0,
+        "escalation_rate": None,
+        "disagreements": 0,
+        "disagreement_rate": None,
+        "tested": 0,
+        "reason": None,
+        "note": UNLABELED_BUDGET_NOTE,
+    }
+    if n == 0:
+        result["reason"] = "no_rows"
+        return result
+    best = None
+    for step in sequence:
+        escalated = sum(1 for s_jev, _, _ in parsed if s_jev < step)
+        esc_rate = escalated / n
+        if esc_rate > float(rate) + 1e-12:
+            continue
+        accepted_rows = [agreed for s_jev, _, agreed in parsed if s_jev >= step]
+        accepted = len(accepted_rows)
+        disagreements = sum(1 for agreed in accepted_rows if not agreed)
+        disagreement_rate = disagreements / accepted if accepted else 0.0
+        result["tested"] += 1
+        key = (round(disagreement_rate, 12), round(esc_rate, 12), -float(step))
+        if best is None or key < best[0]:
+            best = (key, {"threshold": float(step), "escalated": escalated, "accepted": accepted,
+                          "escalation_rate": round(esc_rate, 6), "disagreements": disagreements,
+                          "disagreement_rate": round(disagreement_rate, 6)})
+    if best is None:
+        result["reason"] = "no_threshold_within_budget"
+        return result
+    result.update(best[1])
+    result["reason"] = "searched"
+    return result
 
 
 def meta_score(answer: dict, model: str, cal: CalibrationConfig) -> float:

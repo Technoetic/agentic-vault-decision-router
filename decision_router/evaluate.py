@@ -18,7 +18,7 @@ import tempfile
 import time
 from unittest.mock import patch
 
-from . import cache, calibration, catalog, certify, host, inputs, monitor, providers, router, shadow
+from . import cache, calibration, catalog, certify, fit_profile, host, inputs, monitor, providers, router, shadow
 from .host import state_db_path
 from .providers import EMBED, GEMINI, JEV, RERANK, WIZ
 
@@ -46,6 +46,12 @@ MAX_LABEL_BYTES = 4 * 1024 * 1024
 MAX_LABEL_ITEMS = 2000
 MAX_LIVE_QUERY_EMBEDDINGS = 100
 LIVE_CALL_SECONDS = 20.0
+# --tool-retrieval: fixed seed and permutation count so the null baseline reproduces.
+TOOL_RETRIEVAL_SEED = 20261217
+TOOL_RETRIEVAL_PERMUTATIONS = 200
+TOOL_RETRIEVAL_SCHEMA = "avdr.tool-retrieval-report/1"
+TOOL_RETRIEVAL_BOOST_CAP = 0.06
+TOOL_RETRIEVAL_EXACT_NULL_LEVEL = 0.05
 
 
 @dataclass(frozen=True)
@@ -399,6 +405,194 @@ def _eval_tool_retrieval(section: dict) -> dict:
         "abstention_precision": round(prec, 4),
         "abstention_recall": round(rec, 4),
         "abstention_confusion": {"tp": tp_abs, "fp": fp_abs, "fn": fn_abs, "tn": tn_abs},
+    }
+
+
+def _tool_retrieval_order(records, examples, case, *, fusion, dense_order=None, usage_counts=None,
+                          boost_cap=0.0, exact_name=False):
+    order_in = case["dense_rank"] if dense_order is None else dense_order
+    if exact_name:
+        matched = catalog.match_exact_names(case["query"], records)
+        if matched:
+            return matched
+    cosine = {name: 1.0 / math.sqrt(1.0 + idx * idx) for idx, name in enumerate(order_in)}
+    lex = catalog.bm25_scores(case["query"], records, examples=examples)
+    order, fused_scores = catalog.fusion_order_scores(order_in, cosine, lex, fusion=fusion, rrf_k=60, alpha=0.5)
+    if usage_counts and boost_cap > 0.0:
+        order, _ = catalog.apply_usage_boost(order, fused_scores, usage_counts, cap=boost_cap)
+    return order
+
+
+def _tool_retrieval_scores(records, examples, cases, variant, *, dense_orders=None):
+    total = max(1, len(cases))
+    mrr = 0.0
+    hits = 0
+    for idx, case in enumerate(cases):
+        dense_order = None if dense_orders is None else dense_orders[idx]
+        order = _tool_retrieval_order(records, examples, case, dense_order=dense_order, **variant)
+        target = case["expected"]
+        mrr += _mrr_at_k(order, target, 3)
+        hits += int(target in order[:3])
+    return {"mrr_at_3": round(mrr / total, 6), "recall_at_3": round(hits / total, 6), "hits_at_3": hits}
+
+
+def _null_summary(observed, null_values, *, level=TOOL_RETRIEVAL_EXACT_NULL_LEVEL):
+    values = sorted(float(value) for value in null_values)
+    n = len(values)
+    if not n:
+        return {"observed_delta": observed, "null_mean": 0.0, "null_quantile_low": 0.0,
+                "null_quantile_high": 0.0, "p_value": 1.0, "within_null": True, "verdict": "no_improvement"}
+    low_idx = max(0, int(level / 2 * n))
+    high_idx = min(n - 1, int((1.0 - level / 2) * n))
+    q_low, q_high = values[low_idx], values[high_idx]
+    p_value = (sum(1 for value in values if value >= observed - 1e-12) + 1) / (n + 1)
+    within = q_low - 1e-12 <= observed <= q_high + 1e-12
+    verdict = "no_improvement" if observed <= 0.0 or within or p_value > level else "improvement_exceeds_null"
+    return {
+        "observed_delta": round(float(observed), 6),
+        "null_mean": round(math.fsum(values) / n, 6),
+        "null_quantile_low": round(q_low, 6),
+        "null_quantile_high": round(q_high, 6),
+        "p_value": round(p_value, 6),
+        "within_null": bool(within),
+        "verdict": verdict,
+    }
+
+
+def _synthetic_vectors(records, cases):
+    doc_vectors = []
+    for raw in records.values():
+        parsed = json.loads(raw)
+        doc_vectors.append(_features(parsed["name"] + " " + parsed["description"]))
+    query_vectors = [_features(case["query"]) for case in cases]
+    return doc_vectors, query_vectors
+
+
+def evaluate_tool_retrieval(dataset_path: Path = DEFAULT_DATASET, *, permutations: int = TOOL_RETRIEVAL_PERMUTATIONS,
+                            seed: int = TOOL_RETRIEVAL_SEED) -> dict:
+    """Offline on/off comparison of v0.14.0 tool-retrieval upgrades with a permutation null baseline.
+
+    Compares usage_boost_cap (0.06), exact-name fast path and peak-rank fusion
+    against the v0.13.0 rrf baseline on the same eval/dataset.json hybrid_cases
+    fixture. For each change, rankings are N times randomly permuted with
+    random.Random(seed) to build a null distribution of the improvement; an
+    observed gain inside the null is reported as no_improvement. Sends nothing.
+    """
+    data = json.loads(Path(dataset_path).read_text(encoding="utf-8"))
+    section = data["tool_retrieval"]
+    records, examples = catalog.entries_with_examples({"catalog": section["catalog"]})
+    cases = list(section["hybrid_cases"])
+    usage_counts = {}
+    for case in cases:
+        usage_counts[case["expected"]] = usage_counts.get(case["expected"], 0) + 1
+    variants = {
+        "baseline_rrf_off": {"fusion": "rrf"},
+        "usage_boost_on": {"fusion": "rrf", "usage_counts": usage_counts,
+                          "boost_cap": TOOL_RETRIEVAL_BOOST_CAP},
+        "exact_name_fast_path_on": {"fusion": "rrf", "exact_name": True},
+        "peak_fusion_on": {"fusion": "peak"},
+    }
+    observed = {name: _tool_retrieval_scores(records, examples, cases, variant)
+                for name, variant in variants.items()}
+    baseline = observed["baseline_rrf_off"]
+    comparisons = {"usage_boost_on": "baseline_rrf_off", "exact_name_fast_path_on": "baseline_rrf_off",
+                   "peak_fusion_on": "baseline_rrf_off"}
+    null_deltas = {name: {"mrr_at_3": [], "recall_at_3": []} for name in comparisons}
+    rng = random.Random(seed)
+    for _ in range(permutations):
+        dense_orders = []
+        for case in cases:
+            shuffled = list(case["dense_rank"])
+            rng.shuffle(shuffled)
+            dense_orders.append(shuffled)
+        base_scores = _tool_retrieval_scores(records, examples, cases, variants["baseline_rrf_off"],
+                                             dense_orders=dense_orders)
+        for name in comparisons:
+            variant_scores = _tool_retrieval_scores(records, examples, cases, variants[name],
+                                                    dense_orders=dense_orders)
+            null_deltas[name]["mrr_at_3"].append(variant_scores["mrr_at_3"] - base_scores["mrr_at_3"])
+            null_deltas[name]["recall_at_3"].append(variant_scores["recall_at_3"] - base_scores["recall_at_3"])
+    for name, variant in variants.items():
+        scores = observed[name]
+        scores["delta_vs_baseline"] = {
+            "mrr_at_3": round(scores["mrr_at_3"] - baseline["mrr_at_3"], 6),
+            "recall_at_3": round(scores["recall_at_3"] - baseline["recall_at_3"], 6),
+        } if name != "baseline_rrf_off" else {"mrr_at_3": 0.0, "recall_at_3": 0.0}
+        scores["variant"] = variant
+    permutation_null = {}
+    for name in comparisons:
+        entry = {}
+        for metric in ("mrr_at_3", "recall_at_3"):
+            entry[metric] = _null_summary(observed[name]["delta_vs_baseline"][metric],
+                                          null_deltas[name][metric])
+        permutation_null[name] = entry
+    # Familiarity tiers over the same fixture using deterministic stand-in vectors (no API calls).
+    doc_vectors, query_vectors = _synthetic_vectors(records, cases)
+    k = min(catalog.DEFAULT_FAMILIARITY["k"], max(1, len(doc_vectors)))
+    thresholds = catalog.familiarity_thresholds(doc_vectors, k=k) or {
+        "k": k, "familiar_max": catalog.DEFAULT_FAMILIARITY["familiar_max"],
+        "related_max": catalog.DEFAULT_FAMILIARITY["related_max"],
+    }
+    tier_rows = {}
+    for idx, case in enumerate(cases):
+        distance = catalog.knn_density(query_vectors[idx], doc_vectors, k=k)
+        tier = catalog.classify_familiarity(distance, familiar_max=thresholds["familiar_max"],
+                                            related_max=thresholds["related_max"])
+        order = _tool_retrieval_order(records, examples, case, fusion="rrf")
+        target = case["expected"]
+        row = tier_rows.setdefault(tier, {"n": 0, "hits_at_3": 0, "mrr_sum": 0.0})
+        row["n"] += 1
+        row["hits_at_3"] += int(target in order[:3])
+        row["mrr_sum"] += _mrr_at_k(order, target, 3)
+    familiarity_tiers = {
+        "scope": "Deterministic stand-in vectors from the fixture text; tiers only, no API calls.",
+        "thresholds": thresholds,
+        "tiers": {tier: {"n": row["n"], "recall_at_3": round(row["hits_at_3"] / row["n"], 6),
+                         "mrr_at_3": round(row["mrr_sum"] / row["n"], 6)}
+                 for tier, row in sorted(tier_rows.items())},
+        "counts": {tier: row["n"] for tier, row in sorted(tier_rows.items())},
+    }
+    # Stratified calibration metrics by familiarity tier on the calibration_cascade fixture.
+    cal_section = data.get("calibration_cascade")
+    stratified_calibration = None
+    if isinstance(cal_section, dict) and cal_section.get("validation") and cal_section.get("test"):
+        val = cal_section["validation"]
+        test = cal_section["test"]
+        val_vecs = [[float(r["raw_conf"]), float(r["margin"]), float(r["surface_difficulty"])] for r in val]
+        test_vecs = [[float(r["raw_conf"]), float(r["margin"]), float(r["surface_difficulty"])] for r in test]
+        cal_k = min(catalog.DEFAULT_FAMILIARITY["k"], len(val_vecs))
+        cal_thresholds = catalog.familiarity_thresholds(val_vecs, k=cal_k) or {
+            "familiar_max": catalog.DEFAULT_FAMILIARITY["familiar_max"],
+            "related_max": catalog.DEFAULT_FAMILIARITY["related_max"],
+        }
+        tiers = []
+        for vec in test_vecs:
+            distance = catalog.knn_density(vec, val_vecs, k=cal_k)
+            tiers.append(catalog.classify_familiarity(distance, familiar_max=cal_thresholds["familiar_max"],
+                                                      related_max=cal_thresholds["related_max"]))
+        profile = calibration.fit_isotonic([(row["raw_conf"], row["weak_ok"]) for row in val])
+        predictions = [calibration.calibrate_score(row["raw_conf"], profile) for row in test]
+        labels = [int(row["weak_ok"]) for row in test]
+        stratified_calibration = fit_profile.stratified_metrics(predictions, labels, tiers, threshold=0.8)
+        stratified_calibration["source"] = "calibration_cascade.test tiered by k-NN distance to validation rows"
+    return {
+        "schema": TOOL_RETRIEVAL_SCHEMA,
+        "scope": "Report-only offline comparison on eval/dataset.json hybrid_cases. Nothing is sent; no user data.",
+        "fixture": {"cases": len(cases), "catalog_entries": len(records), "queries_naming_expected":
+                    sum(case["expected"] in case["query"] for case in cases)},
+        "boost_cap": TOOL_RETRIEVAL_BOOST_CAP,
+        "usage_counts": usage_counts,
+        "seed": seed,
+        "permutations": permutations,
+        "variants": observed,
+        "permutation_null": permutation_null,
+        "familiarity_tiers": familiarity_tiers,
+        "familiarity_stratified_calibration": stratified_calibration,
+        "notes": [
+            "A positive delta inside the permutation null quantiles (or p_value above 0.05) is reported as no_improvement.",
+            "The permutation null shuffles each case's dense_rank list with random.Random(seed).",
+            "All four variants use the same 8-entry fixture catalog; results are not a live model measurement.",
+        ],
     }
 
 
@@ -1612,6 +1806,9 @@ def main(argv=None) -> int:
     mode.add_argument("--hubness", action="store_true",
                       help="Report k-occurrence hubness diagnostics over locally cached catalog "
                            "vectors (CSLS / QB-Norm diagnostic). Sends nothing.")
+    mode.add_argument("--tool-retrieval", action="store_true",
+                      help="Offline on/off comparison of usage_boost_cap, exact-name fast path and peak-rank "
+                           "fusion on the tool_retrieval fixture, with a seeded permutation null. Sends nothing.")
     parser.add_argument("--compare-fusion", metavar="LABELS.json",
                         help='Compare RRF and convex fusion on your labelled queries ([{"query": ..., '
                              '"gold": "tool.name"}, ...]) and your catalog. Sends nothing without --live.')
@@ -1642,8 +1839,12 @@ def main(argv=None) -> int:
         parser.error("--alpha requires --monitor or --ope")
     if args.alphas is not None and not args.compare_fusion:
         parser.error("--alphas requires --compare-fusion")
-    if args.compare_fusion and (args.telemetry or args.ope or args.monitor or args.hubness):
-        parser.error("--compare-fusion cannot be combined with --telemetry, --ope, --monitor or --hubness")
+    if args.compare_fusion and (args.telemetry or args.ope or args.monitor or args.hubness or args.tool_retrieval):
+        parser.error("--compare-fusion cannot be combined with --telemetry, --ope, --monitor, --hubness or --tool-retrieval")
+    if args.tool_retrieval:
+        report = evaluate_tool_retrieval()
+        _print_json(report)
+        return 0
     if args.hubness:
         report, code = evaluate_hubness()
         _print_json(report)

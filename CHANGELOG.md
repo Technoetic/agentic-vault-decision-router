@@ -4,6 +4,17 @@ Release notes for each version live in [`docs/releases/`](docs/releases/).
 This file is an index; the linked note is the record of what changed, what
 was verified, and what the limits are.
 
+## v0.14.0
+
+- Venn-Abers Conformal Arbitrage opt-in gate (`calibration.arbitrage_gate`)
+  and unlabeled budget search (`certify --unlabeled-budget`).
+- MCP tool-search guardrails: bounded `usage_boost_cap`, exact-name fast path,
+  report-only `catalog_digest`, `fusion: "peak"`, and `evaluate --tool-retrieval`
+  with a seeded permutation null.
+- Embedding k-NN density familiarity tiers, stratified metrics, and opt-in
+  `ood_escalate`.
+- Details: [docs/releases/v0.14.0.md](docs/releases/v0.14.0.md)
+
 ## v0.12.0
 
 - Calibration profile auto-fit command (`fit_profile`): Beta, Platt,

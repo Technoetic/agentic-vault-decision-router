@@ -338,6 +338,66 @@ def net_benefit(predictions: list[float], labels: list[int], threshold: float) -
     }
 
 
+def stratified_metrics(predictions: list[float], labels: list[int], tiers: list[str], *,
+                       threshold: float = calibration.DEFAULT_THRESHOLD) -> dict:
+    """Per-familiarity-tier error rate, Brier, ECE and net benefit (BioQ potency_model convention).
+
+    Counts and sums across tiers add up to the totals: the sum of tier `n` is
+    `totals.n`, the sum of tier `errors` is `totals.errors`, and the sum of tier
+    `brier_sum` equals `totals.brier_sum` (so the weighted mean Brier matches).
+    """
+    if not predictions or len(predictions) != len(labels) or len(predictions) != len(tiers):
+        raise ValueError("predictions, labels and tiers must have the same non-zero length")
+    if type(threshold) not in (int, float) or not math.isfinite(threshold) \
+            or not 0.0 < threshold < 1.0:
+        raise ValueError("threshold must be above 0 and below 1")
+    grouped: dict[str, list[tuple[float, int]]] = {}
+    for predicted, label, tier in zip(predictions, labels, tiers):
+        if type(predicted) not in (int, float) or not math.isfinite(predicted) \
+                or not 0.0 <= predicted <= 1.0:
+            raise ValueError("predictions must be numbers from 0 to 1")
+        if type(label) is bool:
+            label = int(label)
+        if type(label) is not int or label not in (0, 1):
+            raise ValueError("labels must be true/false or 1/0")
+        if not isinstance(tier, str) or not tier:
+            raise ValueError("tiers must be non-empty strings")
+        grouped.setdefault(tier, []).append((float(predicted), label))
+
+    def summary(rows: list[tuple[float, int]]) -> dict:
+        n = len(rows)
+        preds = [p for p, _ in rows]
+        labs = [y for _, y in rows]
+        errors = sum(1 - y for y in labs)
+        brier_sum = math.fsum((p - y) ** 2 for p, y in rows)
+        return {
+            "n": n,
+            "errors": errors,
+            "error_rate": round(errors / n, 8) if n else None,
+            "brier_sum": round(brier_sum, 8),
+            "brier": round(brier_sum / n, 8) if n else None,
+            "ece": round(calibration.expected_calibration_error(list(zip(preds, labs)), bins=10), 8) if n else None,
+            "net_benefit": net_benefit(preds, labs, float(threshold)) if n else None,
+        }
+
+    all_rows = [pair for rows in grouped.values() for pair in rows]
+    return {
+        "threshold": float(threshold),
+        "tiers": {tier: summary(grouped[tier]) for tier in sorted(grouped)},
+        "totals": summary(all_rows),
+        "note": ("Per-tier counts and sums add up to the totals; ECE is computed within each tier's own rows "
+                 "and is not additive."),
+    }
+
+
+def _venn_abers_profile(rows: list[tuple[float, int]]) -> list[dict]:
+    """Venn-Abers intervals on a fixed 64-point score grid, in the settings profile shape."""
+    grid = [round(index / PROFILE_BINS, 6) for index in range(1, PROFILE_BINS + 1)]
+    intervals = venn_abers_intervals(rows, grid)
+    return [{"max_x": entry["score"], "p0": round(entry["p0"], 6), "p1": round(entry["p1"], 6)}
+            for entry in intervals]
+
+
 def _pava_exact_with_virtual(sorted_grouped: list[tuple[float, float, float]],
                              query_x: float, virtual_y: float) -> float:
     """Exact Pool-Adjacent-Violators isotonic value at ``query_x`` with virtual label ``virtual_y``."""
@@ -455,9 +515,16 @@ def _class_counts(rows: list[tuple[float, int]]) -> tuple[int, int]:
 
 
 def fit_profile(pairs, *, model: str = JEV, validation_fraction: float = 0.3,
-                threshold: float = calibration.DEFAULT_THRESHOLD) -> dict:
+                threshold: float = calibration.DEFAULT_THRESHOLD, tiers=None) -> dict:
     """Select and refit a calibration profile from chronological labelled rows."""
     rows = validate_pairs(pairs)
+    tier_rows = None
+    if tiers is not None:
+        if not isinstance(tiers, (list, tuple)) or len(tiers) != len(rows):
+            raise ValueError("tiers must be a list with one tier name per row")
+        if any(not isinstance(tier, str) or not tier for tier in tiers):
+            raise ValueError("tiers must be non-empty strings")
+        tier_rows = list(tiers)
     if type(validation_fraction) not in (int, float) or not math.isfinite(validation_fraction) \
             or not 0.2 <= validation_fraction <= 0.5:
         raise ValueError("validation fraction must be from 0.2 to 0.5")
@@ -553,6 +620,7 @@ def fit_profile(pairs, *, model: str = JEV, validation_fraction: float = 0.3,
     method = selected["method"]
     _, validation_predictions = fitted[method]
     final_params, final_bins = _fit_candidate(method, rows)
+    final_venn_abers = _venn_abers_profile(rows)
     thresholds = sorted(set(_NET_BENEFIT_THRESHOLDS) | {round(float(threshold), 6)})
     result.update(
         accepted=True,
@@ -580,8 +648,12 @@ def fit_profile(pairs, *, model: str = JEV, validation_fraction: float = 0.3,
             "data_sha256": result["data_sha256"],
             "samples": len(rows),
         },
-        apply={"calibration": {"models": {model: final_bins}}},
+        apply={"calibration": {"models": {model: final_bins},
+                               "venn_abers": {model: final_venn_abers}}},
     )
+    if tier_rows is not None:
+        result["stratified_validation"] = stratified_metrics(
+            validation_predictions, validation_labels, tier_rows[-validation_count:], threshold=float(threshold))
     return result
 
 
@@ -609,13 +681,20 @@ def main(argv=None) -> int:
     parser.add_argument("--threshold", type=float, default=calibration.DEFAULT_THRESHOLD,
                         help="Threshold emphasised in net-benefit reporting "
                              "(default: %(default)s).")
+    parser.add_argument("--tiers", metavar="TIERS.json",
+                        help="Optional JSON list of familiarity tier names, one per input row; adds stratified "
+                             "validation metrics (error rate, Brier, ECE, net benefit) beside the overall ones.")
     args = parser.parse_args(argv)
     try:
+        tiers = None
+        if args.tiers is not None:
+            tiers = _load_pairs(Path(args.tiers))
         result = fit_profile(
             _load_pairs(Path(args.pairs)),
             model=args.model,
             validation_fraction=args.validation_fraction,
             threshold=args.threshold,
+            tiers=tiers,
         )
     except (OSError, ValueError, RecursionError) as error:
         print(json.dumps({"error": str(error) or type(error).__name__}, ensure_ascii=True))

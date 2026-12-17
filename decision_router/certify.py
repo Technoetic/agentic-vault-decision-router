@@ -434,6 +434,10 @@ def main(argv=None) -> int:
     parser.add_argument("--planned-runs", type=int, metavar="M",
                         help="Certify with delta / M, rounded down, for M runs or models planned before any "
                              "label was seen. Prints both deltas.")
+    parser.add_argument("--unlabeled-budget", type=float, metavar="RATE",
+                        help="Opt-in C3PO-style search on an unlabeled log of {s_jev, s_gemini, agreed} rows: "
+                             "pick the threshold within escalation rate RATE with the fewest agreements false "
+                             "among accepted rows. Reports guarantee none (avdr.unlabeled-budget/1).")
     parser.add_argument("--top", type=float, help="Highest threshold tried (default 0.99).")
     parser.add_argument("--bottom", type=float, help="Lowest threshold tried (default 0.5).")
     parser.add_argument("--step", type=float, help="Distance between tried thresholds (default 0.01).")
@@ -445,9 +449,23 @@ def main(argv=None) -> int:
     try:
         if args.check is not None:
             if any(value is not None for value in
-                   (args.alpha, args.delta, args.max_escalation, args.planned_runs, args.top, args.bottom, args.step)):
+                   (args.alpha, args.delta, args.max_escalation, args.planned_runs, args.top, args.bottom, args.step,
+                    args.unlabeled_budget)):
                 raise ValueError("--check takes only the rows file, the certificate and --model")
             return _check(Path(args.pairs), Path(args.check), args.model)
+        if args.unlabeled_budget is not None:
+            if any(value is not None for value in (args.alpha, args.delta, args.max_escalation,
+                                                   args.planned_runs)):
+                raise ValueError("--unlabeled-budget takes only the rows file, the rate, grid options and --model")
+            rows = _load_json(Path(args.pairs))
+            grid = _grid(args.top, args.bottom, args.step)
+            result = calibration.unlabeled_budget_search(rows, rate=args.unlabeled_budget, grid=grid)
+            if result["threshold"] is not None:
+                setting = ({"escalation_thresholds": {args.model: result["threshold"]}} if args.model
+                           else {"threshold": result["threshold"]})
+                result["apply"] = {"calibration": setting}
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
         pairs = _load_pairs(Path(args.pairs))
         grid = _grid(args.top, args.bottom, args.step)
         delta = 0.1 if args.delta is None else args.delta
