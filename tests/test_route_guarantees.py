@@ -16,7 +16,7 @@ class SubmissionGuarantees(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.state = Path(tmp.name)
-        env = patch.dict(os.environ, {"AVDR_STATE_DIR": tmp.name, "BIZROUTER_API_KEY": "unit-only-credential"})
+        env = patch.dict(os.environ, {"DR_STATE_DIR": tmp.name, "BIZROUTER_API_KEY": "unit-only-credential"})
         env.start()
         self.addCleanup(env.stop)
         self.settings = {"telemetry": True}

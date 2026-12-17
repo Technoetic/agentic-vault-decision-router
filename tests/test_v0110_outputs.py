@@ -62,7 +62,7 @@ def run_scenario(settings, prompt, answers=(), *, key=True, scores=None, rerank_
     settings file reader runs (see `env_extra`).
     """
     with tempfile.TemporaryDirectory() as tmp:
-        env = {"AVDR_STATE_DIR": tmp, **(env_extra or {})}
+        env = {"DR_STATE_DIR": tmp, **(env_extra or {})}
         if key:
             env["BIZROUTER_API_KEY"] = "unit-only-credential"
         queue = []
@@ -621,7 +621,7 @@ class ToolFootnoteTests(unittest.TestCase):
                 return [[1.0, float(i % 7) + 1.0] for i, _ in enumerate(texts)]
 
         records = {f"t{i}": json.dumps({"name": f"t{i}", "description": f"tool {i}"}) for i in range(40)}
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"AVDR_STATE_DIR": tmp}):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"DR_STATE_DIR": tmp}):
             names, _ = catalog.ranked_candidates(Vectors(), "tool", records)
         self.assertEqual(len(names), catalog.SHORTLIST_SIZE)
 
@@ -780,24 +780,28 @@ class SettingErrorTests(unittest.TestCase):
                 path.write_bytes(content)
                 with self.subTest(index=index):
                     message, failed, _, _ = run_scenario(None, "회의 안내문을 작성해 줘", [("write", 0.95)],
-                                                         env_extra={"AVDR_CONFIG": str(path)})
+                                                         env_extra={"DR_CONFIG": str(path)})
                     self.check(message, failed, key, f"a UTF-8 JSON object of at most {catalog.MAX_CONFIG_BYTES} bytes",
                                ["zzsecret", "settings-", tmp])
 
     def test_relative_and_unreadable_paths(self):
         message, failed, _, _ = run_scenario(None, "회의 안내문을 작성해 줘", [("write", 0.95)],
-                                             env_extra={"AVDR_CONFIG": "zzrelative/settings.json"})
+                                             env_extra={"DR_CONFIG": "zzrelative/settings.json"})
+        self.check(message, failed, "DR_CONFIG", "an absolute path", ["zzrelative"])
+        message, failed, _, _ = run_scenario(None, "회의 안내문을 작성해 줘", [("write", 0.95)],
+                                             env_extra={"AVDR_CONFIG": "zzrelative/settings.json"},
+                                             env_drop=("DR_CONFIG",))
         self.check(message, failed, "AVDR_CONFIG", "an absolute path", ["zzrelative"])
         message, failed, _, _ = run_scenario(None, "회의 안내문을 작성해 줘", [("write", 0.95)],
                                              env_extra={"AVPR_CONFIG": "zzrelative/settings.json"},
-                                             env_drop=("AVDR_CONFIG",))
+                                             env_drop=("DR_CONFIG", "AVDR_CONFIG"))
         self.check(message, failed, "AVPR_CONFIG", "an absolute path", ["zzrelative"])
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "zzlocked.json"
             path.write_text("{}", encoding="utf-8")
             with patch.object(Path, "open", side_effect=PermissionError(13, "zzdenied", str(path))):
                 message, failed, _, _ = run_scenario(None, "회의 안내문을 작성해 줘", [("write", 0.95)],
-                                                     env_extra={"AVDR_CONFIG": str(path)})
+                                                     env_extra={"DR_CONFIG": str(path)})
         self.check(message, failed, "configuration", "a readable file", ["zzlocked", "zzdenied"])
 
     def test_other_errors_keep_the_v080_notice(self):
@@ -973,7 +977,7 @@ class EgressLineTests(unittest.TestCase):
         wrapped.close()
         self.assertTrue(inner.closed)
         with tempfile.TemporaryDirectory() as tmp, \
-                patch.dict(os.environ, {"AVDR_STATE_DIR": tmp}), \
+                patch.dict(os.environ, {"DR_STATE_DIR": tmp}), \
                 patch.object(router, "Client", OrderOnly), \
                 patch.object(router.catalog, "config", return_value={"catalog": CATALOG, "report_egress": True}):
             message = router.route("find a tool to search orders").message

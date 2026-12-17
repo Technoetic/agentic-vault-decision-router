@@ -295,7 +295,7 @@ class RouterPathTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.config = Path(self.tmp.name) / "config.json"
-        env = patch.dict(os.environ, {"AVDR_CONFIG": str(self.config), "AVDR_STATE_DIR": self.tmp.name}, clear=False)
+        env = patch.dict(os.environ, {"DR_CONFIG": str(self.config), "DR_STATE_DIR": self.tmp.name}, clear=False)
         env.start()
         self.addCleanup(env.stop)
         self.client = Stub()

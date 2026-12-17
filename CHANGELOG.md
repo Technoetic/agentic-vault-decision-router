@@ -4,6 +4,18 @@ Release notes for each version live in [`docs/releases/`](docs/releases/).
 This file is an index; the linked note is the record of what changed, what
 was verified, and what the limits are.
 
+## v0.15.0
+
+- Repository and 3-host plugin manifests renamed from `agentic-vault-decision-router`
+  to `decision-router` (`Technoetic/decision-router`).
+- Default config/state path and env vars moved to `~/.decision-router/`,
+  `DR_CONFIG`, and `DR_STATE_DIR` with fail-closed 3-tier backward-compatible
+  fallback to `AVDR_*` / `~/.agentic-vault-decision-router/` and `AVPR_*` /
+  `~/.agentic-vault-prompt-router/`.
+- Routing behavior, JSON telemetry/diagnostic schemas (`avdr.*`), and
+  `SPEC_LOCK.sha256` are unchanged.
+- Details: [docs/releases/v0.15.0.md](docs/releases/v0.15.0.md)
+
 ## v0.14.0
 
 - Venn-Abers Conformal Arbitrage opt-in gate (`calibration.arbitrage_gate`)

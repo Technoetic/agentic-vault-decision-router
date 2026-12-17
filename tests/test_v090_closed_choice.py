@@ -208,6 +208,7 @@ SETTING_RANGES = (
     ("bandit.prior_beta", "a number above 0 and at most 1e100"),
     ("bandit.discount", "a number from %s to 1" % bandit.MIN_DISCOUNT),
     # catalog.config, catalog._parse_examples, catalog.entries_with_examples, catalog.entry_bodies
+    ("DR_CONFIG", "an absolute path"),
     ("AVDR_CONFIG", "an absolute path"),
     ("AVPR_CONFIG", "an absolute path"),
     ("configuration", "a readable file"),
@@ -524,7 +525,7 @@ class _Offline(unittest.TestCase):
         self.turn = 0
         self.drop_sends = 0
         self.dropped = []
-        env = patch.dict(os.environ, {"AVDR_STATE_DIR": tmp.name, "BIZROUTER_API_KEY": "unit-only-credential"})
+        env = patch.dict(os.environ, {"DR_STATE_DIR": tmp.name, "BIZROUTER_API_KEY": "unit-only-credential"})
         env.start()
         self.addCleanup(env.stop)
         for mock in (patch.object(router.catalog, "config", side_effect=lambda: self.config),
@@ -2226,13 +2227,18 @@ class SettingsNoticeTests(_Offline):
             path = Path(folder) / "settings.json"
             path.write_bytes(b'{"report_detail": true, "zz": "' + SETTING_MARK.encode("ascii") + b'", ')
             with patch.object(router.catalog, "config", _REAL_CONFIG), \
-                    patch.dict(os.environ, {"AVDR_CONFIG": str(path)}):
+                    patch.dict(os.environ, {"DR_CONFIG": str(path)}):
                 outcome = self.submit(TEXT, choice("write", top=top, usage=usage))
         self.check(outcome, "Invalid local settings (configuration: %s); using default routing. "
                    % catalog_module._CONFIG_RANGE, JEV + " | task: write")
         # The notice never repeats the path.
         with patch.object(router.catalog, "config", _REAL_CONFIG), \
-                patch.dict(os.environ, {"AVDR_CONFIG": "relative-" + SETTING_MARK + ".json"}):
+                patch.dict(os.environ, {"DR_CONFIG": "relative-" + SETTING_MARK + ".json"}):
+            outcome = self.submit(TEXT, choice("write", top=top, usage=usage))
+        self.check(outcome, "Invalid local settings (DR_CONFIG: an absolute path); using default routing. ",
+                   JEV + " | task: write")
+        with patch.object(router.catalog, "config", _REAL_CONFIG), \
+                patch.dict(os.environ, {"DR_CONFIG": "", "AVDR_CONFIG": "relative-" + SETTING_MARK + ".json"}):
             outcome = self.submit(TEXT, choice("write", top=top, usage=usage))
         self.check(outcome, "Invalid local settings (AVDR_CONFIG: an absolute path); using default routing. ",
                    JEV + " | task: write")

@@ -13,7 +13,7 @@ import sys
 import time
 
 from .calibration import SettingError
-from .host import RETENTION_SECONDS, state_db_path
+from .host import RETENTION_SECONDS, _is_real_dir, _lstat_or_none, state_db_path
 from .inputs import contains_private, normalize_for_scan
 
 
@@ -82,23 +82,30 @@ _QUERY_STOPWORDS = frozenset(("a", "an", "and", "for", "of", "or", "the", "to"))
 
 
 def _path_exists_lstat(path):
-    try:
-        path.lstat()
-        return True
-    except (FileNotFoundError, NotADirectoryError):
-        return False
+    return _lstat_or_none(path) is not None
+
+
+def _config_env_var():
+    for name in ("DR_CONFIG", "AVDR_CONFIG", "AVPR_CONFIG"):
+        if os.environ.get(name):
+            return name
+    return None
 
 
 def _resolve_config_path():
-    env_path = os.environ.get("AVDR_CONFIG") or os.environ.get("AVPR_CONFIG")
-    if env_path:
-        return Path(env_path).expanduser()
-    primary = (Path.home() / ".agentic-vault-decision-router" / "config.json").expanduser()
+    env_var = _config_env_var()
+    if env_var:
+        return Path(os.environ[env_var]).expanduser()
+    primary = (Path.home() / ".decision-router" / "config.json").expanduser()
+    parent_info = _lstat_or_none(primary.parent)
+    if parent_info is not None and not _is_real_dir(parent_info):
+        return primary
     if _path_exists_lstat(primary):
         return primary
-    legacy = (Path.home() / ".agentic-vault-prompt-router" / "config.json").expanduser()
-    if legacy.is_file():
-        return legacy
+    for legacy_name in (".agentic-vault-decision-router", ".agentic-vault-prompt-router"):
+        legacy = (Path.home() / legacy_name / "config.json").expanduser()
+        if _path_exists_lstat(legacy):
+            return legacy
     return primary
 
 
@@ -107,7 +114,7 @@ def config():
     try:
         path = _resolve_config_path()
         if not path.is_absolute():
-            variable = "AVDR_CONFIG" if os.environ.get("AVDR_CONFIG") else "AVPR_CONFIG"
+            variable = _config_env_var() or "DR_CONFIG"
             raise SettingError(variable, "an absolute path")
         if not path.is_file():
             return {}

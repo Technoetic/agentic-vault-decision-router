@@ -19,7 +19,7 @@ class SingleKeyRoutingTests(unittest.TestCase):
             "catalog": [{"name": "calendar.list", "description": "List meetings"},
                         {"name": "orders.list", "description": "List orders"}],
         }), encoding="utf-8")
-        self.env = {"AVDR_CONFIG": str(config), "AVDR_STATE_DIR": directory.name,
+        self.env = {"DR_CONFIG": str(config), "DR_STATE_DIR": directory.name,
                     "BIZROUTER_API_KEY": "fixture-bizrouter-token"}
         environment = patch.object(os, "environ", self.env)
         environment.start()

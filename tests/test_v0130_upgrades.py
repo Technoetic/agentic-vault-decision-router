@@ -276,7 +276,7 @@ class BucketCapAndPacingTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.state = Path(tmp.name)
-        env = patch.dict(os.environ, {"AVDR_STATE_DIR": tmp.name, "BIZROUTER_API_KEY": "unit-key"})
+        env = patch.dict(os.environ, {"DR_STATE_DIR": tmp.name, "BIZROUTER_API_KEY": "unit-key"})
         env.start()
         self.addCleanup(env.stop)
         self.settings = {}
@@ -471,7 +471,7 @@ class HubnessTests(unittest.TestCase):
             cfg = root / "config.json"
             state = root / "state"
             cfg.write_text("{}", encoding="utf-8")
-            with patch.dict(os.environ, {"AVDR_CONFIG": str(cfg), "AVDR_STATE_DIR": str(state)}):
+            with patch.dict(os.environ, {"DR_CONFIG": str(cfg), "DR_STATE_DIR": str(state)}):
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
                     code = evaluate.main(["--hubness"])
@@ -494,7 +494,7 @@ class MultiRiskLTTTests(unittest.TestCase):
             path.write_text(json.dumps(rows), encoding="utf-8")
             cfg = Path(tmp) / "config.json"
             cfg.write_text("{}", encoding="utf-8")
-            with patch.dict(os.environ, {"AVDR_CONFIG": str(cfg)}):
+            with patch.dict(os.environ, {"DR_CONFIG": str(cfg)}):
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
                     code = certify.main([str(path), "--alpha", "0.1", "--delta", "0.1",
@@ -546,7 +546,7 @@ class DoctorReadinessTests(unittest.TestCase):
                            encoding="utf-8")
 
             # Missing API key -> failed (exit 1)
-            env_no_key = {"AVDR_CONFIG": str(cfg), "AVDR_STATE_DIR": str(state)}
+            env_no_key = {"DR_CONFIG": str(cfg), "DR_STATE_DIR": str(state)}
             with patch.dict(os.environ, env_no_key, clear=False):
                 os.environ.pop("BIZROUTER_API_KEY", None)
                 out = io.StringIO()
@@ -613,7 +613,7 @@ class DoctorReadinessTests(unittest.TestCase):
             state = root / "state"
             state.mkdir()
             cfg.write_text("{}", encoding="utf-8")
-            env = {"AVDR_CONFIG": str(cfg), "AVDR_STATE_DIR": str(state), "BIZROUTER_API_KEY": "unit-key"}
+            env = {"DR_CONFIG": str(cfg), "DR_STATE_DIR": str(state), "BIZROUTER_API_KEY": "unit-key"}
 
             nan_cert = root / "nan_cert.json"
             nan_cert.write_text('{"spec_sha256": "abc", "threshold": NaN}', encoding="utf-8")

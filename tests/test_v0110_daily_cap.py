@@ -37,7 +37,7 @@ class _Wire(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.state = Path(tmp.name)
-        env = patch.dict(os.environ, {"AVDR_STATE_DIR": tmp.name, "BIZROUTER_API_KEY": "unit-only-credential"})
+        env = patch.dict(os.environ, {"DR_STATE_DIR": tmp.name, "BIZROUTER_API_KEY": "unit-only-credential"})
         env.start()
         self.addCleanup(env.stop)
         self.settings = {}
@@ -354,7 +354,7 @@ class CostCapTests(_Wire):
 
 class SharedStateTests(unittest.TestCase):
     def test_two_guards_share_one_count(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"AVDR_STATE_DIR": tmp}):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"DR_STATE_DIR": tmp}):
             first = cache.DailyCap(3, None, {})
             second = cache.DailyCap(3, None, {})
             first.reserve(JEV)
@@ -371,7 +371,7 @@ class SharedStateTests(unittest.TestCase):
                     second.reserve(JEV)
 
     def test_a_locked_cost_write_blocks_the_rest_of_the_submission(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"AVDR_STATE_DIR": tmp}):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"DR_STATE_DIR": tmp}):
             guard = cache.DailyCap(None, 1.0, ALL_PRICES)
             guard.reserve(JEV)
             path = Path(tmp) / cache.DAILY_USAGE_DB

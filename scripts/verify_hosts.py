@@ -16,7 +16,7 @@ import threading
 
 
 ROOT = Path(__file__).resolve().parents[1]
-NAME = "agentic-vault-decision-router"
+NAME = "decision-router"
 PLUGIN_ID = f"{NAME}@{NAME}"
 HOSTS = ("claude", "codex", "agy")
 MANIFESTS = {
@@ -49,7 +49,7 @@ def isolated_env(home):
     if os.name == "nt":
         env.update(HOMEDRIVE=home.drive, HOMEPATH=str(home)[len(home.drive):])
     env.update(PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", ""),
-               AVDR_STATE_DIR=str(home / "state"), AVDR_CONFIG=str(home / "missing.json"),
+               DR_STATE_DIR=str(home / "state"), DR_CONFIG=str(home / "missing.json"),
                GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", DISABLE_AUTOUPDATER="1",
                CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_TELEMETRY="1",
                PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
@@ -181,7 +181,7 @@ def verify(host, executable):
     cli = shutil.which(executable)
     require(cli, "CLI not found")
     cli = str(Path(cli).absolute())
-    with tempfile.TemporaryDirectory(prefix="avdr-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="dr-") as tmp:
         root = Path(tmp).resolve()
         home, package, workspace = root / "home", root / "local package", root / "workspace"
         workspace.mkdir()

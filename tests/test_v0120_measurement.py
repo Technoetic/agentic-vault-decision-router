@@ -135,7 +135,7 @@ class ShadowDecisionTests(unittest.TestCase):
 
     def test_record_is_allowlisted_and_content_free(self):
         with tempfile.TemporaryDirectory() as folder:
-            with patch.dict(os.environ, {"AVDR_STATE_DIR": folder}):
+            with patch.dict(os.environ, {"DR_STATE_DIR": folder}):
                 written = shadow.record_shadow({
                     "event_id": "a" * 32, "model": JEV, "strength": 0.75, "margin": 0.5,
                     "current_threshold": 0.8, "candidate_threshold": 0.7,
@@ -216,8 +216,8 @@ class ShadowRouterTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.state = Path(tmp.name)
         self.config = self.state / "config.json"
-        env = patch.dict(os.environ, {"AVDR_CONFIG": str(self.config),
-                                      "AVDR_STATE_DIR": tmp.name,
+        env = patch.dict(os.environ, {"DR_CONFIG": str(self.config),
+                                      "DR_STATE_DIR": tmp.name,
                                       "BIZROUTER_API_KEY": "unit-test"})
         env.start()
         self.addCleanup(env.stop)

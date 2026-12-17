@@ -1,12 +1,12 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
-  "name": "agentic-vault-decision-router",
-  "version": "0.14.0",
+  "name": "decision-router",
+  "version": "0.15.0",
   "description": "Route ordinary prompts across decision and tool-search models using one BizRouter API key and return routing context to the host.",
   "author": {
     "name": "Technoetic"
   },
-  "homepage": "https://github.com/Technoetic/agentic-vault-decision-router",
-  "repository": "https://github.com/Technoetic/agentic-vault-decision-router",
-  "displayName": "Agentic Vault Decision Router"
+  "homepage": "https://github.com/Technoetic/decision-router",
+  "repository": "https://github.com/Technoetic/decision-router",
+  "displayName": "Decision Router"
 }

@@ -1,5 +1,5 @@
 {
-  "agentic-vault-decision-router": {
+  "decision-router": {
     "PreInvocation": [
       {
         "type": "command",

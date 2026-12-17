@@ -26,18 +26,23 @@ def _is_real_dir(info):
 
 
 def _resolve_state_dir():
-    env_dir = os.environ.get("AVDR_STATE_DIR") or os.environ.get("AVPR_STATE_DIR")
+    env_dir = (
+        os.environ.get("DR_STATE_DIR")
+        or os.environ.get("AVDR_STATE_DIR")
+        or os.environ.get("AVPR_STATE_DIR")
+    )
     if env_dir:
         return Path(env_dir)
-    primary = Path.home() / ".agentic-vault-decision-router" / "state"
+    primary = Path.home() / ".decision-router" / "state"
     parent_info = _lstat_or_none(primary.parent)
     if parent_info is not None and not _is_real_dir(parent_info):
         return primary
     if _lstat_or_none(primary) is not None:
         return primary
-    legacy = Path.home() / ".agentic-vault-prompt-router" / "state"
-    if _lstat_or_none(legacy) is not None:
-        return legacy
+    for legacy_name in (".agentic-vault-decision-router", ".agentic-vault-prompt-router"):
+        legacy = Path.home() / legacy_name / "state"
+        if _lstat_or_none(legacy) is not None:
+            return legacy
     return primary
 
 
