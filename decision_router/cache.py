@@ -381,6 +381,48 @@ def stage_summary(events: list) -> dict:
     return {"schemas": dict(sorted(schemas.items())), "stages": ordered, "total_ms": _ms_summary(totals)}
 
 
+def tool_usage_counts() -> dict:
+    """Local per-tool usage counts from the daily_usage database (empty when never recorded)."""
+    try:
+        path = state_db_path(DAILY_USAGE_DB)
+        if not path.is_file():
+            return {}
+        db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.15)
+        try:
+            table = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='tool_usage'").fetchone()
+            if not table:
+                return {}
+            return {name: int(count) for name, count in db.execute("SELECT name, count FROM tool_usage")
+                    if isinstance(name, str) and isinstance(count, int) and count > 0}
+        finally:
+            db.close()
+    except (sqlite3.Error, OSError, ValueError, TypeError):
+        return {}
+
+
+def record_tool_usage(names) -> None:
+    """Increment the local tool usage ledger inside the existing daily_usage database.
+
+    Called only when the opt-in usage_boost_cap is above zero. The table is
+    created lazily so the default routing path writes nothing new.
+    """
+    clean = [name for name in dict.fromkeys(names) if isinstance(name, str) and name]
+    if not clean:
+        return
+    try:
+        db = sqlite3.connect(state_db_path(DAILY_USAGE_DB), timeout=0.15)
+        try:
+            with db:
+                db.execute("CREATE TABLE IF NOT EXISTS tool_usage (name TEXT PRIMARY KEY, count INTEGER NOT NULL)")
+                for name in clean:
+                    db.execute("INSERT INTO tool_usage(name, count) VALUES (?, 1) "
+                               "ON CONFLICT(name) DO UPDATE SET count = count + 1", (name,))
+        finally:
+            db.close()
+    except (sqlite3.Error, OSError, ValueError, TypeError):
+        pass
+
+
 DAILY_USAGE_DB = "daily_usage.sqlite3"
 DAILY_USAGE_RETENTION_DAYS = 40
 DAILY_COST_SAMPLE_LIMIT = 200

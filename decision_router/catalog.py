@@ -29,8 +29,12 @@ NAME_RULE = "1-64 ASCII letters, digits, Hangul syllables or _.:/- (first charac
 MAX_EXAMPLES = 8
 MAX_EXAMPLE_LEN = 160
 MAX_BODY_LEN = 4000
-FUSIONS = ("rrf", "convex")
+FUSIONS = ("rrf", "convex", "peak")
 LINT_MODES = ("off", "flag", "drop")
+USAGE_BOOST_TOP_N = 20
+FAMILIARITY_TIERS = ("familiar", "related", "novel", "unknown")
+DEFAULT_FAMILIARITY = {"k": 5, "familiar_max": 0.25, "related_max": 0.5}
+CATALOG_DIGEST_FILE = "catalog_digest.json"
 HUBNESS_MODES = ("off", "csls", "qbnorm")
 HUBNESS_SCHEMA = "avdr.hubness/1"
 MAX_CONFIG_BYTES = 131072
@@ -471,6 +475,224 @@ def convex_fusion(dense_order: list[str], dense_scores: dict[str, float], lexica
                   key=lambda name: (-(alpha * dense[name] + (1.0 - alpha) * lexical[name]), dense_pos[name]))
 
 
+def peak_rank_fusion(dense_order: list[str], lexical_scores: dict[str, float], *,
+                     rrf_k: int = 60) -> list[str]:
+    """Order candidates by each tool's best rank across the dense and BM25 lists.
+
+    Sum-based fusion dilutes a candidate that is ranked highly by one retriever
+    but absent from the other; Peak-Rank keeps its best rank (Fang & Glass,
+    arXiv:2601.07782 multi-step tool retrieval framing). Deterministic: ties
+    keep dense order. No positive lexical score leaves dense order unchanged.
+    """
+    positive_lex = [name for name, sc in sorted(lexical_scores.items(), key=lambda p: p[1], reverse=True)
+                    if sc > 0.0]
+    if not positive_lex:
+        return list(dense_order)
+    dense_pos = {name: idx for idx, name in enumerate(dense_order)}
+    best = {name: rank for rank, name in enumerate(dense_order, start=1)}
+    for rank, name in enumerate(positive_lex, start=1):
+        if name in dense_pos:
+            best[name] = min(best.get(name, rank), rank)
+    return sorted(dense_order, key=lambda name: (best.get(name, len(dense_order) + 1), dense_pos[name]))
+
+
+def fusion_order_scores(dense_order: list[str], dense_scores: dict[str, float],
+                        lexical_scores: dict[str, float], *, fusion: str = "rrf", rrf_k: int = 60,
+                        alpha: float = 0.5) -> tuple[list[str], dict[str, float]]:
+    """Apply one fusion and return (order, fused scores) for usage boosting.
+
+    The orders for "rrf" and "convex" match reciprocal_rank_fusion and
+    convex_fusion exactly; "peak" ranks by best rank.
+    """
+    if fusion not in FUSIONS:
+        raise ValueError("invalid fusion")
+    positive_lex = sorted(((name, sc) for name, sc in lexical_scores.items() if sc > 0.0),
+                          key=lambda p: p[1], reverse=True)
+    if not positive_lex:
+        return list(dense_order), {name: float(dense_scores.get(name, 0.0)) for name in dense_order}
+    dense_pos = {name: idx for idx, name in enumerate(dense_order)}
+    if fusion == "peak":
+        best = {name: rank for rank, name in enumerate(dense_order, start=1)}
+        for rank, (name, _) in enumerate(positive_lex, start=1):
+            if name in dense_pos:
+                best[name] = min(best.get(name, rank), rank)
+        order = sorted(dense_order, key=lambda name: (best.get(name, len(dense_order) + 1), dense_pos[name]))
+        return order, {name: 1.0 / best.get(name, len(dense_order) + 1) for name in order}
+    if fusion == "convex":
+        def scaled(scores):
+            values = [scores.get(name, 0.0) for name in dense_order]
+            low = min(values)
+            span = max(values) - low
+            return {name: ((scores.get(name, 0.0) - low) / span if span > 0 else 0.0) for name in dense_order}
+        dense, lexical = scaled(dense_scores), scaled(lexical_scores)
+        scores = {name: alpha * dense[name] + (1.0 - alpha) * lexical[name] for name in dense_order}
+        order = sorted(dense_order, key=lambda name: (-scores[name], dense_pos[name]))
+        return order, scores
+    fused = {name: 1.0 / (rrf_k + rank) for rank, name in enumerate(dense_order, start=1)}
+    for rank, (name, _) in enumerate(positive_lex, start=1):
+        fused[name] = fused.get(name, 0.0) + 1.0 / (rrf_k + rank)
+    order = sorted(dense_order, key=lambda name: (-fused[name], dense_pos[name]))
+    return order, fused
+
+
+def apply_usage_boost(order: list[str], fused_scores: dict[str, float], usage_counts: dict | None, *,
+                      cap: float = 0.0) -> tuple[list[str], dict]:
+    """Add a bounded local-usage boost to the top 20 candidates only.
+
+    The total boost never exceeds ``cap * best_fused_score``, so personalization
+    cannot reorder the head past a fixed 6% ceiling when cap is 0.06. cap 0 or
+    no positive usage count leaves the order untouched.
+    """
+    info = {"applied": False, "eligible": 0, "boosted": 0, "total_boost": 0.0, "limit": 0.0}
+    if not order:
+        return list(order), info
+    top = list(order[:USAGE_BOOST_TOP_N])
+    info["eligible"] = len(top)
+    if type(cap) not in (int, float) or not math.isfinite(cap) or cap <= 0.0 or not usage_counts:
+        return list(order), info
+    best = max((float(fused_scores.get(name, 0.0)) for name in order), default=0.0)
+    if not math.isfinite(best) or best <= 0.0:
+        return list(order), info
+    limit = float(cap) * best
+    info["limit"] = round(limit, 12)
+    counts = {}
+    for name in top:
+        count = usage_counts.get(name, 0)
+        if type(count) in (int, float) and math.isfinite(count) and count > 0:
+            counts[name] = float(count)
+    total_count = math.fsum(counts.values())
+    if total_count <= 0.0:
+        return list(order), info
+    boosts = {name: limit * count / total_count for name, count in counts.items()}
+    total_boost = math.fsum(boosts.values())
+    if total_boost > limit and total_boost > 0.0:
+        scale = limit / total_boost
+        boosts = {name: value * scale for name, value in boosts.items()}
+        total_boost = limit
+    scores = {name: float(fused_scores.get(name, 0.0)) + boosts.get(name, 0.0) for name in order}
+    positions = {name: idx for idx, name in enumerate(order)}
+    boosted_order = sorted(order, key=lambda name: (-scores[name], positions[name]))
+    info.update(applied=True, boosted=len(boosts), total_boost=round(total_boost, 12))
+    return boosted_order, info
+
+
+def match_exact_names(text: str, catalog: dict) -> list[str]:
+    """Registered tool names that occur in `text` as a whole token (partial names do not match)."""
+    if not isinstance(text, str) or not text:
+        return []
+    matched = []
+    for name in catalog:
+        pattern = r"(?<![A-Za-z0-9_.:/-])" + re.escape(name) + r"(?![A-Za-z0-9_.:/-])"
+        if re.search(pattern, text):
+            matched.append(name)
+    return matched
+
+
+def knn_density(query_vector: list[float], doc_vectors: list[list[float]], *, k: int = 5) -> float | None:
+    """Mean cosine distance (1 - cosine) to the top-k document vectors, or None when too few.
+
+    Uses only the query embedding and cached/present document vectors already
+    at hand: zero extra API calls (Galaxy Morphology OOD k-NN density pattern,
+    Prakash, Desai & Srijith, arXiv:2608.16654).
+    """
+    if type(k) is not int or k < 1:
+        raise ValueError("k must be a positive integer")
+    if not doc_vectors or len(doc_vectors) < k:
+        return None
+    sims = sorted((_cosine(query_vector, vector) for vector in doc_vectors), reverse=True)
+    top = sims[:k]
+    return max(0.0, min(2.0, 1.0 - math.fsum(top) / len(top)))
+
+
+def classify_familiarity(distance: float | None, *, familiar_max: float = DEFAULT_FAMILIARITY["familiar_max"],
+                         related_max: float = DEFAULT_FAMILIARITY["related_max"]) -> str:
+    """Map a k-NN distance to familiar / related / novel, or unknown when no distance exists."""
+    if distance is None or not isinstance(distance, (int, float)) or not math.isfinite(distance):
+        return "unknown"
+    if distance <= familiar_max:
+        return "familiar"
+    if distance <= related_max:
+        return "related"
+    return "novel"
+
+
+def familiarity_thresholds(doc_vectors: list[list[float]], *, k: int = 5) -> dict | None:
+    """Derive the two familiarity thresholds from document leave-one-out k-NN distances.
+
+    familiar_max is the median and related_max the 90th percentile (nearest
+    rank) of each document's mean cosine distance to its k nearest peers.
+    Returns None when the catalog has fewer than k + 1 vectors.
+    """
+    if type(k) is not int or k < 1:
+        raise ValueError("k must be a positive integer")
+    n = len(doc_vectors)
+    if n < k + 1:
+        return None
+    distances = []
+    for idx, vector in enumerate(doc_vectors):
+        sims = sorted((_cosine(vector, doc_vectors[j]) for j in range(n) if j != idx), reverse=True)
+        distances.append(max(0.0, 1.0 - math.fsum(sims[:k]) / k))
+    distances.sort()
+
+    def nearest_rank(percent: int) -> float:
+        return distances[max(0, -(-percent * len(distances) // 100) - 1)]
+
+    familiar_max = round(nearest_rank(50), 6)
+    related_max = round(max(familiar_max, nearest_rank(90)), 6)
+    return {"k": k, "familiar_max": familiar_max, "related_max": related_max}
+
+
+def catalog_digest(settings_or_records) -> str:
+    """SHA-256 over the catalog's descriptions and schemas, for host prompt-cache diagnostics.
+
+    Report-only: this digest is never mixed into _key/_tdwa_key embedding cache
+    keys, so a description edit still invalidates only that entry's vector.
+    """
+    items = []
+    if isinstance(settings_or_records, dict) and isinstance(settings_or_records.get("catalog"), list):
+        for entry in settings_or_records["catalog"]:
+            if not isinstance(entry, dict):
+                continue
+            row = {"name": entry.get("name"), "description": entry.get("description")}
+            for key in ("schema", "inputSchema", "parameters"):
+                if key in entry:
+                    row[key] = entry[key]
+            items.append(row)
+    elif isinstance(settings_or_records, dict):
+        for raw in settings_or_records.values():
+            try:
+                parsed = json.loads(raw) if isinstance(raw, str) else raw
+            except (ValueError, TypeError):
+                parsed = raw
+            if isinstance(parsed, dict):
+                items.append({"name": parsed.get("name"), "description": parsed.get("description")})
+    items.sort(key=lambda row: str(row.get("name")))
+    payload = json.dumps(items, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def check_catalog_digest(settings_or_records) -> dict:
+    """Compare the current catalog digest with the stored previous run's digest.
+
+    Writes the local digest file only when called (opt-in setting). Reports
+    `changed: True` only when a previous digest exists and differs.
+    """
+    current = catalog_digest(settings_or_records)
+    try:
+        path = state_db_path(CATALOG_DIGEST_FILE)
+        previous = None
+        if path.is_file():
+            stored = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(stored, dict) and isinstance(stored.get("digest"), str):
+                previous = stored["digest"]
+        changed = None if previous is None else previous != current
+        if previous != current:
+            path.write_text(json.dumps({"digest": current}) + "\n", encoding="utf-8")
+        return {"digest": current, "previous": previous, "changed": changed}
+    except (OSError, ValueError, TypeError):
+        return {"digest": current, "previous": None, "changed": None}
+
+
 def _cosine(a: list[float], b: list[float]) -> float:
     na = math.sqrt(math.fsum(x * x for x in a)) or 1.0
     nb = math.sqrt(math.fsum(y * y for y in b)) or 1.0
@@ -590,7 +812,9 @@ def hubness_diagnostics(names: list[str], doc_vectors: list[list[float]],
 
 def ranked_candidates(client, query, catalog, *, hybrid: bool = True, rrf_k: int = 60, examples=None,
                       fusion: str = "rrf", fusion_alpha: float = 0.5, bodies=None, lexical_query=None,
-                      hubness_norm: str = "off", probe_vectors=None):
+                      hubness_norm: str = "off", probe_vectors=None, exact_name_text: str | None = None,
+                      usage_counts: dict | None = None, usage_boost_cap: float = 0.0,
+                      familiarity_cfg: dict | None = None, info: dict | None = None):
     """Retrieve up to 25 candidates and say which retriever supports each one.
 
     Returns (names, found_by). `found_by` maps a name to "dense+bm25" when the
@@ -598,11 +822,25 @@ def ranked_candidates(client, query, catalog, *, hybrid: bool = True, rrf_k: int
     evidence stay separate labels and are never merged into one reported number.
     `lexical_query` is the text BM25 scores when it differs from the embedded
     query (None = the query itself). It stays on this machine.
+
+    Opt-in additions (all off by default): `exact_name_text` returns registered
+    names found there as "exact-name" with no embedding call at all;
+    `usage_boost_cap` adds the bounded top-20 local usage boost; and
+    `familiarity_cfg` fills `info` with the k-NN density tier using vectors
+    already computed for ranking (no extra API calls).
     """
     if fusion not in FUSIONS:
         raise ValueError("invalid fusion")
     if hubness_norm not in HUBNESS_MODES:
         raise ValueError("invalid hubness_norm")
+    if exact_name_text is not None:
+        matched = match_exact_names(exact_name_text, catalog)
+        if matched:
+            if info is not None:
+                info["knn_distance"] = None
+                info["familiarity"] = "unknown"
+                info["exact_name"] = True
+            return matched[:25], {name: "exact-name" for name in matched[:25]}
     query_vector = client.embed([query], query=True)[0]
     vectors = document_vectors(client, catalog, len(query_vector), examples=examples)
     query_length = math.sqrt(math.fsum(x * x for x in query_vector)) or 1.0
@@ -618,29 +856,43 @@ def ranked_candidates(client, query, catalog, *, hybrid: bool = True, rrf_k: int
         dense_vals = raw_sims
     ranked = sorted(zip(catalog, dense_vals), key=lambda pair: pair[1], reverse=True)
     order = [name for name, _ in ranked]
+    dense_scores = dict(ranked)
     found_by = {name: "dense" for name in order}
+    fused_scores = dense_scores
     if hybrid:
         lex = bm25_scores(query if lexical_query is None else lexical_query, catalog,
                           examples=examples, bodies=bodies)
-        if fusion == "convex":
-            order = convex_fusion(order, dict(ranked), lex, alpha=fusion_alpha)
-        else:
-            order = reciprocal_rank_fusion(order, lex, rrf_k=rrf_k)
+        order, fused_scores = fusion_order_scores(order, dense_scores, lex, fusion=fusion, rrf_k=rrf_k,
+                                                  alpha=fusion_alpha)
         for name, score in lex.items():
             if score > 0.0:
                 found_by[name] = "dense+bm25"
+    if usage_boost_cap and usage_counts:
+        order, boost_info = apply_usage_boost(order, fused_scores, usage_counts, cap=usage_boost_cap)
+        if info is not None:
+            info["usage_boost"] = boost_info
+    if familiarity_cfg is not None and info is not None:
+        cfg = {**DEFAULT_FAMILIARITY, **familiarity_cfg}
+        distance = knn_density(query_vector, vectors, k=cfg["k"])
+        info["knn_distance"] = None if distance is None else round(distance, 6)
+        info["familiarity"] = classify_familiarity(
+            distance, familiar_max=float(cfg["familiar_max"]), related_max=float(cfg["related_max"]))
     order = order[:25]
     return order, {name: found_by[name] for name in order}
 
 
 def candidates(client, query, catalog, *, hybrid: bool = True, rrf_k: int = 60, examples=None,
                fusion: str = "rrf", fusion_alpha: float = 0.5, bodies=None, lexical_query=None,
-               hubness_norm: str = "off", probe_vectors=None):
+               hubness_norm: str = "off", probe_vectors=None, exact_name_text: str | None = None,
+               usage_counts: dict | None = None, usage_boost_cap: float = 0.0,
+               familiarity_cfg: dict | None = None, info: dict | None = None):
     """Retrieve up to 25 candidate tools via dense cosine similarity, fused with BM25 when enabled."""
     return ranked_candidates(client, query, catalog, hybrid=hybrid, rrf_k=rrf_k, examples=examples,
                              fusion=fusion, fusion_alpha=fusion_alpha, bodies=bodies,
                              lexical_query=lexical_query, hubness_norm=hubness_norm,
-                             probe_vectors=probe_vectors)[0]
+                             probe_vectors=probe_vectors, exact_name_text=exact_name_text,
+                             usage_counts=usage_counts, usage_boost_cap=usage_boost_cap,
+                             familiarity_cfg=familiarity_cfg, info=info)[0]
 
 
 def filter_reranked(names: list[str], scored: list[tuple[int, float | None]], *,

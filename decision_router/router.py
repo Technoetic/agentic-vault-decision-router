@@ -87,6 +87,12 @@ class Policy:
     # Candidate threshold evaluated beside the live one (None = no shadow log
     # and no exploration; epsilon inside the config defaults to pure shadow).
     shadow: shadow_module.ShadowConfig | None = None
+    # Opt-in v0.14.0 additions, all off by default.
+    usage_boost_cap: float = 0.0
+    exact_name_fast_path: bool = False
+    catalog_digest: bool = False
+    familiarity: dict | None = None
+    ood_escalate: bool = False
 
 
 MAX_DAILY_CALLS = 100_000
@@ -106,6 +112,8 @@ _BUCKET_CAPS_RANGE = (f"null or an object with keys from {', '.join(cache.BUCKET
                       f"each null or an integer from 1 to {MAX_DAILY_CALLS}")
 _PACING_RANGE = ("null or an object with only enabled, step_size (0..5], max_threshold_drop [0..0.4], "
                  "tail_quantile [0.5..0.99] and tail_cost_guard; enabled requires daily_call_cap or daily_cost_cap_usd")
+_FAMILIARITY_RANGE = ("null or an object with only k (an integer from 1 to 25), familiar_max and related_max "
+                      "(numbers from 0 to 2 with familiar_max not above related_max)")
 
 
 def _choice(labels):
@@ -226,7 +234,7 @@ def _policy(settings) -> Policy:
 
     fusion = settings.get("fusion", "rrf")
     if not isinstance(fusion, str) or fusion not in catalog.FUSIONS:
-        raise SettingError("fusion", '"rrf" or "convex"')
+        raise SettingError("fusion", '"rrf", "convex" or "peak"')
     rrf_k = settings.get("rrf_k", 60)
     if type(rrf_k) is not int or not 1 <= rrf_k <= 1000:
         raise SettingError("rrf_k", "an integer from 1 to 1000")
@@ -236,6 +244,27 @@ def _policy(settings) -> Policy:
     hubness_norm = settings.get("hubness_norm", "off")
     if not isinstance(hubness_norm, str) or hubness_norm not in catalog.HUBNESS_MODES:
         raise SettingError("hubness_norm", '"off", "csls" or "qbnorm"')
+    usage_boost_cap = _finite_req(settings.get("usage_boost_cap", 0.0), 0.0, 1.0, key="usage_boost_cap")
+    familiarity_raw = settings.get("familiarity")
+    familiarity = None
+    if familiarity_raw is not None:
+        if not isinstance(familiarity_raw, dict) or set(familiarity_raw) - {"k", "familiar_max", "related_max"}:
+            raise SettingError("familiarity", _FAMILIARITY_RANGE)
+        k_val = familiarity_raw.get("k", catalog.DEFAULT_FAMILIARITY["k"])
+        if type(k_val) is not int or not 1 <= k_val <= 25:
+            raise SettingError("familiarity", _FAMILIARITY_RANGE)
+        familiar_max = familiarity_raw.get("familiar_max", catalog.DEFAULT_FAMILIARITY["familiar_max"])
+        related_max = familiarity_raw.get("related_max", catalog.DEFAULT_FAMILIARITY["related_max"])
+        for bound in (familiar_max, related_max):
+            try:
+                ok = type(bound) in (int, float) and math.isfinite(bound) and 0.0 <= bound <= 2.0
+            except OverflowError:
+                ok = False
+            if not ok:
+                raise SettingError("familiarity", _FAMILIARITY_RANGE)
+        if float(familiar_max) > float(related_max):
+            raise SettingError("familiarity", _FAMILIARITY_RANGE)
+        familiarity = {"k": k_val, "familiar_max": float(familiar_max), "related_max": float(related_max)}
 
     call_cap = settings.get("daily_call_cap")
     if call_cap is not None and (type(call_cap) is not int or not 1 <= call_cap <= MAX_DAILY_CALLS):
@@ -326,6 +355,11 @@ def _policy(settings) -> Policy:
         report_detail=_opt_bool("report_detail", False),
         report_egress=_opt_bool("report_egress", False),
         shadow=shadow_module.load_config(settings),
+        usage_boost_cap=usage_boost_cap,
+        exact_name_fast_path=_opt_bool("exact_name_fast_path", False),
+        catalog_digest=_opt_bool("catalog_digest", False),
+        familiarity=familiarity,
+        ood_escalate=_opt_bool("ood_escalate", False),
     )
 
 
@@ -412,6 +446,8 @@ def _shortlist_name(policy):
     if policy.fusion == "convex":
         return (f"the convex-fusion shortlist (alpha={_number_text(policy.fusion_alpha)} on the dense "
                 "score, 1-alpha on BM25, both min-max scaled)")
+    if policy.fusion == "peak":
+        return "the peak-rank fusion shortlist (each tool's best rank across dense and BM25)"
     return f"the RRF(dense, BM25, k={policy.rrf_k}) shortlist"
 
 
@@ -496,18 +532,49 @@ def _tools(client, state, records, source, policy, examples=None, supplied=None,
     flags = aux.get("flags") if policy.catalog_lint == "flag" else None
     dropped = aux.get("dropped", 0)
     found_by = None
+    suffix = f" | Catalog lint left out {dropped} flagged entr{'y' if dropped == 1 else 'ies'}." if dropped else ""
+    exact_names = aux.get("exact_names") if supplied is None else None
+    if exact_names:
+        if policy.tool_provenance:
+            found_by = {name: "exact-name" for name in exact_names}
+        return Outcome("exact-name | " + _tool_result(
+            exact_names, records, source, max_results=policy.rerank_max_results, found_by=found_by,
+            flags=flags) + suffix)
     if supplied is None:
+        info = {}
+        familiarity_cfg = None
+        if policy.familiarity is not None or policy.ood_escalate:
+            familiarity_cfg = policy.familiarity or dict(catalog.DEFAULT_FAMILIARITY)
+        usage_counts = None
+        if policy.usage_boost_cap > 0.0:
+            usage_counts = cache.tool_usage_counts()
         names, found_by = catalog.ranked_candidates(
             client, state, records, hybrid=policy.hybrid_search, examples=examples, rrf_k=policy.rrf_k,
             fusion=policy.fusion, fusion_alpha=policy.fusion_alpha, bodies=aux.get("bodies"),
-            lexical_query=aux.get("lexical_query"), hubness_norm=policy.hubness_norm)
+            lexical_query=aux.get("lexical_query"), hubness_norm=policy.hubness_norm,
+            usage_counts=usage_counts, usage_boost_cap=policy.usage_boost_cap,
+            familiarity_cfg=familiarity_cfg, info=info)
+        if meta is not None:
+            if "familiarity" in info:
+                meta["familiarity"] = info["familiarity"]
+                if info.get("knn_distance") is not None:
+                    meta["knn_distance"] = info["knn_distance"]
+            if "usage_boost" in info:
+                meta["usage_boost"] = info["usage_boost"]
+        if policy.usage_boost_cap > 0.0 and names:
+            cache.record_tool_usage(names[:policy.rerank_max_results])
+        if policy.ood_escalate and info.get("familiarity") == "novel":
+            if meta is not None:
+                meta["abstained"] = True
+                meta["ood_escalate"] = True
+            return Outcome(EMBED + " | No matching catalog tool (abstained: unfamiliar input); handle directly "
+                           "without fabricating tool calls." + suffix)
     else:
         names = supplied
         if policy.tool_provenance:
             found_by = {name: aux.get("supplied_by", "catalog") for name in names}
     if not policy.tool_provenance:
         found_by = None
-    suffix = f" | Catalog lint left out {dropped} flagged entr{'y' if dropped == 1 else 'ies'}." if dropped else ""
     supplied_by = None if supplied is None else aux.get("supplied_by", "catalog")
     cap = policy.rerank_max_results
     if len(names) < 2 and supplied is None:
@@ -573,12 +640,14 @@ def _tools(client, state, records, source, policy, examples=None, supplied=None,
 def _cal_fingerprint(cal: CalibrationConfig) -> str:
     if (not cal.profiles and cal.threshold == calibration.DEFAULT_THRESHOLD and cal.min_margin is None
             and not cal.escalation_thresholds and cal.max_escalations == 1
-            and cal.cost_budget is None and cal.quality_dial == "balanced"):
+            and cal.cost_budget is None and cal.quality_dial == "balanced"
+            and not cal.venn_abers and cal.arbitrage_gate == calibration.DEFAULT_ARBITRAGE_GATE):
         return "default"
     return json.dumps(
         {"t": cal.threshold, "m": cal.min_margin, "p": cal.profiles,
          "et": cal.escalation_thresholds, "me": cal.max_escalations,
-         "cb": cal.cost_budget, "qd": cal.quality_dial},
+         "cb": cal.cost_budget, "qd": cal.quality_dial,
+         "va": cal.venn_abers, "ag": cal.arbitrage_gate},
         sort_keys=True, separators=(",", ":"),
     )
 
@@ -679,6 +748,10 @@ def _route(item, settings, policy, client, records, labels, examples, meta, aux=
     low_cost = wants_low_cost and bool(labels) and item.short
     source = "user config" if "catalog" in settings else "Agentic Vault built-ins"
     aux = {**(aux or {}), "lexical_query": _lexical_query(item)}
+    if policy.exact_name_fast_path and records:
+        exact_names = catalog.match_exact_names(item.command, records)
+        if exact_names:
+            aux["exact_names"] = exact_names
     rerank = requested(item.command, r"재정렬|리랭|\brerank\b")
     producing_content = not item.signals.isdisjoint({"draft or rewrite", "code or tests", "explain or summarize"})
     expressly_find_tool = requested(
@@ -691,6 +764,11 @@ def _route(item, settings, policy, client, records, labels, examples, meta, aux=
                      if (rerank or re.search(r"[._:/-]", name))
                      and requested(item.command, r"(?<![\w./-])" + re.escape(name) + r"(?![\w./-])")]
         if rerank or mentioned:
+            if mentioned and policy.exact_name_fast_path and not rerank:
+                meta["route"] = "tool_search"
+                meta["exact_name"] = True
+                return _tools(client, item.state, records, source, policy, examples=examples, meta=meta,
+                              aux={**aux, "exact_names": mentioned})
             meta["route"] = "tool_rerank"
             return _tools(client, item.state, records, source, policy, examples=examples,
                           supplied=mentioned or list(records), meta=meta,
@@ -778,14 +856,22 @@ def _route(item, settings, policy, client, records, labels, examples, meta, aux=
         # Carry the applied threshold and where it came from with the result.
         meta["threshold"] = eff_threshold
         meta["threshold_source"] = eff_source
+    arbitrage_trigger = False
+    arb = None
+    if reviewable and cal.arbitrage_gate.get("enabled", False):
+        arb = calibration.arbitrage_decision(first, model, cal)
+        if arb is not None:
+            meta["arbitrage"] = arb
+            arbitrage_trigger = arb["reason"] != "ok"
     if reviewable and eff_threshold != calibration.threshold_for(model, cal):
         margin_value = calibration.margin(first)
         wants_review = (
             calibration.reliability(first, model, cal) < eff_threshold
             or (cal.min_margin is not None and margin_value is not None and margin_value < cal.min_margin)
+            or arbitrage_trigger
         )
     else:
-        wants_review = reviewable and calibration.should_escalate(first, model=model, cal=cal)
+        wants_review = reviewable and (calibration.should_escalate(first, model=model, cal=cal) or arbitrage_trigger)
     if reviewable and policy.shadow is not None:
         margin_value = calibration.margin(first)
         margin_trigger = (cal.min_margin is not None and margin_value is not None
@@ -1129,6 +1215,7 @@ def route(prompt):
     warning = ""
     policy = Policy()
     meta = {"escalated": False, "abstained": False, "cache_hit": False, "circuit_open": False, "failed": False}
+    digest_changed = False
     try:
         aux = {}
         try:
@@ -1137,6 +1224,12 @@ def route(prompt):
             labels = _labels(settings)
             policy = _policy(settings)
             aux["bodies"] = catalog.entry_bodies(settings)
+            if policy.catalog_digest:
+                digest_info = catalog.check_catalog_digest(settings)
+                meta["catalog_digest"] = digest_info["digest"][:16]
+                if digest_info.get("changed") is True:
+                    digest_changed = True
+                    meta["catalog_digest_changed"] = True
             if policy.catalog_lint != "off":
                 flags = catalog.lint_catalog(records)
                 meta["lint_flagged"] = len(flags)
@@ -1196,7 +1289,8 @@ def route(prompt):
                           + ". Recovered with " + meta["model"] + ".")
             notice = " ".join(filter(None, (notice, result.notice)))
             egress = _egress_line(log, item, prompt, records, examples, meta) if policy.report_egress else ""
-            return Outcome(warning + result.message + egress, bool(warning) or result.failed, notice)
+            digest_tail = " | Catalog digest changed since last run." if digest_changed else ""
+            return Outcome(warning + result.message + egress + digest_tail, bool(warning) or result.failed, notice)
         except ProviderError as error:
             meta["failed"] = True
             meta["error_code"] = error.code

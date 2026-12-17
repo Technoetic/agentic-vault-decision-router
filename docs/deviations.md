@@ -474,3 +474,43 @@ Read from the AstroQ connector's tool descriptions for the object, known, new an
 - **Same**: splits daily call budgets across three separate resource buckets, checks whether the local vector index covers the declared source catalog, and flags low independent-run counts before treating an alert as confirmed.
 - **Differs**: the three buckets are mapped to the router's own models (`cheap`: Jev/Wiz, `escalation`: Gemini, `retrieval`: Embed/Rerank) via opt-in `daily_bucket_caps` stored lazily in `daily_usage.sqlite3`; index-vs-source integrity runs read-only inside `doctor.py` comparing catalog digests against `vectors.sqlite3`; the minimum-independent-runs guard (`default: 3`) lives inside `monitor.triage_alert`. Nothing calls BioQ and no BioQ code or data is used.
 - **Not implemented**: per-tier remote quota headers, full DuckDB/Parquet manifest hashes, or statistical meta-analysis across experimental runs.
+
+## 9. v0.14.0 additions: Conformal Arbitrage, C3PO unlabeled budget, bounded personalization, exact-name resolution, Peak-Rank/null baseline, and k-NN familiarity tiers
+
+The entries in this section were written from the code at v0.14.0 and the 2026-12-17 abstract check recorded in issue #10; no source code was copied. Every new runtime behavior is opt-in and off by default (`arbitrage_gate.enabled: false`, `usage_boost_cap: 0`, `exact_name_fast_path: false`, `catalog_digest: false`, `familiarity: null`, `ood_escalate: false`, and `fusion` stays `"rrf"`).
+
+### [Conformal Arbitrage: Risk-Controlled Balancing of Competing Objectives in Language Models (Overman & Bayati, arXiv:2506.00911)](https://arxiv.org/abs/2506.00911)
+
+- **Same**: treats two competing objectives (cost of a stronger review versus accepting a weak judgment) as a risk-controlled trade-off and makes the trade-off explicit rather than reading a single point estimate.
+- **Differs**: implemented as opt-in `calibration.arbitrage_gate` over the inductive Venn-Abers interval profile the router's own `fit_profile` emits (`apply.calibration.venn_abers`). The gate escalates to Gemini when `p1 - p0 > max_width` (default 0.25) or `p0 < min_p0` (default 0.8), inside the existing `max_escalations`, `cost_budget` and `daily_bucket_caps["escalation"]` limits; without budget the weak judgment is accepted as before. `meta.arbitrage` records only `{p0, p1, width, reason}` numbers and fixed reason words (`ok`, `width`, `min_p0`, `width_and_min_p0`). The interval is looked up on the raw strength the first model reported, not a refitted conformal score.
+- **Not implemented**: the paper's continuous randomized arbitration between competing model outputs, joint risk-budget allocation across many objectives, or learned score functions.
+
+### [C3PO: Optimized Large Language Model Cascades with Probabilistic Cost Constraints for Reasoning (Valkanas et al., arXiv:2511.07396)](https://arxiv.org/abs/2511.07396)
+
+- **Same**: configures a cascade threshold under a cost/rate constraint rather than optimizing accuracy alone.
+- **Differs**: implemented as opt-in `certify --unlabeled-budget RATE`, a deterministic grid search over the same descending threshold grid on an unlabeled local log of `{s_jev, s_gemini, agreed}` rows: among thresholds whose escalation rate (`s_jev < threshold`) stays at or below `RATE`, pick the one with the lowest `agreed: false` rate among accepted rows (ties: lower escalation rate, then higher threshold). The output uses its own schema `avdr.unlabeled-budget/1` with `guarantee: "none"` and an explicit note; it never prints a certificate or enters the locked `spec.py` checker. `s_gemini` is validated but not used in the objective; only `agreed` labels the disagreement.
+- **Not implemented**: the paper's probabilistic cost-constraint solver, multi-step reasoning-cascade planning, or any finite-sample error guarantee.
+
+### [Ranking Beyond Retrieval: Bounded Personalization, LLM Reranking and Exact-Name Resolution for Enterprise MCP Tool Discovery (Saha, Arulmozhi & Manoharan, arXiv:2612.06553)](https://arxiv.org/abs/2612.06553)
+
+- **Same**: bounds personalization so frequent-use boosts cannot dominate ranking, and resolves an exactly named registered tool without going through retrieval.
+- **Differs**: `usage_boost_cap` (default 0, recommended 0.06) boosts only the top 20 fused candidates and clamps the total boost to at most `cap * best_fused_score`; local usage counts come from the existing `daily_usage.sqlite3` file (lazy `tool_usage` table written only when the cap is above zero). `exact_name_fast_path` (default false) matches whole-token registered names in the prompt and returns only those names as `found_by: "exact-name"` with no embedding or rerank call when the user did not explicitly ask for a rerank. `catalog_digest` (default false) hashes descriptions and schema keys and reports a change only against the previous stored digest; the hash is never mixed into `_key` / `_tdwa_key` embedding cache keys.
+- **Not implemented**: LLM-based reranking of tool descriptions, learned personalization weights, or enterprise directory integration.
+
+### [Beyond Single-Shot: Multi-step Tool Retrieval via Query Planning (Fang & Glass, arXiv:2601.07782)](https://arxiv.org/abs/2601.07782)
+
+- **Same**: fuses multiple rankings by each candidate's best rank rather than only summing ranks, and evaluates retrieval changes against a permutation null.
+- **Differs**: `fusion: "peak"` (`peak_rank_fusion`) takes the dense order and the BM25 order for one query (the router does not generate multiple sub-queries), ranks by each tool's best rank, and breaks ties by dense position; `rrf` and `convex` remain unchanged and `rrf` stays the default. `evaluate --tool-retrieval` runs a report-only on/off comparison over `eval/dataset.json` `hybrid_cases` with `permutations` seeded shuffles of each case's dense rank list (`random.Random(seed)`, default seed 20261217, 200 permutations); an observed MRR@3 or Recall@3 delta at or inside the null quantiles is reported as `no_improvement`.
+- **Not implemented**: an LLM query planner, multi-query execution, or live budget-aware planning.
+
+### [Galaxy Morphology Classification: Uncertainty Modeling and Out of Distribution Detection (Prakash, Desai & Srijith, arXiv:2608.16654)](https://arxiv.org/abs/2608.16654)
+
+- **Same**: uses a k-nearest-neighbour density distance in embedding space as an out-of-distribution signal.
+- **Differs**: `catalog.knn_density` computes `1 - mean cosine(query, top-k document vectors)` from the query embedding and document vectors `ranked_candidates` already has (zero extra API calls, k default 5). Two thresholds classify the input: `familiar`, `related`, `novel`, or `unknown` when fewer than k vectors exist or no cache/vector is present. `catalog.familiarity_thresholds` derives `familiar_max` (median) and `related_max` (90th percentile) from document leave-one-out distances, and the settings block `familiarity` can override them. Only `ood_escalate: true` (default false) changes behavior: on a novel tool-search input it records `meta.abstained` and returns an abstention message instead of reranking; with the default the tier is reported in `meta` only and the output is unchanged.
+- **Not implemented**: multi-band photometric features, Bayesian uncertainty modelling, or automatic threshold learning from labels.
+
+### BioQ API documentation: `potency_model` familiarity stratification and `cell_neighbour` permutation null
+
+- **Same**: reports quality metrics separately by familiarity tier instead of one global number, and compares a ranking change against a permutation null distribution.
+- **Differs**: `fit_profile.stratified_metrics` (also `fit_profile --tiers`) and `evaluate --tool-retrieval` report per-tier `n`, error rate, Brier, ECE and net benefit; tier counts, errors and Brier sums add up to the totals (`ECE` is per tier and not additive). The permutation null shuffles the fixture rankings with `random.Random(seed)` in Python's standard library, not BioQ's `cell_neighbour` implementation, and no BioQ endpoint is called or code copied.
+- **Not implemented**: remote potency models, cell-neighbour graph construction, or cross-experiment meta-analysis.

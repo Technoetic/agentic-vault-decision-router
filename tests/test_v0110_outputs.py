@@ -692,7 +692,7 @@ INVALID_SETTINGS = [
      f"null or a list of 1 to 3 of {JEV}, {WIZ}, {GEMINI}", ["zzmodel"]),
     ({"cost_prices": {"zzmodel-z": {"input": 1, "output": 1}}}, "cost_prices", router._PRICES_RANGE, ["zzmodel"]),
     ({"cost_prices": {JEV: {"input": 987654e100, "output": 1}}}, "cost_prices", router._PRICES_RANGE, ["987654"]),
-    ({"fusion": "zz-fusion"}, "fusion", '"rrf" or "convex"', ["zz-fusion"]),
+    ({"fusion": "zz-fusion"}, "fusion", '"rrf", "convex" or "peak"', ["zz-fusion"]),
     ({"rrf_k": 987654}, "rrf_k", "an integer from 1 to 1000", ["987654"]),
     ({"catalog_lint": "zz-lint"}, "catalog_lint", '"off", "flag" or "drop"', ["zz-lint"]),
     ({"first_attempt_seconds": 987654}, "first_attempt_seconds", "null or a number from 0.5 to 5.5", ["987654"]),
@@ -719,7 +719,8 @@ INVALID_SETTINGS = [
      "a string of 1-4000 characters", ["zztool"]),
     ({"calibration": "zz-cal"}, "calibration", "an object", ["zz-cal"]),
     ({"calibration": {"zzcalkey": 1}}, "calibration", "an object with only threshold, min_margin, models, "
-     "escalation_thresholds, max_escalations, cost_budget, quality_dial", ["zzcalkey"]),
+     "escalation_thresholds, max_escalations, cost_budget, quality_dial, venn_abers, arbitrage_gate",
+     ["zzcalkey"]),
     ({"calibration": {"quality_dial": "zz-dial"}}, "calibration.quality_dial", '"cost", "balanced" or "quality"',
      ["zz-dial"]),
     ({"calibration": {"threshold": 10 ** 400}}, "calibration.threshold", "a number above 0 and at most 1",
