@@ -125,7 +125,7 @@ class _Wire(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.state = Path(tmp.name)
-        env = patch.dict(os.environ, {"AVDR_STATE_DIR": tmp.name, "BIZROUTER_API_KEY": "unit-only-credential"})
+        env = patch.dict(os.environ, {"DR_STATE_DIR": tmp.name, "BIZROUTER_API_KEY": "unit-only-credential"})
         env.start()
         self.addCleanup(env.stop)
         self.config = dict(self.settings)
@@ -277,7 +277,7 @@ class BanditForgettingTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
-        env = patch.dict(os.environ, {"AVDR_STATE_DIR": tmp.name})
+        env = patch.dict(os.environ, {"DR_STATE_DIR": tmp.name})
         env.start()
         self.addCleanup(env.stop)
 

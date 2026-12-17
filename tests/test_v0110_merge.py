@@ -37,7 +37,7 @@ class _Wire(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.state = Path(tmp.name)
-        env = patch.dict(os.environ, {"AVDR_STATE_DIR": tmp.name, "BIZROUTER_API_KEY": "unit-only-credential"})
+        env = patch.dict(os.environ, {"DR_STATE_DIR": tmp.name, "BIZROUTER_API_KEY": "unit-only-credential"})
         env.start()
         self.addCleanup(env.stop)
         self.settings = {}
@@ -121,7 +121,7 @@ class EvaluateConsoleTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.config = self.root / "config.json"
-        env = patch.dict(os.environ, {"AVDR_STATE_DIR": str(self.root / "state"), "AVDR_CONFIG": str(self.config)})
+        env = patch.dict(os.environ, {"DR_STATE_DIR": str(self.root / "state"), "DR_CONFIG": str(self.config)})
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop("BIZROUTER_API_KEY", None)

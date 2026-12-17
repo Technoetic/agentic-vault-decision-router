@@ -8,7 +8,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-NAME = "agentic-vault-decision-router"
+NAME = "decision-router"
 
 
 def manifest(path):

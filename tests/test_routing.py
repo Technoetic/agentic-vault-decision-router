@@ -42,7 +42,7 @@ class Routing(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.config = Path(self.tmp.name) / 'config.json'
-        self.env = patch.dict(os.environ, {'AVDR_CONFIG': str(self.config), 'AVDR_STATE_DIR': self.tmp.name,
+        self.env = patch.dict(os.environ, {'DR_CONFIG': str(self.config), 'DR_STATE_DIR': self.tmp.name,
                                           'BIZROUTER_API_KEY':'unit-test'}, clear=False)
         self.env.start()
         self.addCleanup(self.env.stop)

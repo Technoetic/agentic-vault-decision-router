@@ -129,7 +129,7 @@ class _Isolated(unittest.TestCase):
         self.root = Path(tmp.name).absolute()
         self.state = self.root / "state"
         self.config = self.root / "config.json"
-        env = patch.dict(os.environ, {"AVDR_STATE_DIR": str(self.state), "AVDR_CONFIG": str(self.config)})
+        env = patch.dict(os.environ, {"DR_STATE_DIR": str(self.state), "DR_CONFIG": str(self.config)})
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop("BIZROUTER_API_KEY", None)

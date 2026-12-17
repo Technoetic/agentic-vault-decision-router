@@ -15,14 +15,16 @@ class HostVerification(unittest.TestCase):
             home = Path(tmp).resolve()
             overrides = {"BIZROUTER_API_KEY": "unused", "GEMINI_API_KEY": "unused",
                          "OPENAI_API_KEY": "unused", "ANTHROPIC_API_KEY": "unused",
-                         "AGY_CONFIG_DIR": "unused", "AVPR_CONFIG": "unused",
+                         "AGY_CONFIG_DIR": "unused", "DR_CONFIG": "unused",
+                         "AVDR_CONFIG": "unused", "AVPR_CONFIG": "unused",
                          "CODEX_HOME": "unused", "CLAUDE_CONFIG_DIR": "unused",
-                         "AVDR_STATE_DIR": "unused", "PYTHONPATH": "unused"}
+                         "DR_STATE_DIR": "unused", "AVDR_STATE_DIR": "unused",
+                         "AVPR_STATE_DIR": "unused", "PYTHONPATH": "unused"}
             with patch.dict(os.environ, overrides):
                 env = verify_hosts.isolated_env(home)
             self.assertNotIn("unused", env.values())
             for var in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "CODEX_HOME",
-                        "CLAUDE_CONFIG_DIR", "AVDR_STATE_DIR", "AVDR_CONFIG", "TMP", "TEMP"):
+                        "CLAUDE_CONFIG_DIR", "DR_STATE_DIR", "DR_CONFIG", "TMP", "TEMP"):
                 self.assertTrue(Path(env[var]).is_relative_to(home))
 
     def test_installed_entrypoint_scenarios_without_keys_or_cli_downloads(self):
@@ -36,7 +38,7 @@ class HostVerification(unittest.TestCase):
                 with self.subTest(host=host):
                     env = verify_hosts.isolated_env(root / host)
                     verify_hosts.smoke(host, package, env)
-                    self.assertTrue((Path(env["AVDR_STATE_DIR"]) / "submissions.sqlite3").is_file())
+                    self.assertTrue((Path(env["DR_STATE_DIR"]) / "submissions.sqlite3").is_file())
 
     def test_installed_tree_must_be_in_temporary_profile(self):
         with tempfile.TemporaryDirectory() as tmp:

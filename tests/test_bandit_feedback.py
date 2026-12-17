@@ -25,7 +25,7 @@ class FeedbackTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.db_path = self.root / "bandit.sqlite3"
-        env = patch.dict(os.environ, {"AVDR_STATE_DIR": str(self.root), "BIZROUTER_API_KEY": ""})
+        env = patch.dict(os.environ, {"DR_STATE_DIR": str(self.root), "BIZROUTER_API_KEY": ""})
         env.start()
         self.addCleanup(env.stop)
 

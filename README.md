@@ -1,14 +1,14 @@
-# Agentic Vault Decision Router
+# Decision Router
 
 <div align="center">
-  <a href="https://github.com/Technoetic/agentic-vault-decision-router/releases/tag/v0.13.0"><img src="docs/art/release.svg" alt="v0.13.0 릴리스"></a>
+  <a href="https://github.com/Technoetic/decision-router/releases/tag/v0.15.0"><img src="docs/art/release.svg" alt="v0.15.0 릴리스"></a>
   <a href="docs/installation.md"><img src="docs/art/python.svg" alt="Python 3.10 이상 설치 안내"></a>
-  <a href="https://github.com/Technoetic/agentic-vault-decision-router/actions/workflows/test.yml"><img src="docs/art/checks.svg" alt="GitHub Actions 테스트 결과"></a>
+  <a href="https://github.com/Technoetic/decision-router/actions/workflows/test.yml"><img src="docs/art/checks.svg" alt="GitHub Actions 테스트 결과"></a>
 </div>
 
 ![Decision Router — Claude Code, Codex, Antigravity의 프롬프트를 판단과 도구 검색으로 연결합니다.](docs/art/hero.svg)
 
-평소처럼 프롬프트를 입력하면 **문서 작성에는 Jev가 작업 유형을 판단하고, 일정 조회에는 OpenToolSearch가 쓸 만한 도구를 찾습니다.** 결과를 받은 Claude Code, Codex 또는 Antigravity CLI(`agy`)가 원래 작업을 이어갑니다. [Agentic Vault](https://github.com/Technoetic/agentic-vault)와 함께 설치하는 플러그인이며, 별도 슬래시 명령 없이 작동합니다.
+평소처럼 프롬프트를 입력하면 **문서 작성에는 Jev가 작업 유형을 판단하고, 일정 조회에는 OpenToolSearch가 쓸 만한 도구를 찾습니다.** 결과를 받은 Claude Code, Codex 또는 Antigravity CLI(`agy`)가 원래 작업을 이어갑니다. 단독으로 설치하거나 [Agentic Vault](https://github.com/Technoetic/agentic-vault)와 함께 설치해 쓸 수 있으며, 별도 슬래시 명령 없이 작동합니다.
 
 **호스트별 설치**　[Claude Code](docs/installation.md#claude-code) · [Codex CLI](docs/installation.md#codex-cli) · [Antigravity CLI](docs/installation.md#antigravity-cli)
 
@@ -121,7 +121,7 @@ $$
 
 ## ⚙️ 선택 설정
 
-기본 파일은 사용자 홈의 `.agentic-vault-decision-router/config.json`입니다. 다른 파일을 사용하려면 `AVDR_CONFIG`에 절대 경로를 지정하세요. 기존 `v0.3.0` 이하 경로(`.agentic-vault-prompt-router/config.json`)와 환경변수(`AVPR_CONFIG`, `AVPR_STATE_DIR`)도 하위 호환 폴백으로 자동 인식합니다. 저장소를 열어도 그 안의 설정이나 스킬은 자동으로 전송되지 않습니다. 설정 값이 허용 범위를 벗어나면 설정 전체를 쓰지 않고 기본 라우팅으로 진행하면서, 어느 키가 어떤 값을 받는지 알립니다. 입력한 값이나 직접 적은 이름(분류표 이름, 도구 이름, 모델 이름 키)은 알림에 넣지 않습니다.
+기본 파일은 사용자 홈의 `.decision-router/config.json`입니다. 다른 파일을 사용하려면 `DR_CONFIG`에 절대 경로를 지정하세요. 기존 `v0.4.0`~`v0.14.0` 경로(`.agentic-vault-decision-router/config.json`)·환경변수(`AVDR_CONFIG`, `AVDR_STATE_DIR`)와 `v0.3.0` 이하 경로(`.agentic-vault-prompt-router/config.json`)·환경변수(`AVPR_CONFIG`, `AVPR_STATE_DIR`)도 하위 호환 폴백으로 자동 인식합니다. 저장소를 열어도 그 안의 설정이나 스킬은 자동으로 전송되지 않습니다. 설정 값이 허용 범위를 벗어나면 설정 전체를 쓰지 않고 기본 라우팅으로 진행하면서, 어느 키가 어떤 값을 받는지 알립니다. 입력한 값이나 직접 적은 이름(분류표 이름, 도구 이름, 모델 이름 키)은 알림에 넣지 않습니다.
 
 ```json
 {
@@ -197,7 +197,7 @@ $$
 - 판단 강도는 화면과 기록에 정확한 값으로 나오지 않습니다. 훅 출력에는 Noul의 P(yes)만 소수 셋째 자리로 나오고(판단 강도는 그중 큰 쪽인 max(p, 1−p)이며 보정 전 값입니다), 선택과 점수의 강도는 나오지 않습니다. `report_detail`을 켜면 판단 줄의 `s`를 기준과의 비교가 뒤집히지 않는 자릿수로 보여 줍니다(예: 0.79996). `telemetry`는 기준과 비교한 판단 강도를 소수 넷째 자리로 반올림해 남깁니다. 라우터는 반올림하지 않은 값을 기준과 비교하므로, 기준보다 0.00005 미만 낮은 강도도 기록에는 기준과 같은 값으로 보입니다. 예를 들어 실제 강도 0.79996은 재평가로 가지만 기록에는 0.8로 남습니다. 이 기록으로 인증용 기록을 만들 때는 기준과 같은 값으로 남은 판단이 실제로 재평가됐는지 `escalated`로 확인하세요.
 - `calibration.cost_budget`은 **추가 판단의 예상 비용**을 제한합니다. 첫 판단 비용에 같은 토큰 수를 다음 모델 단가로 계산한 값을 더합니다. 예산을 넘거나 단가·사용량을 모르면 추가 판단을 생략합니다. 첫 시도와 도구 검색은 이 제한 밖에 있고, 실제 토큰 수도 달라질 수 있습니다.
 - `report_detail`을 켜면 판단 줄에 판단 강도 `s`와 그 근거, 비교한 기준을 붙입니다. 예: `s=0.83 (basis: model-reported, uncalibrated; review if s<0.8, dial:balanced)`. 보정 프로필이 있으면 `calibrated profile <해시 8자리>, raw 0.91 -> 0.83`처럼 프로필 해시와 보정 전 값을 함께 적습니다. 이 8자리는 `certify`가 인증서의 `protocol`에 적는 `calibration_profile_sha256`의 앞 8자리와 같습니다. 재평가할 수 없는 경로는 그 이유를 적습니다(예: `no review: recovered answer`). `s`는 모델이 보고한 값이나 보정한 값이며 오류율을 보장하지 않습니다.
-- `daily_call_cap`(1~100000 정수)과 `daily_cost_cap_usd`(0보다 크고 1000000 이하인 달러 금액)는 UTC 기준 하루의 외부 호출 시도 수와 예상 비용에 로컬 상한을 둡니다. 기본값 `null`은 아무것도 세지 않고 상태 파일도 만들지 않습니다. 설정하면 전송 직전마다 상한을 확인하고, 실패한 시도를 포함한 모든 시도를 상태 폴더(기본값 사용자 홈의 `.agentic-vault-decision-router/state`, `AVDR_STATE_DIR`로 변경)의 `daily_usage.sqlite3`에 셉니다. 세는 대상은 훅이 제출을 처리하며 보내는 호출입니다. `decision_router.index`와 `evaluate --compare-fusion --live`의 요청은 세지도 막지도 않고, `evaluate --live`는 개인 설정을 쓰지 않으므로 상한이 적용되지 않습니다. 상한에 이르면 00:00 UTC까지 더 보내지 않고 `Local daily cap reached (N calls, est. $X) until 00:00 UTC; nothing was sent or billed for this submission.`처럼 알립니다. 같은 제출에서 이미 보낸 호출이 있으면 그 수를 알리고, 받은 판단이나 1단계 후보는 그대로 씁니다.
+- `daily_call_cap`(1~100000 정수)과 `daily_cost_cap_usd`(0보다 크고 1000000 이하인 달러 금액)는 UTC 기준 하루의 외부 호출 시도 수와 예상 비용에 로컬 상한을 둡니다. 기본값 `null`은 아무것도 세지 않고 상태 파일도 만들지 않습니다. 설정하면 전송 직전마다 상한을 확인하고, 실패한 시도를 포함한 모든 시도를 상태 폴더(기본값 사용자 홈의 `.decision-router/state`, `DR_STATE_DIR`로 변경)의 `daily_usage.sqlite3`에 셉니다. 세는 대상은 훅이 제출을 처리하며 보내는 호출입니다. `decision_router.index`와 `evaluate --compare-fusion --live`의 요청은 세지도 막지도 않고, `evaluate --live`는 개인 설정을 쓰지 않으므로 상한이 적용되지 않습니다. 상한에 이르면 00:00 UTC까지 더 보내지 않고 `Local daily cap reached (N calls, est. $X) until 00:00 UTC; nothing was sent or billed for this submission.`처럼 알립니다. 같은 제출에서 이미 보낸 호출이 있으면 그 수를 알리고, 받은 판단이나 1단계 후보는 그대로 씁니다.
 - `daily_cost_cap_usd`는 다섯 모델 모두의 `cost_prices`가 있을 때만 유효합니다. 예상 비용은 검증된 응답의 토큰 수로만 계산합니다. 실패한 시도의 비용은 들어가지 않습니다. 실패한 시도와 비용을 기록하지 못한 호출은 알림에 `without a cost estimate`로 따로 셉니다. 비용은 응답을 받은 뒤에야 알 수 있으므로 상한을 넘기는 호출은 보내지고, 다음 호출부터 막힙니다. 실제 청구액과 다를 수 있습니다.
 - 보내기 전에 상태 파일을 0.15초 안에 읽거나 쓸 수 없으면 아무것도 보내지 않습니다. 응답을 받은 뒤 그 비용을 0.15초 안에 기록하지 못하면 그 제출의 나머지 호출은 보내지 않지만, 그 비용은 하루 합계에서 빠지므로 이후 제출에서 비용 상한을 그만큼 더 넘을 수 있습니다. 여러 제출이 동시에 실행되면 호출 수 상한은 지켜지지만, 비용 상한은 진행 중인 호출과 기록하지 못한 비용만큼 넘을 수 있습니다. 상한 설정이 잘못되면(단가가 빠진 `daily_cost_cap_usd` 포함) 다른 설정과 마찬가지로 설정 전체를 쓰지 않으므로 **상한 없이** 기본 라우팅으로 진행합니다. 알림에 나온 키를 고치세요.
 
@@ -283,7 +283,7 @@ python -B -m decision_router.gate
 
 **유료 API 검사**는 `python -B -m decision_router.evaluate --live`로 따로 실행합니다. 개인 설정과 저장 상태를 격리하고 고정된 공개 예문 8건에 최대 20회 요청합니다. 종료 코드 0은 측정 완료를 뜻하며, 기대 결과와 일치했는지는 `all_pass`와 각 문항의 `passed`로 확인합니다. `--compare-fusion`과 함께 쓴 `--live`는 공개 예문 대신 비교에 빠진 벡터만 요청합니다.
 
-[GitHub Actions 실행 기록](https://github.com/Technoetic/agentic-vault-decision-router/actions/workflows/test.yml) · [v0.13.0 릴리스 노트](docs/releases/v0.13.0.md) · [참고 문헌](docs/references.md) · [참고 문헌과 다른 점](docs/deviations.md)
+[GitHub Actions 실행 기록](https://github.com/Technoetic/decision-router/actions/workflows/test.yml) · [v0.15.0 릴리스 노트](docs/releases/v0.15.0.md) · [참고 문헌](docs/references.md) · [참고 문헌과 다른 점](docs/deviations.md)
 
 <details>
 <summary><strong>라우터 소스와 파일별 역할</strong></summary>

@@ -1,6 +1,6 @@
 # 설치와 첫 제출
 
-이미 Agentic Vault를 쓰는 호스트에 이 저장소를 추가로 설치합니다. 호스트가 실행되는 환경에서 `python --version`이 3.10 이상이어야 합니다. 패키지를 설치할 때 별도로 받을 Python 라이브러리는 없습니다. macOS·Linux에서 `python3`만 제공하는 경우 `python3 -m venv .venv`로 가상 환경을 만들고 `source .venv/bin/activate`를 실행한 터미널에서 호스트를 시작할 수 있습니다.
+Claude Code·Codex CLI·Antigravity CLI(`agy`) 호스트에 단독으로 또는 Agentic Vault와 함께 설치합니다. 호스트가 실행되는 환경에서 `python --version`이 3.10 이상이어야 합니다. 패키지를 설치할 때 별도로 받을 Python 라이브러리는 없습니다. macOS·Linux에서 `python3`만 제공하는 경우 `python3 -m venv .venv`로 가상 환경을 만들고 `source .venv/bin/activate`를 실행한 터미널에서 호스트를 시작할 수 있습니다.
 
 **v0.2.0부터 라우터에 필요한 키는 `BIZROUTER_API_KEY` 하나입니다.** 호스트 CLI를 시작할 환경에 이 변수를 설정하면 Jev를 포함한 다섯 모델을 모두 BizRouter를 통해 호출합니다. Claude Code·Codex·Antigravity가 원래 작업을 수행하는 데 필요한 로그인이나 모델 인증은 각 호스트에서 별도로 설정하세요.
 
@@ -29,46 +29,46 @@ v0.12.0은 설정을 그대로 두면 라우팅과 결과 문장이 바뀌지 �
 ## Claude Code
 
 ```sh
-claude plugin marketplace add Technoetic/agentic-vault-decision-router
-claude plugin install agentic-vault-decision-router@agentic-vault-decision-router
-claude plugin details agentic-vault-decision-router@agentic-vault-decision-router
+claude plugin marketplace add Technoetic/decision-router
+claude plugin install decision-router@decision-router
+claude plugin details decision-router@decision-router
 ```
 
-마지막 명령의 `Hooks (1)`에 `UserPromptSubmit`이 보이면 새 세션을 열고 “회의 공지문을 써 줘”처럼 일반 문장을 제출하세요. 로컬 체크아웃을 쓰려면 첫 명령의 GitHub 저장소 이름을 체크아웃의 절대 경로로 바꾸세요. 제거하려면 `claude plugin uninstall agentic-vault-decision-router@agentic-vault-decision-router`를 실행합니다. [Claude Code 훅](https://code.claude.com/docs/en/hooks#userpromptsubmit)
+마지막 명령의 `Hooks (1)`에 `UserPromptSubmit`이 보이면 새 세션을 열고 “회의 공지문을 써 줘”처럼 일반 문장을 제출하세요. 로컬 체크아웃을 쓰려면 첫 명령의 GitHub 저장소 이름을 체크아웃의 절대 경로로 바꾸세요. 제거하려면 `claude plugin uninstall decision-router@decision-router`를 실행합니다. [Claude Code 훅](https://code.claude.com/docs/en/hooks#userpromptsubmit)
 
 이미 GitHub 마켓플레이스에서 설치했다면 다음 명령으로 갱신하세요. 목록에서 이 플러그인의 `version`을 확인한 뒤 새 세션을 여세요.
 
 ```sh
-claude plugin marketplace update agentic-vault-decision-router
-claude plugin update agentic-vault-decision-router@agentic-vault-decision-router
+claude plugin marketplace update decision-router
+claude plugin update decision-router@decision-router
 claude plugin list --json
 ```
 
 ## Codex CLI
 
 ```sh
-codex plugin marketplace add Technoetic/agentic-vault-decision-router
-codex plugin add agentic-vault-decision-router@agentic-vault-decision-router
-codex plugin list --marketplace agentic-vault-decision-router --json
+codex plugin marketplace add Technoetic/decision-router
+codex plugin add decision-router@decision-router
+codex plugin list --marketplace decision-router --json
 ```
 
-목록에서 `installed`와 `enabled`가 모두 `true`인지 확인하세요. 신뢰하는 작업 공간에서 새 세션을 시작하고 `/hooks`를 열어 이 플러그인의 `UserPromptSubmit` 명령을 검토하고 신뢰하세요. 명령은 설치 폴더의 `hook.py`를 `codex` 인자로 실행합니다. 플러그인 갱신 후 재검토를 요구하면 변경된 정의와 스크립트를 확인하세요. 로컬 체크아웃 설치는 첫 명령에 체크아웃의 절대 경로를 지정합니다. 제거 명령은 `codex plugin remove agentic-vault-decision-router@agentic-vault-decision-router`입니다. [Codex 훅](https://developers.openai.com/codex/hooks/)
+목록에서 `installed`와 `enabled`가 모두 `true`인지 확인하세요. 신뢰하는 작업 공간에서 새 세션을 시작하고 `/hooks`를 열어 이 플러그인의 `UserPromptSubmit` 명령을 검토하고 신뢰하세요. 명령은 설치 폴더의 `hook.py`를 `codex` 인자로 실행합니다. 플러그인 갱신 후 재검토를 요구하면 변경된 정의와 스크립트를 확인하세요. 로컬 체크아웃 설치는 첫 명령에 체크아웃의 절대 경로를 지정합니다. 제거 명령은 `codex plugin remove decision-router@decision-router`입니다. [Codex 훅](https://developers.openai.com/codex/hooks/)
 
 이미 GitHub 마켓플레이스에서 설치했다면 다음 명령으로 스냅샷과 설치본을 갱신하세요. 두 번째 명령의 `version`에서 설치한 버전을 확인할 수 있습니다.
 
 ```sh
-codex plugin marketplace upgrade agentic-vault-decision-router
-codex plugin add agentic-vault-decision-router@agentic-vault-decision-router --json
+codex plugin marketplace upgrade decision-router
+codex plugin add decision-router@decision-router --json
 ```
 
 ## Antigravity CLI
 
 ```sh
-agy plugin install https://github.com/Technoetic/agentic-vault-decision-router
+agy plugin install https://github.com/Technoetic/decision-router
 agy plugin list --json
 ```
 
-같은 설치 명령을 다시 실행하면 기존 설치본을 교체합니다. 목록에서 `version`을 확인하세요. `name`이 `agentic-vault-decision-router`, `source`가 `antigravity`, `enabled`가 `true`이고 `hooks`에 같은 이름이 있으면 새 세션의 `/hooks`에서 `PreInvocation`과 `Stop`을 확인합니다. 로컬 체크아웃에서도 설치할 수 있습니다.
+같은 설치 명령을 다시 실행하면 기존 설치본을 교체합니다. 목록에서 `version`을 확인하세요. `name`이 `decision-router`, `source`가 `antigravity`, `enabled`가 `true`이고 `hooks`에 같은 이름이 있으면 새 세션의 `/hooks`에서 `PreInvocation`과 `Stop`을 확인합니다. 로컬 체크아웃에서도 설치할 수 있습니다.
 
 ```sh
 agy plugin validate --strict .
@@ -81,7 +81,7 @@ v0.6.0부터 턴이 닫힌 후 같은 대화에서 시작 단계 수가 재사�
 
 **같은 대화에서 단계 수와 문장까지 똑같으면** 새 제출과 지연된 재전달을 구분할 수 없어 한 번만 처리합니다. 별도 어댑터가 제출마다 고유한 `submissionId` 문자열을 제공하면 대화 식별자와 해당 ID로 구분합니다. 같은 제출을 재전달할 때는 이 ID를 유지하세요.
 
-제거 명령은 `agy plugin uninstall agentic-vault-decision-router`입니다. [Antigravity 플러그인 구성](https://antigravity.google/docs/build-plugins/)
+제거 명령은 `agy plugin uninstall decision-router`입니다. [Antigravity 플러그인 구성](https://antigravity.google/docs/build-plugins/)
 
 ## 제출과 오류 처리
 
@@ -105,16 +105,26 @@ python -B scripts/verify_hosts.py --host agy --agy /path/to/antigravity
 
 GitHub Actions의 **Plugin tests**에서 **Run workflow**를 열어 `verify_hosts`를 선택하면 Ubuntu 임시 실행기에 지정 버전의 CLI를 내려받아 같은 검사를 실행합니다. 일반 푸시와 풀 리퀘스트에서는 모델 호출과 CLI 설치 없이 테스트와 평가를 실행합니다.
 
+### v0.14.0 (`agentic-vault-decision-router`)에서 업그레이드할 때
+
+v0.15.0에서 저장소와 플러그인 공식 이름이 `agentic-vault-decision-router`에서 `decision-router`로 개명되었습니다. 호스트별로 기존 플러그인을 제거한 뒤 새 이름으로 설치하세요.
+
+- **Claude Code:** `claude plugin uninstall agentic-vault-decision-router@agentic-vault-decision-router` (필요 시 기존 마켓플레이스 `claude plugin marketplace remove agentic-vault-decision-router` 정리) 후 위 Claude Code 설치 명령 실행
+- **Codex CLI:** `codex plugin remove agentic-vault-decision-router@agentic-vault-decision-router` (필요 시 기존 마켓플레이스 `codex plugin marketplace remove agentic-vault-decision-router` 정리) 후 위 Codex CLI 설치 명령 실행
+- **Antigravity CLI:** `agy plugin uninstall agentic-vault-decision-router` 후 위 Antigravity CLI 설치 명령 실행
+
+기존 설정 파일(`~/.agentic-vault-decision-router/config.json`, `~/.agentic-vault-prompt-router/config.json`), 상태 디렉토리(`~/.agentic-vault-decision-router/state`, `~/.agentic-vault-prompt-router/state`), 환경변수(`AVDR_CONFIG`, `AVDR_STATE_DIR`, `AVPR_CONFIG`, `AVPR_STATE_DIR`)는 새 기본 경로(`~/.decision-router/`, `DR_CONFIG`, `DR_STATE_DIR`)가 없을 때 순서대로 자동 폴백해 읽습니다.
+
 ### v0.3.0 (`agentic-vault-prompt-router`)에서 업그레이드할 때
 
-v0.4.0에서 플러그인 공식 이름이 `agentic-vault-prompt-router`에서 `agentic-vault-decision-router`로 개명되었습니다. 호스트별로 기존 플러그인을 제거한 뒤 새 이름으로 설치하세요.
+v0.4.0에서 플러그인 공식 이름이 `agentic-vault-prompt-router`에서 `agentic-vault-decision-router`로 개명되었고, v0.15.0에서 `decision-router`로 단축되었습니다. 호스트별로 기존 플러그인을 제거한 뒤 위 `decision-router` 설치 명령으로 설치하세요.
 
 - **Claude Code:** `claude plugin uninstall agentic-vault-prompt-router@agentic-vault-prompt-router` 후 위 Claude Code 설치 명령 실행
 - **Codex CLI:** `codex plugin remove agentic-vault-prompt-router@agentic-vault-prompt-router` 후 위 Codex CLI 설치 명령 실행
 - **Antigravity CLI:** `agy plugin uninstall agentic-vault-prompt-router` 후 위 Antigravity CLI 설치 명령 실행
 
-기존 설정 파일(`~/.agentic-vault-prompt-router/config.json`), 상태 디렉토리(`~/.agentic-vault-prompt-router/state`), 환경변수(`AVPR_CONFIG`, `AVPR_STATE_DIR`)는 새 경로(`~/.agentic-vault-decision-router/`, `AVDR_CONFIG`, `AVDR_STATE_DIR`)가 없을 때 자동으로 폴백해 읽습니다.
+기존 설정 파일(`~/.agentic-vault-prompt-router/config.json`), 상태 디렉토리(`~/.agentic-vault-prompt-router/state`), 환경변수(`AVPR_CONFIG`, `AVPR_STATE_DIR`)는 새 경로(`~/.decision-router/`, `~/.agentic-vault-decision-router/`, `DR_*`, `AVDR_*`)가 없을 때 자동으로 폴백해 읽습니다.
 
 ### v0.1.0에서 업그레이드할 때
 
-v0.1.0은 Jev의 TypeSafe 직접 연결에 `TYPESAFE_API_KEY`를 사용했습니다. 당시 세 호스트에서 실제 Jev 호출과 키 누락 시 턴 계속 진행을 확인했습니다. v0.2.0으로 올리면 이 플러그인은 Jev도 BizRouter로 호출하므로 기존에 TypeSafe 키만 설정한 사용자는 호스트 환경에 `BIZROUTER_API_KEY`를 추가해야 합니다. [v0.1.0 설치 시험 기록](https://github.com/Technoetic/agentic-vault-decision-router/blob/v0.1.0/docs/installation.md)
+v0.1.0은 Jev의 TypeSafe 직접 연결에 `TYPESAFE_API_KEY`를 사용했습니다. 당시 세 호스트에서 실제 Jev 호출과 키 누락 시 턴 계속 진행을 확인했습니다. v0.2.0으로 올리면 이 플러그인은 Jev도 BizRouter로 호출하므로 기존에 TypeSafe 키만 설정한 사용자는 호스트 환경에 `BIZROUTER_API_KEY`를 추가해야 합니다. [v0.1.0 설치 시험 기록](https://github.com/Technoetic/decision-router/blob/v0.1.0/docs/installation.md)

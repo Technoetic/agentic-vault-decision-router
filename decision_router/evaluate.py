@@ -222,7 +222,7 @@ def run_runtime(*, live=False):
         path = Path(tmp).absolute()
         config = path / "public.json"
         config.write_text(json.dumps(_SETTINGS), encoding="utf-8")
-        with patch.dict(os.environ, {"AVDR_CONFIG": str(config), "AVDR_STATE_DIR": str(path / "state")}):
+        with patch.dict(os.environ, {"DR_CONFIG": str(config), "DR_STATE_DIR": str(path / "state")}):
             for case in cases:
                 row = _run_case(case, providers.Client._post if live else None,
                                 MAX_LIVE_REQUESTS - requests if live else 10)
@@ -788,7 +788,7 @@ def _eval_quality_dial(section: dict) -> dict:
 
 def _eval_verified_cache() -> dict:
     with tempfile.TemporaryDirectory() as tmp:
-        with patch.dict(os.environ, {"AVDR_STATE_DIR": tmp}, clear=False):
+        with patch.dict(os.environ, {"DR_STATE_DIR": tmp}, clear=False):
             q = {"task": {"type": "choice", "instructions": "Select one", "criteria": {"code": "c", "write": "w"}}}
             ans = {"type": "choice", "choice": "code", "confidence": 0.95, "probabilities": {"code": 0.95, "write": 0.05}}
             cache.cache_put("typesafe/jev-latest", "Local intent descriptors: code or tests", q, ans, ttl=300.0, now=1000.0)

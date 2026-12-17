@@ -1,11 +1,11 @@
 {
-  "name": "agentic-vault-decision-router",
+  "name": "decision-router",
   "interface": {
-    "displayName": "Agentic Vault Decision Router"
+    "displayName": "Decision Router"
   },
   "plugins": [
     {
-      "name": "agentic-vault-decision-router",
+      "name": "decision-router",
       "source": {
         "source": "local",
         "path": "./"

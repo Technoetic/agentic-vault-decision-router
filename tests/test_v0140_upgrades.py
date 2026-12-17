@@ -386,7 +386,7 @@ class ExactNameAndDigestTests(unittest.TestCase):
         doc = records["orders.lookup"]
         key_before = catalog._key(doc)
         with tempfile.TemporaryDirectory() as tmp:
-            with patch.dict(os.environ, {"AVDR_STATE_DIR": tmp}):
+            with patch.dict(os.environ, {"DR_STATE_DIR": tmp}):
                 first = catalog.check_catalog_digest(SETTINGS)
                 self.assertIsNone(first["changed"])
                 second = catalog.check_catalog_digest(SETTINGS)
@@ -473,7 +473,7 @@ class FamiliarityAndOodTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "config.json"
             cfg.write_text("{}", encoding="utf-8")
-            with patch.dict(os.environ, {"AVDR_CONFIG": str(cfg), "AVDR_STATE_DIR": str(Path(tmp) / "state")}):
+            with patch.dict(os.environ, {"DR_CONFIG": str(cfg), "DR_STATE_DIR": str(Path(tmp) / "state")}):
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
                     code = evaluate.main(["--tool-retrieval"])
@@ -514,7 +514,7 @@ class FamiliarityAndOodTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "config.json"
             cfg.write_text(json.dumps(settings), encoding="utf-8")
-            env = {"AVDR_CONFIG": str(cfg), "AVDR_STATE_DIR": str(Path(tmp) / "state"),
+            env = {"DR_CONFIG": str(cfg), "DR_STATE_DIR": str(Path(tmp) / "state"),
                    "BIZROUTER_API_KEY": "unit-key"}
             with patch.dict(os.environ, env), patch.object(providers.Client, "_post", post):
                 first = router.route("도구를 찾아줘")
@@ -546,7 +546,7 @@ class FamiliarityAndOodTests(unittest.TestCase):
             cfg = Path(tmp) / "config.json"
             state = Path(tmp) / "state"
             cfg.write_text(json.dumps(settings), encoding="utf-8")
-            env = {"AVDR_CONFIG": str(cfg), "AVDR_STATE_DIR": str(state), "BIZROUTER_API_KEY": "unit-key"}
+            env = {"DR_CONFIG": str(cfg), "DR_STATE_DIR": str(state), "BIZROUTER_API_KEY": "unit-key"}
             with patch.dict(os.environ, env), patch.object(providers.Client, "_post", post):
                 first = router.route("회의 안내문을 작성해 줘")
                 self.assertFalse(first.failed)

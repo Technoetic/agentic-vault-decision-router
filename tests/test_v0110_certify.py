@@ -49,7 +49,7 @@ def _settings(folder: Path, settings):
     """Point the router's settings file at `settings` (a dict, or raw text)."""
     path = folder / "config.json"
     path.write_text(settings if isinstance(settings, str) else json.dumps(settings), encoding="utf-8")
-    with patch.dict(os.environ, {"AVDR_CONFIG": str(path)}):
+    with patch.dict(os.environ, {"DR_CONFIG": str(path)}):
         yield path
 
 
@@ -171,7 +171,7 @@ class ProtocolTests(unittest.TestCase):
 
         stub = Stub()
         with tempfile.TemporaryDirectory() as tmp, _settings(Path(tmp), {}), \
-                patch.dict(os.environ, {"AVDR_STATE_DIR": tmp}), patch.object(router, "Client", return_value=stub):
+                patch.dict(os.environ, {"DR_STATE_DIR": tmp}), patch.object(router, "Client", return_value=stub):
             outcome = router.route("이 문단을 짧게 다듬어 줘")
         self.assertFalse(outcome.failed)
         self.assertEqual(stub.questions, [{"task": templates["task"]}])

@@ -104,7 +104,7 @@ class HybridRetrievalAndCacheTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.env = patch.dict(os.environ, {"AVDR_STATE_DIR": self.tmp.name}, clear=False)
+        self.env = patch.dict(os.environ, {"DR_STATE_DIR": self.tmp.name}, clear=False)
         self.env.start()
         self.addCleanup(self.env.stop)
 
@@ -221,8 +221,8 @@ class KeepAliveAndResilienceTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.config = Path(self.tmp.name) / "config.json"
         self.env = patch.dict(os.environ, {
-            "AVDR_CONFIG": str(self.config),
-            "AVDR_STATE_DIR": self.tmp.name,
+            "DR_CONFIG": str(self.config),
+            "DR_STATE_DIR": self.tmp.name,
             "BIZROUTER_API_KEY": "secret-test-key-v030",
         }, clear=False)
         self.env.start()
