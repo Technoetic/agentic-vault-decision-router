@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from decision_router import bandit, cache, calibration, certify, doctor, fit_profile, providers, router, shadow
+from decision_router import bandit, cache, calibration, certify, doctor, feedback, fit_profile, providers, router, shadow
 from decision_router.providers import EMBED, GEMINI, JEV, PPLX, RERANK, WIZ, ProviderError
 from tests import test_v090_closed_choice as cc
 
@@ -150,9 +150,33 @@ class PrimaryAndSpecialtyRoutingTests(_WireHarness):
         self.assertFalse(out.failed)
         self.assertEqual(self.models_called, [PPLX])
 
-        out_neg = self.submit("pplx-decider 말고 공지문을 작성해 줘", ("write", 0.95))
-        self.assertFalse(out_neg.failed)
-        self.assertEqual(self.models_called, [JEV])
+        for negated in (
+            "pplx-decider 말고 공지문을 작성해 줘",
+            "pplx-decider-v1.3 말고 공지문을 작성해 줘",
+            "don't use perplexity/pplx-decider, write a notice",
+        ):
+            with self.subTest(negated=negated):
+                out_neg = self.submit(negated, ("write", 0.95))
+                self.assertFalse(out_neg.failed)
+                self.assertEqual(self.models_called, [JEV])
+
+    def test_explicit_pplx_and_typed_noul_precedence_over_specialty_low_cost(self):
+        self.settings = {
+            "specialty_routing": True,
+            "low_cost_tagging": True,
+            "allow_selected_text": True,
+            "labels": LABELS,
+        }
+        # Explicit pplx-decider beats implicit specialty/low_cost tagging
+        out_p = self.submit("pplx-decider로 배송 분류해 줘", ("shipping", 0.92))
+        self.assertFalse(out_p.failed)
+        self.assertEqual(self.models_called, [PPLX])
+
+        # Typed binary judgment excerpt mentioning tagging beats specialty WIZ tagging
+        out_n = self.submit("분류 예/아니오 <route-input>The order was shipped yesterday.</route-input>", 0.94)
+        self.assertFalse(out_n.failed)
+        self.assertEqual(self.models_called, [PPLX])
+        self.assertIn("claim: P(yes)=0.940", out_n.message)
 
     def test_specialty_routing_dispatches_wiz_pplx_and_jev(self):
         self.settings = {
@@ -205,7 +229,8 @@ class TiebreakerArbitrationTests(_WireHarness):
         row1 = self.last_telemetry()
         self.assertTrue(row1["tiebreaker"])
         self.assertEqual(row1["tiebreaker_model"], PPLX)
-        self.assertTrue(row1["agreed"])
+        self.assertFalse(row1["agreed"])
+        self.assertTrue(row1["tiebreaker_consensus"])
         self.assertTrue(row1["meta_verified"])
         self.assertEqual(row1["stages"]["pplx"]["status"], "ok")
 
@@ -246,6 +271,7 @@ class TiebreakerArbitrationTests(_WireHarness):
         row = self.last_telemetry()
         self.assertTrue(row["tiebreaker"])
         self.assertFalse(row["agreed"])
+        self.assertFalse(row["tiebreaker_consensus"])
         self.assertFalse(row["meta_verified"])
 
     def test_tiebreaker_score_bridge_prefers_third_model(self):
@@ -321,6 +347,58 @@ class TiebreakerArbitrationTests(_WireHarness):
         self.assertEqual(self.models_called, [JEV, GEMINI, PPLX])
         self.assertIn(f"| Tiebreaker failed: {PPLX} (timeout, after_send)", out_err.message)
 
+    def test_tiebreaker_stopped_by_live_post_gemini_tail_cost_guard(self):
+        import sqlite3
+        prices = {
+            JEV: {"input": 50.0, "output": 0.0},
+            WIZ: {"input": 10.0, "output": 0.0},
+            PPLX: {"input": 10.0, "output": 0.0},
+            GEMINI: {"input": 1250.0, "output": 0.0},
+            EMBED: {"input": 1.0, "output": 0.0},
+            RERANK: {"input": 1.0, "output": 0.0},
+        }
+        # Seed daily_usage = $0.60 of $1.00 cap + 3 escalation samples of $0.20 (tail_q = $0.20).
+        # Before Gemini: remaining = $0.39 >= $0.20 (review allowed).
+        # Gemini spends 200 tokens * $1250/1M = $0.25 -> remaining = $0.14 < $0.20 (tiebreaker stopped!).
+        day = cache._utc_day(time.time())
+        with contextlib.closing(cache._open_usage_db()) as db, db:
+            cache._ensure_pacing_tables(db)
+            db.execute("INSERT INTO daily_usage(day, calls, priced, cost_usd) VALUES (?, 3, 3, 0.60)", (day,))
+            for _ in range(3):
+                db.execute("INSERT INTO daily_cost_samples(day, bucket, cost_usd) VALUES (?, 'escalation', 0.20)",
+                           (day,))
+        self.settings = {
+            "conflict_tiebreaker": True,
+            "telemetry": True,
+            "daily_cost_cap_usd": 1.0,
+            "cost_prices": prices,
+            "budget_pacing": {"enabled": True, "tail_quantile": 0.9, "tail_cost_guard": True,
+                              "max_threshold_drop": 0.0},
+        }
+        out = self.submit("작업을 분류해 줘", ("code", 0.55), ("write", 0.90))
+        self.assertFalse(out.failed)
+        self.assertEqual(self.models_called, [JEV, GEMINI])
+        self.assertIn("| Tiebreaker skipped (budget: tail_cost_guard).", out.message)
+        row = self.last_telemetry()
+        self.assertEqual(row["budget_stop"], "tail_cost_guard")
+        self.assertEqual(row["stages"]["pplx"]["status"], "skipped:cost_budget")
+        with contextlib.closing(sqlite3.connect(self.state / cache.DAILY_USAGE_DB)) as db:
+            updates = db.execute("SELECT updates FROM daily_pacing WHERE day=?", (day,)).fetchone()[0]
+        self.assertEqual(updates, 1)
+
+    def test_tiebreaker_budget_stop_fails_closed_without_first_model_usage(self):
+        policy = router._policy({
+            "conflict_tiebreaker": True,
+            "cost_prices": PRICES_6,
+            "calibration": {"cost_budget": 1.0},
+        })
+        stub = type("Stub", (), {"usage_by_model": {GEMINI: {"input_tokens": 200, "output_tokens": 2}}})()
+        reason = router._tiebreaker_budget_stop(
+            stub, {"input_tokens": 200, "output_tokens": 2}, policy,
+            first_model=JEV, second_model=GEMINI, third_model=PPLX, first_cached=False,
+        )
+        self.assertEqual(reason, "unknown_cost")
+
 
 class FallbackBanditCapAndCliTests(_WireHarness):
     def test_3_tier_fallback_activates_when_pplx_enabled_and_stays_2_tier_by_default(self):
@@ -378,8 +456,36 @@ class FallbackBanditCapAndCliTests(_WireHarness):
                                    (GEMINI, (1.0 + 0.8) / 3.0)):
             receipt = selector.issue_receipt(arm)
             self.assertIsNotNone(receipt)
-            self.assertTrue(selector.submit_feedback(receipt, correct=True))
+            # Redeem via default CLI entrypoint (Bandit() with default 2-arm config): locked arm & penalty apply!
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = feedback.main([receipt, "correct"])
+            self.assertEqual(code, 0)
             self.assertAlmostEqual(selector.stats()[arm]["mean"], round(expected_mean, 4), places=4)
+
+        # 2-arm (PPLX, JEV) locks JEV penalty = 1.0 * cost_weight even when redeemed via default Bandit()
+        cfg2 = bandit.load_config({"bandit": {"enabled": True, "cost_weight": 0.2, "arms": [PPLX, JEV]}})
+        sel2 = bandit.Bandit(cfg2)
+        r_jev2 = sel2.issue_receipt(JEV)
+        self.assertTrue(bandit.Bandit().submit_feedback(r_jev2, correct=True))
+        # JEV now has prior(1,1) + 0.9 (3-arm) + 0.8 (2-arm) = 2.7 / 4.0 = 0.675
+        self.assertAlmostEqual(sel2.stats()[JEV]["mean"], 0.675, places=4)
+
+        # Legacy pre-v0.16 pending_feedback schema without `penalty` column migrates cleanly
+        import hashlib
+        import sqlite3
+        with tempfile.TemporaryDirectory() as old_tmp:
+            with patch.dict(os.environ, {"DR_STATE_DIR": old_tmp}):
+                db_path = Path(old_tmp) / "bandit.sqlite3"
+                legacy_receipt = "b" * 32
+                digest = hashlib.sha256(legacy_receipt.encode("ascii")).digest()
+                with contextlib.closing(sqlite3.connect(db_path)) as db, db:
+                    db.execute("CREATE TABLE arm_feedback (arm TEXT PRIMARY KEY, reward REAL NOT NULL, pulls INTEGER NOT NULL)")
+                    db.execute("CREATE TABLE pending_feedback (digest BLOB PRIMARY KEY, arm TEXT NOT NULL, cost_weight REAL NOT NULL, issued INTEGER NOT NULL)")
+                    db.execute("INSERT INTO pending_feedback VALUES (?, ?, ?, ?)",
+                               (digest, GEMINI, 0.25, int(time.time())))
+                self.assertTrue(bandit.Bandit().submit_feedback(legacy_receipt, correct=True))
+                self.assertAlmostEqual(bandit.Bandit().stats()[GEMINI]["mean"], round((1.0 + 0.75) / 3.0, 4), places=4)
 
         # Reject duplicate, too few, or unknown arms
         for bad_arms in ([PPLX], [PPLX, PPLX], [WIZ, JEV], [PPLX, JEV, GEMINI, WIZ], "pplx"):
@@ -480,6 +586,24 @@ class ClosedChoiceTiebreakerTests(cc._Offline):
         self.assertEqual(self.calls, [PPLX, GEMINI, JEV])
         self.assertEqual(self.assert_clean(out2), "decision")
         self.assertIn("[3-way conflict; prefer", out2.message)
+
+        # Skipped tiebreaker falling through to needs_tool tool search stays clean in closed-choice grammar
+        self.reset_state()
+        self.config.update(
+            decision_model=JEV,
+            circuit_failure_threshold=1,
+            catalog=[dict(entry) for entry in cc.CATALOG],
+        )
+        cache.circuit_record_failure("timeout", threshold=1, cooldown=60.0, name=PPLX)
+        out3 = self.submit(
+            cc.TEXT,
+            cc.choice("code", 0.55, top=top, usage=usage),
+            cc.choice("needs_tool", 0.95, top=top, usage=usage),
+        )
+        self.assertEqual(self.calls[:2], [JEV, GEMINI])
+        self.assertIn("| Tiebreaker skipped (circuit_open).", out3.message)
+        self.assertIn("Catalog suggestions from user config", out3.message)
+        self.assertEqual(self.assert_clean(out3), "decision")
 
 
 if __name__ == "__main__":

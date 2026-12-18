@@ -798,9 +798,12 @@ def _route(item, settings, policy, client, records, labels, examples, meta, aux=
     precise = requested(item.command, r"정밀\s*(재평가|검토)|gemini-decision-1|\b(second opinion|precision review)\b")
     cheap = requested(item.command, r"저비용\s*(태깅|분류)|bizrouter/wiz|\b(budget tagging|low.cost (tagging|classification))\b")
     can_use_pplx = policy.daily_cost_cap_usd is None or PPLX in policy.cost_prices
-    wants_pplx = requested(item.command, r"pplx-decider|perplexity/pplx-decider-v1\.3") and can_use_pplx
-    wants_low_cost = bool(cheap or (policy.low_cost_tagging and "classification or tagging" in item.signals))
-    specialty_low_cost = bool(policy.specialty_routing and "classification or tagging" in item.signals
+    wants_pplx = requested(item.command, r"(?:perplexity/)?pplx-decider(?:-v1\.3)?") and can_use_pplx
+    typed_selected = bool(item.selected and item.signals & {"binary judgment", "rubric score"})
+    wants_low_cost = bool(cheap or (policy.low_cost_tagging and not wants_pplx and not typed_selected
+                                    and "classification or tagging" in item.signals))
+    specialty_low_cost = bool(policy.specialty_routing and not wants_pplx and not typed_selected
+                              and "classification or tagging" in item.signals
                               and labels and item.short)
     low_cost = (wants_low_cost and bool(labels) and item.short) or specialty_low_cost
     source = "user config" if "catalog" in settings else "Agentic Vault built-ins"
@@ -1017,11 +1020,15 @@ def _route(item, settings, policy, client, records, labels, examples, meta, aux=
             deadline = getattr(client, "deadline", None)
             remaining = ((deadline - time.monotonic())
                          if (type(deadline) in (int, float) and math.isfinite(deadline)) else None)
-            if tail_guard:
+            guard = _cap_guard(client)
+            tie_tail_guard = bool(tail_guard or (guard is not None and guard.tail_guard_triggered()))
+            if tie_tail_guard:
+                meta["budget_stop"] = "tail_cost_guard"
                 meta.setdefault("_skipped", {})[third] = "cost_budget"
                 detail += " | Tiebreaker skipped (budget: tail_cost_guard)."
             elif cal.cost_budget is not None and (tb_reason := _tiebreaker_budget_stop(
-                    client, second_usage, policy, first_model=model, second_model=GEMINI, third_model=third)):
+                    client, second_usage, policy, first_model=model, second_model=GEMINI,
+                    third_model=third, first_cached=meta["cache_hit"])):
                 meta["budget_stop"] = tb_reason
                 meta.setdefault("_skipped", {})[third] = "cost_budget"
                 detail += " | Tiebreaker skipped (budget: " + tb_reason + ")."
@@ -1062,7 +1069,7 @@ def _route(item, settings, policy, client, records, labels, examples, meta, aux=
                 )
                 meta["tiebreaker"] = True
                 meta["tiebreaker_model"] = third
-                meta["agreed"] = tie["consensus"]
+                meta["tiebreaker_consensus"] = tie["consensus"]
                 meta["meta_verified"] = tie["meta_verified"]
                 tb_tag = (f"[2-of-3 consensus; prefer {tie['preferred']}]" if tie["consensus"]
                           else f"[3-way conflict; prefer {tie['preferred']}] [meta-unverified]")
@@ -1117,24 +1124,25 @@ def _review_budget_stop(usage, policy, *, first_model=JEV, next_model=GEMINI):
     return None
 
 
-def _tiebreaker_budget_stop(client, second_usage, policy, *, first_model, second_model, third_model):
+def _tiebreaker_budget_stop(client, second_usage, policy, *, first_model, second_model, third_model,
+                            first_cached=False):
     """Project cumulative spend of first + second + third decision calls against cost_budget."""
     budget = policy.calibration.cost_budget
     if budget == 0:
         return "zero_limit"
     by_model = getattr(client, "usage_by_model", None) or {}
     spent = 0.0
-    for model_name in (first_model, second_model):
-        tokens = by_model.get(model_name)
-        if tokens is None:
-            if model_name == second_model and second_usage:
-                tokens = second_usage
-            else:
-                continue
-        cost = estimate_cost(model_name, tokens, policy.cost_prices)
-        if cost is None:
+    if not first_cached:
+        first_tokens = by_model.get(first_model)
+        first_cost = estimate_cost(first_model, first_tokens, policy.cost_prices) if first_tokens else None
+        if first_cost is None or not any(first_tokens.values()):
             return "unknown_cost"
-        spent += cost
+        spent += first_cost
+    second_tokens = by_model.get(second_model) or second_usage
+    second_cost = estimate_cost(second_model, second_tokens, policy.cost_prices) if second_tokens else None
+    if second_cost is None or not any(second_tokens.values()):
+        return "unknown_cost"
+    spent += second_cost
     projected = estimate_cost(third_model, second_usage, policy.cost_prices)
     if projected is None or not second_usage or not any(second_usage.values()):
         return "unknown_cost"

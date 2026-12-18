@@ -246,12 +246,13 @@ TELEMETRY_WORDS = {
     "error_code": frozenset(providers.ERRORS) | {"circuit_open"},
     "fallback_error": frozenset(providers.ERRORS),
     "quality_dial": frozenset(calibration.QUALITY_DIALS),
-    "budget_stop": frozenset({"unknown_retry_cost", *REVIEW_SKIP_REASONS}),
+    "budget_stop": frozenset({"unknown_retry_cost", "tail_cost_guard", *REVIEW_SKIP_REASONS}),
     "threshold_source": frozenset({"per_model", "explicit"} | {"dial:" + name for name in calibration.QUALITY_DIALS}),
     "script": frozenset({"hangul", "latin", "mixed", "other"}),  # inputs.script_class
 }
 TELEMETRY_FLAGS = frozenset({"escalated", "agreed", "abstained", "cache_hit", "circuit_open", "failed",
-                             "fallback", "meta_verified", "cost_incomplete", "tiebreaker"})
+                             "fallback", "meta_verified", "cost_incomplete",
+                             "tiebreaker", "tiebreaker_consensus"})
 TELEMETRY_NUMBERS = frozenset({"ts", "latency_ms", "strength", "margin", "cost_usd", "threshold", "lint_flagged"})
 TOKEN_KEYS = frozenset({"input_tokens", "output_tokens", "prompt_tokens", "total_tokens"})
 TELEMETRY_KEYS = frozenset({"stages", "usage"}) | frozenset(TELEMETRY_WORDS) | TELEMETRY_FLAGS | TELEMETRY_NUMBERS
@@ -881,27 +882,33 @@ class _Offline(unittest.TestCase):
             tail = tail[tag.end():]
             if not tail:
                 return
-            if (re.fullmatch(r" \| Tiebreaker skipped \(budget: (?:%s|tail_cost_guard)\)\." % "|".join(REVIEW_SKIP_REASONS), tail)
-                    or tail in (" | Tiebreaker skipped (circuit_open).", " | Tiebreaker skipped (deadline).")
-                    or re.fullmatch(r" \| Tiebreaker failed: " + _failure((JEV, PPLX)), tail)
+            if (re.fullmatch(r" \| Tiebreaker failed: " + _failure((JEV, PPLX)), tail)
                     or (view.cap and tail == TIEBREAKER_CAPPED)):
                 return
-            tb = re.compile(r" \| (%s) tiebreaker: " % "|".join(map(re.escape, (JEV, PPLX)))).match(tail)
-            if tb:
-                third = render.match(tail, tb.end())
-                self.assertIsNotNone(third, _show(tail))
-                tb_at = third.end()
-                if view.detail:
-                    tb_note = self._note_pattern(view, tb.group(1), review=True).match(tail, tb_at)
-                    self.assertIsNotNone(tb_note, "report_detail is on: " + _show(tail[tb_at:]))
-                    tb_at = tb_note.end()
-                tb_tag = re.compile(
-                    r" (?:\[2-of-3 consensus; prefer (?:%s)\]|\[3-way conflict; prefer (?:%s)\] \[meta-unverified\])"
-                    % (_MODEL, _MODEL)).match(tail, tb_at)
-                self.assertIsNotNone(tb_tag, _show(tail))
-                tail = tail[tb_tag.end():]
+            tb_skip = re.match(
+                r" \| Tiebreaker skipped \((?:budget: (?:%s|tail_cost_guard)|circuit_open|deadline)\)\."
+                % "|".join(REVIEW_SKIP_REASONS), tail)
+            if tb_skip:
+                tail = tail[tb_skip.end():]
                 if not tail:
                     return
+            else:
+                tb = re.compile(r" \| (%s) tiebreaker: " % "|".join(map(re.escape, (JEV, PPLX)))).match(tail)
+                if tb:
+                    third = render.match(tail, tb.end())
+                    self.assertIsNotNone(third, _show(tail))
+                    tb_at = third.end()
+                    if view.detail:
+                        tb_note = self._note_pattern(view, tb.group(1), review=True).match(tail, tb_at)
+                        self.assertIsNotNone(tb_note, "report_detail is on: " + _show(tail[tb_at:]))
+                        tb_at = tb_note.end()
+                    tb_tag = re.compile(
+                        r" (?:\[2-of-3 consensus; prefer (?:%s)\]|\[3-way conflict; prefer (?:%s)\] \[meta-unverified\])"
+                        % (_MODEL, _MODEL)).match(tail, tb_at)
+                    self.assertIsNotNone(tb_tag, _show(tail))
+                    tail = tail[tb_tag.end():]
+                    if not tail:
+                        return
         if (re.fullmatch(r" \| Tool search failed: " + _failure((EMBED,)), tail)
                 or (view.cap and tail == SEARCH_CAPPED)):
             return

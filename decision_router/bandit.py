@@ -139,8 +139,11 @@ class Bandit:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS pending_feedback ("
                 "digest BLOB PRIMARY KEY, arm TEXT NOT NULL, cost_weight REAL NOT NULL,"
-                "issued INTEGER NOT NULL)"
+                "issued INTEGER NOT NULL, penalty REAL)"
             )
+            cols = {row[1] for row in db.execute("PRAGMA table_info(pending_feedback)").fetchall()}
+            if "penalty" not in cols:
+                db.execute("ALTER TABLE pending_feedback ADD COLUMN penalty REAL")
             if self._forgetting:
                 # Kept beside arm_feedback, which stays the undiscounted record.
                 db.execute(
@@ -198,12 +201,12 @@ class Bandit:
 
     def _apply(self, db, arm, reward):
         if self._forgetting:
-            marks = ",".join("?" for _ in self.config.arms)
+            marks = ",".join("?" for _ in ALL_ARMS)
             db.execute(
                 "INSERT OR IGNORE INTO arm_discounted(arm, reward, weight) "
                 "SELECT arm, CAST(reward AS REAL), CAST(pulls AS REAL) FROM arm_feedback "
                 f"WHERE arm IN ({marks}) AND typeof(pulls)='integer' AND reward>=0 AND reward<=pulls",
-                self.config.arms,
+                ALL_ARMS,
             )
             # One applied reward is one time step: every arm's evidence fades.
             db.execute("UPDATE arm_discounted SET reward=reward*?, weight=weight*?",
@@ -235,6 +238,7 @@ class Bandit:
         """Issue after a fresh first-arm success. This does not count a pull."""
         if arm not in self.config.arms or not _valid_prob(self.config.cost_weight):
             return None
+        penalty = _arm_cost_penalty(arm, self.config.arms, self.config.cost_weight)
         try:
             receipt = secrets.token_hex(16)
             digest = hashlib.sha256(receipt.encode("ascii")).digest()
@@ -243,8 +247,9 @@ class Bandit:
                 now = int(time.time())
                 db.execute("DELETE FROM pending_feedback WHERE issued <= ?", (now - RECEIPT_TTL,))
                 db.execute(
-                    "INSERT INTO pending_feedback(digest, arm, cost_weight, issued) VALUES (?, ?, ?, ?)",
-                    (digest, arm, self.config.cost_weight, now),
+                    "INSERT INTO pending_feedback(digest, arm, cost_weight, issued, penalty)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (digest, arm, self.config.cost_weight, now, penalty),
                 )
                 db.execute(
                     "DELETE FROM pending_feedback WHERE rowid IN "
@@ -265,17 +270,23 @@ class Bandit:
             with closing(self._open(timeout=3)) as db, db:
                 db.execute("BEGIN IMMEDIATE")
                 row = db.execute(
-                    "SELECT arm, cost_weight FROM pending_feedback WHERE digest=? AND issued>?",
+                    "SELECT arm, cost_weight, penalty FROM pending_feedback WHERE digest=? AND issued>?",
                     (digest, int(time.time()) - RECEIPT_TTL),
                 ).fetchone()
                 if row is None:
                     return False
-                arm, weight = row
-                if arm not in self.config.arms or not _valid_prob(weight):
+                arm, weight, penalty = row
+                if arm not in ALL_ARMS or not _valid_prob(weight):
                     return False
+                if penalty is not None:
+                    if not _valid_prob(penalty):
+                        return False
+                    effective_penalty = float(penalty)
+                else:
+                    # Legacy pre-v0.16 receipt rows lack a locked penalty column.
+                    effective_penalty = float(weight) if arm == GEMINI else 0.0
                 db.execute("DELETE FROM pending_feedback WHERE digest=?", (digest,))
-                penalty = _arm_cost_penalty(arm, self.config.arms, weight)
-                reward = max(0.0, min(1.0, 1.0 - penalty)) if correct else 0.0
+                reward = max(0.0, min(1.0, 1.0 - effective_penalty)) if correct else 0.0
                 self._apply(db, arm, reward)
         except _LEDGER_ERRORS:
             return False
