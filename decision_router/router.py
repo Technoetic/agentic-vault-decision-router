@@ -10,8 +10,9 @@ import time
 from . import bandit as bandit_module, cache, calibration, catalog, inputs as inputs_module, shadow as shadow_module
 from .calibration import CalibrationConfig, SettingError
 from .inputs import EXCERPT, contains_private, prepare, requested, script_class
-from .providers import (Client, EMBED, FALLBACK_ORDER, GEMINI, JEV, ProviderError,
-                        RERANK, STAGE_NAMES, STAGES, TRANSIENT_CODES, WIZ, estimate_cost)
+from .providers import (Client, DECISION_MODELS, EMBED, FALLBACK_ORDER, FALLBACK_ORDER_6,
+                        GEMINI, JEV, PPLX, ProviderError, RERANK, STAGE_NAMES, STAGES,
+                        TRANSIENT_CODES, WIZ, estimate_cost)
 
 
 TASKS = {
@@ -93,21 +94,31 @@ class Policy:
     catalog_digest: bool = False
     familiarity: dict | None = None
     ood_escalate: bool = False
+    # Opt-in v0.16.0 additions (perplexity/pplx-decider-v1.3), all off by default.
+    decision_model: str | None = None
+    specialty_routing: bool = False
+    conflict_tiebreaker: bool = False
 
 
 MAX_DAILY_CALLS = 100_000
 MAX_DAILY_COST_USD = 1_000_000.0
-PRICED_MODELS = frozenset({JEV, WIZ, GEMINI, EMBED, RERANK})
+BASE_PRICED_MODELS = frozenset({JEV, WIZ, GEMINI, EMBED, RERANK})
+PRICED_MODELS = frozenset({JEV, WIZ, GEMINI, PPLX, EMBED, RERANK})
+PRIMARY_DECISION_MODELS = (JEV, PPLX)
+LONG_STATE_CHARS = 800
+TIEBREAKER_MIN_REMAINING_SECONDS = 1.2
 _PACING_KEYS = ("enabled", "step_size", "max_threshold_drop", "tail_quantile", "tail_cost_guard")
 
 # Never name a label: labels are rejected exactly when private text is found in them.
 _LABELS_RANGE = (f"an empty object or 2 to 32 labels whose names are {catalog.NAME_RULE} and whose "
                  "descriptions are 1-200 characters, with no private or hidden text")
-_PRICES_RANGE = (f"an object of at most 8 of {JEV}, {WIZ}, {GEMINI}, {EMBED}, {RERANK}, each with only "
+_FALLBACK_RANGE = f"null or a list of 1 to 3 of {JEV}, {WIZ}, {GEMINI}, {PPLX}"
+_DECISION_MODEL_RANGE = f"null, {JEV} or {PPLX}"
+_PRICES_RANGE = (f"an object of at most 8 of {JEV}, {WIZ}, {GEMINI}, {PPLX}, {EMBED}, {RERANK}, each with only "
                  '"input" and "output" numbers from 0 to 1e100')
 _CALL_CAP_RANGE = f"null or an integer from 1 to {MAX_DAILY_CALLS}"
 _COST_CAP_RANGE = ("null or a number above 0 and at most 1000000, and only when cost_prices has all of "
-                   f"{JEV}, {WIZ}, {GEMINI}, {EMBED}, {RERANK}")
+                   f"{JEV}, {WIZ}, {GEMINI}, {EMBED}, {RERANK} (plus {PPLX} when enabled)")
 _BUCKET_CAPS_RANGE = (f"null or an object with keys from {', '.join(cache.BUCKETS)}, "
                       f"each null or an integer from 1 to {MAX_DAILY_CALLS}")
 _PACING_RANGE = ("null or an object with only enabled, step_size (0..5], max_threshold_drop [0..0.4], "
@@ -185,6 +196,27 @@ def _finite_req(value, low, high, *, inclusive_low=True, key):
     return num
 
 
+def _pplx_enabled(*, decision_model=None, specialty_routing=False, conflict_tiebreaker=False,
+                  fallback_models=None, bandit_cfg=None) -> bool:
+    return bool(
+        decision_model == PPLX
+        or specialty_routing
+        or conflict_tiebreaker
+        or (fallback_models and PPLX in fallback_models)
+        or (bandit_cfg is not None and PPLX in bandit_cfg.arms)
+    )
+
+
+def _policy_uses_pplx(policy: Policy) -> bool:
+    return _pplx_enabled(
+        decision_model=policy.decision_model,
+        specialty_routing=policy.specialty_routing,
+        conflict_tiebreaker=policy.conflict_tiebreaker,
+        fallback_models=policy.fallback_models,
+        bandit_cfg=policy.bandit,
+    )
+
+
 def _policy(settings) -> Policy:
     def _opt_bool(key, default=False):
         val = settings.get(key, default)
@@ -213,12 +245,19 @@ def _policy(settings) -> Policy:
     if allowed_fails is not None and (type(allowed_fails) is not int or not 0 <= allowed_fails <= 20):
         raise SettingError("circuit_allowed_fails", "null or an integer from 0 to 20")
 
+    decision_model = settings.get("decision_model")
+    if decision_model is not None and (not isinstance(decision_model, str)
+                                       or decision_model not in PRIMARY_DECISION_MODELS):
+        raise SettingError("decision_model", _DECISION_MODEL_RANGE)
+    specialty_routing = _opt_bool("specialty_routing", False)
+    conflict_tiebreaker = _opt_bool("conflict_tiebreaker", False)
+
     fallback_raw = settings.get("fallback_models")
     fallback_models = None
     if fallback_raw is not None:
         if (not isinstance(fallback_raw, list) or not 1 <= len(fallback_raw) <= 3
-                or any(model not in (JEV, WIZ, GEMINI) for model in fallback_raw)):
-            raise SettingError("fallback_models", f"null or a list of 1 to 3 of {JEV}, {WIZ}, {GEMINI}")
+                or any(model not in DECISION_MODELS for model in fallback_raw)):
+            raise SettingError("fallback_models", _FALLBACK_RANGE)
         fallback_models = tuple(dict.fromkeys(fallback_raw))
 
     prices_raw = settings.get("cost_prices", {})
@@ -226,7 +265,7 @@ def _policy(settings) -> Policy:
         raise SettingError("cost_prices", _PRICES_RANGE)
     cost_prices = {}
     for model_name, entry in prices_raw.items():
-        if (model_name not in (JEV, WIZ, GEMINI, EMBED, RERANK) or not isinstance(entry, dict)
+        if (model_name not in PRICED_MODELS or not isinstance(entry, dict)
                 or set(entry) != {"input", "output"}
                 or any(type(v) not in (int, float) or not 0 <= v <= 1e100 for v in entry.values())):
             raise SettingError("cost_prices", _PRICES_RANGE)
@@ -266,6 +305,16 @@ def _policy(settings) -> Policy:
             raise SettingError("familiarity", _FAMILIARITY_RANGE)
         familiarity = {"k": k_val, "familiar_max": float(familiar_max), "related_max": float(related_max)}
 
+    bandit_cfg = bandit_module.load_config(settings)
+    pplx_on = _pplx_enabled(
+        decision_model=decision_model,
+        specialty_routing=specialty_routing,
+        conflict_tiebreaker=conflict_tiebreaker,
+        fallback_models=fallback_models,
+        bandit_cfg=bandit_cfg,
+    )
+    required_prices = PRICED_MODELS if pplx_on else BASE_PRICED_MODELS
+
     call_cap = settings.get("daily_call_cap")
     if call_cap is not None and (type(call_cap) is not int or not 1 <= call_cap <= MAX_DAILY_CALLS):
         raise SettingError("daily_call_cap", _CALL_CAP_RANGE)
@@ -276,7 +325,7 @@ def _policy(settings) -> Policy:
             finite = type(cost_cap) in (int, float) and math.isfinite(cost_cap)
         except OverflowError:
             finite = False
-        if not finite or not 0 < cost_cap <= MAX_DAILY_COST_USD or set(cost_prices) != PRICED_MODELS:
+        if not finite or not 0 < cost_cap <= MAX_DAILY_COST_USD or not (required_prices <= set(cost_prices)):
             raise SettingError("daily_cost_cap_usd", _COST_CAP_RANGE)
         cost_cap = float(cost_cap)
 
@@ -338,7 +387,7 @@ def _policy(settings) -> Policy:
         fallback_models=fallback_models,
         circuit_allowed_fails=allowed_fails,
         cost_prices=cost_prices,
-        bandit=bandit_module.load_config(settings),
+        bandit=bandit_cfg,
         telemetry=_opt_bool("telemetry", False),
         first_attempt_seconds=_finite_opt(settings.get("first_attempt_seconds"), 0.5, 5.5,
                                           key="first_attempt_seconds"),
@@ -360,6 +409,9 @@ def _policy(settings) -> Policy:
         catalog_digest=_opt_bool("catalog_digest", False),
         familiarity=familiarity,
         ood_escalate=_opt_bool("ood_escalate", False),
+        decision_model=decision_model,
+        specialty_routing=specialty_routing,
+        conflict_tiebreaker=conflict_tiebreaker,
     )
 
 
@@ -430,7 +482,7 @@ def _strength_note(answer, model, cal, rule=None, reason=""):
 def _no_review_reason(model, fell_back):
     if fell_back:
         return "no review: recovered answer"
-    if model != JEV:
+    if model not in PRIMARY_DECISION_MODELS:
         return "no review on this route"
     return "no review: max_escalations=0"
 
@@ -660,8 +712,9 @@ def _decide_with_fallback(client, model, state, questions, policy, meta):
     total failure raises the last transient error seen.
     """
     order = [model]
+    default_fallbacks = FALLBACK_ORDER_6 if _policy_uses_pplx(policy) else FALLBACK_ORDER
     fallbacks = (policy.fallback_models if policy.fallback_models is not None
-                 else FALLBACK_ORDER.get(model, ()))
+                 else default_fallbacks.get(model, ()))
     for candidate in fallbacks:
         if candidate not in order:
             order.append(candidate)
@@ -744,8 +797,15 @@ def _label_state(item):
 def _route(item, settings, policy, client, records, labels, examples, meta, aux=None):
     precise = requested(item.command, r"정밀\s*(재평가|검토)|gemini-decision-1|\b(second opinion|precision review)\b")
     cheap = requested(item.command, r"저비용\s*(태깅|분류)|bizrouter/wiz|\b(budget tagging|low.cost (tagging|classification))\b")
-    wants_low_cost = bool(cheap or (policy.low_cost_tagging and "classification or tagging" in item.signals))
-    low_cost = wants_low_cost and bool(labels) and item.short
+    can_use_pplx = policy.daily_cost_cap_usd is None or PPLX in policy.cost_prices
+    wants_pplx = requested(item.command, r"(?:perplexity/)?pplx-decider(?:-v1\.3)?") and can_use_pplx
+    typed_selected = bool(item.selected and item.signals & {"binary judgment", "rubric score"})
+    wants_low_cost = bool(cheap or (policy.low_cost_tagging and not wants_pplx and not typed_selected
+                                    and "classification or tagging" in item.signals))
+    specialty_low_cost = bool(policy.specialty_routing and not wants_pplx and not typed_selected
+                              and "classification or tagging" in item.signals
+                              and labels and item.short)
+    low_cost = (wants_low_cost and bool(labels) and item.short) or specialty_low_cost
     source = "user config" if "catalog" in settings else "Agentic Vault built-ins"
     aux = {**(aux or {}), "lexical_query": _lexical_query(item)}
     if policy.exact_name_fast_path and records:
@@ -757,7 +817,7 @@ def _route(item, settings, policy, client, records, labels, examples, meta, aux=
     expressly_find_tool = requested(
         item.command,
         r"(도구|스킬|mcp).{0,20}(찾아|추천해|골라)|\b(find|choose|recommend)\b.{0,20}\b(tools?|skills?)\b")
-    if not (precise or low_cost) and records and (not producing_content or expressly_find_tool):
+    if not (precise or low_cost or wants_pplx) and records and (not producing_content or expressly_find_tool):
         # Resolve qualified catalog names locally, even when the finite descriptors
         # lose the subject. Never append the raw command to an outbound query.
         mentioned = [name for name in records
@@ -776,18 +836,30 @@ def _route(item, settings, policy, client, records, labels, examples, meta, aux=
         if "find tools or information" in item.signals:
             meta["route"] = "tool_search"
             return _tools(client, item.state, records, source, policy, examples=examples, meta=meta, aux=aux)
-    model = GEMINI if precise else WIZ if low_cost else JEV
+    qid, question = _question(item, labels, low_cost)
+    if precise:
+        model = GEMINI
+    elif low_cost:
+        model = WIZ
+    elif wants_pplx:
+        model = PPLX
+    elif policy.specialty_routing:
+        if qid == "claim" or (item.selected and len(item.state) >= LONG_STATE_CHARS):
+            model = PPLX
+        else:
+            model = policy.decision_model or JEV
+    else:
+        model = policy.decision_model or JEV
     meta["route"] = "decision"
     meta["quality_dial"] = policy.calibration.quality_dial
     # MetaLLM bandit (opt-in): the bandit picks the first decision model unless
-    # the request forces precision review or low-cost tagging.
+    # the request forces precision review, low-cost tagging or explicit PPLX.
     selector = None
-    if policy.bandit is not None and not precise and not low_cost:
+    if policy.bandit is not None and not precise and not low_cost and not wants_pplx:
         selector = bandit_module.Bandit(policy.bandit)
         model = selector.select()
         meta["bandit_arm"] = model
     meta["requested_model"] = model
-    qid, question = _question(item, labels, low_cost)
     questions = {qid: question}
     state = item.state
     if qid == "label" and not item.selected:
@@ -819,9 +891,9 @@ def _route(item, settings, policy, client, records, labels, examples, meta, aux=
     if m_val is not None:
         meta["margin"] = round(m_val, 4)
 
-    # There are two decision rungs. A recovery completes this ladder and
-    # cannot be used to retry or corroborate a model from the same chain.
-    reviewable = model == JEV and not fell_back and cal.max_escalations > 0
+    # Primary decision rungs (Jev or PPLX) may escalate once to Gemini. A
+    # recovery completes this ladder and cannot corroborate the same chain.
+    reviewable = model in PRIMARY_DECISION_MODELS and not fell_back and cal.max_escalations > 0
     eff_threshold = None
     eff_source = None
     tail_guard = False
@@ -910,7 +982,7 @@ def _route(item, settings, policy, client, records, labels, examples, meta, aux=
         return Outcome(detail + " | Review skipped (budget: tail_cost_guard).")
     if wants_review and cal.cost_budget is not None:
         usage = None if meta["cache_hit"] else getattr(client, "last_usage", None)
-        reason = _review_budget_stop(usage, policy)
+        reason = _review_budget_stop(usage, policy, first_model=model)
         if reason:
             meta["budget_stop"] = reason
             meta.setdefault("_skipped", {})[GEMINI] = "cost_budget"
@@ -933,21 +1005,95 @@ def _route(item, settings, policy, client, records, labels, examples, meta, aux=
                                guard.notice(policy.require_model_attempt))
             meta["error_code"] = error.code
             return Outcome(detail + " | Review failed: " + _failure(GEMINI, error), True)
+        second_usage = getattr(client, "last_usage", None)
         arb = calibration.arbitrate_cascade(first, second, first_model=model, second_model=GEMINI, cal=cal)
         meta["agreed"] = arb["agreed"]
         meta["meta_verified"] = arb["meta_verified"]
-        if can_cache:
-            cache.cache_record_feedback(model, state, questions,
-                                        matched=arb["agreed"], cal_tag=cal_tag, delta=policy.decision_cache_delta)
         tag = "[agreed]" if arb["agreed"] else f"[conflict; prefer {arb['preferred']}]"
         if not arb["meta_verified"]:
             tag += " [meta-unverified]"
         note = _strength_note(second, GEMINI, cal, None, "no further review") if policy.report_detail else ""
         detail += f" | {GEMINI} review: {_render(second)}{note} {tag}"
-        if not arb["meta_verified"]:
-            return Outcome(detail)
-        if arb["preferred"] == GEMINI:
-            decision = second
+        tie = None
+        if not arb["agreed"] and policy.conflict_tiebreaker and model in PRIMARY_DECISION_MODELS:
+            third = PPLX if model == JEV else JEV
+            deadline = getattr(client, "deadline", None)
+            remaining = ((deadline - time.monotonic())
+                         if (type(deadline) in (int, float) and math.isfinite(deadline)) else None)
+            guard = _cap_guard(client)
+            tie_tail_guard = bool(tail_guard or (guard is not None and guard.tail_guard_triggered()))
+            if tie_tail_guard:
+                meta["budget_stop"] = "tail_cost_guard"
+                meta.setdefault("_skipped", {})[third] = "cost_budget"
+                detail += " | Tiebreaker skipped (budget: tail_cost_guard)."
+            elif cal.cost_budget is not None and (tb_reason := _tiebreaker_budget_stop(
+                    client, second_usage, policy, first_model=model, second_model=GEMINI,
+                    third_model=third, first_cached=meta["cache_hit"])):
+                meta["budget_stop"] = tb_reason
+                meta.setdefault("_skipped", {})[third] = "cost_budget"
+                detail += " | Tiebreaker skipped (budget: " + tb_reason + ")."
+            elif policy.circuit_failure_threshold > 0 and cache.circuit_is_open(name=third):
+                meta.setdefault("_skipped", {})[third] = "circuit_open"
+                detail += " | Tiebreaker skipped (circuit_open)."
+            elif remaining is not None and remaining < TIEBREAKER_MIN_REMAINING_SECONDS:
+                meta.setdefault("_skipped", {})[third] = "deadline"
+                detail += " | Tiebreaker skipped (deadline)."
+            else:
+                try:
+                    third_ans = client.decide(third, state, questions)[qid]
+                except ProviderError as error:
+                    guard = _cap_guard(client)
+                    if error.code == "local_cap" and guard is not None:
+                        if can_cache:
+                            cache.cache_record_feedback(model, state, questions,
+                                                        matched=False, cal_tag=cal_tag,
+                                                        delta=policy.decision_cache_delta)
+                        return Outcome(detail + " | Tiebreaker skipped (local daily cap).", False,
+                                       guard.notice(policy.require_model_attempt))
+                    if policy.circuit_failure_threshold > 0:
+                        cache.circuit_record_failure(
+                            error.code, threshold=policy.circuit_failure_threshold,
+                            cooldown=policy.circuit_cooldown_seconds, name=third,
+                            allowed_fails=policy.circuit_allowed_fails)
+                    meta["error_code"] = error.code
+                    if can_cache:
+                        cache.cache_record_feedback(model, state, questions,
+                                                    matched=False, cal_tag=cal_tag,
+                                                    delta=policy.decision_cache_delta)
+                    return Outcome(detail + " | Tiebreaker failed: " + _failure(third, error), True)
+                if policy.circuit_failure_threshold > 0:
+                    cache.circuit_record_success(name=third)
+                tie = calibration.arbitrate_tiebreaker(
+                    first, second, third_ans,
+                    first_model=model, second_model=GEMINI, third_model=third, cal=cal,
+                )
+                meta["tiebreaker"] = True
+                meta["tiebreaker_model"] = third
+                meta["tiebreaker_consensus"] = tie["consensus"]
+                meta["meta_verified"] = tie["meta_verified"]
+                tb_tag = (f"[2-of-3 consensus; prefer {tie['preferred']}]" if tie["consensus"]
+                          else f"[3-way conflict; prefer {tie['preferred']}] [meta-unverified]")
+                tb_note = (_strength_note(third_ans, third, cal, None, "no further review")
+                           if policy.report_detail else "")
+                detail += f" | {third} tiebreaker: {_render(third_ans)}{tb_note} {tb_tag}"
+                if can_cache:
+                    cache.cache_record_feedback(
+                        model, state, questions,
+                        matched=bool(tie["consensus"] and tie["preferred"] == model),
+                        cal_tag=cal_tag, delta=policy.decision_cache_delta,
+                    )
+                if not tie["meta_verified"]:
+                    return Outcome(detail)
+                decision = {model: first, GEMINI: second, third: third_ans}[tie["preferred"]]
+        if tie is None:
+            if can_cache:
+                cache.cache_record_feedback(model, state, questions,
+                                            matched=arb["agreed"], cal_tag=cal_tag,
+                                            delta=policy.decision_cache_delta)
+            if not arb["meta_verified"]:
+                return Outcome(detail)
+            if arb["preferred"] == GEMINI:
+                decision = second
 
     if qid == "task" and decision.get("choice") == "needs_tool" and records:
         meta["route"] = "decision_to_tool"
@@ -964,14 +1110,41 @@ def _route(item, settings, policy, client, records, labels, examples, meta, aux=
     return Outcome(detail)
 
 
-def _review_budget_stop(usage, policy):
+def _review_budget_stop(usage, policy, *, first_model=JEV, next_model=GEMINI):
     """Project the same question's token counts at the next model's own rates."""
     budget = policy.calibration.cost_budget
     if budget == 0:
         return "zero_limit"
-    spent = estimate_cost(JEV, usage, policy.cost_prices)
-    projected = estimate_cost(GEMINI, usage, policy.cost_prices)
+    spent = estimate_cost(first_model, usage, policy.cost_prices)
+    projected = estimate_cost(next_model, usage, policy.cost_prices)
     if spent is None or projected is None or not any(usage.values()):
+        return "unknown_cost"
+    if spent + projected > math.nextafter(budget, math.inf):
+        return "projected_over_limit"
+    return None
+
+
+def _tiebreaker_budget_stop(client, second_usage, policy, *, first_model, second_model, third_model,
+                            first_cached=False):
+    """Project cumulative spend of first + second + third decision calls against cost_budget."""
+    budget = policy.calibration.cost_budget
+    if budget == 0:
+        return "zero_limit"
+    by_model = getattr(client, "usage_by_model", None) or {}
+    spent = 0.0
+    if not first_cached:
+        first_tokens = by_model.get(first_model)
+        first_cost = estimate_cost(first_model, first_tokens, policy.cost_prices) if first_tokens else None
+        if first_cost is None or not any(first_tokens.values()):
+            return "unknown_cost"
+        spent += first_cost
+    second_tokens = by_model.get(second_model) or second_usage
+    second_cost = estimate_cost(second_model, second_tokens, policy.cost_prices) if second_tokens else None
+    if second_cost is None or not any(second_tokens.values()):
+        return "unknown_cost"
+    spent += second_cost
+    projected = estimate_cost(third_model, second_usage, policy.cost_prices)
+    if projected is None or not second_usage or not any(second_usage.values()):
         return "unknown_cost"
     if spent + projected > math.nextafter(budget, math.inf):
         return "projected_over_limit"

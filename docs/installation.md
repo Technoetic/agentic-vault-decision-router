@@ -2,7 +2,7 @@
 
 Claude Code·Codex CLI·Antigravity CLI(`agy`) 호스트에 단독으로 또는 Agentic Vault와 함께 설치합니다. 호스트가 실행되는 환경에서 `python --version`이 3.10 이상이어야 합니다. 패키지를 설치할 때 별도로 받을 Python 라이브러리는 없습니다. macOS·Linux에서 `python3`만 제공하는 경우 `python3 -m venv .venv`로 가상 환경을 만들고 `source .venv/bin/activate`를 실행한 터미널에서 호스트를 시작할 수 있습니다.
 
-**v0.2.0부터 라우터에 필요한 키는 `BIZROUTER_API_KEY` 하나입니다.** 호스트 CLI를 시작할 환경에 이 변수를 설정하면 Jev를 포함한 다섯 모델을 모두 BizRouter를 통해 호출합니다. Claude Code·Codex·Antigravity가 원래 작업을 수행하는 데 필요한 로그인이나 모델 인증은 각 호스트에서 별도로 설정하세요.
+**v0.2.0부터 라우터에 필요한 키는 `BIZROUTER_API_KEY` 하나입니다.** 호스트 CLI를 시작할 환경에 이 변수를 설정하면 Jev·Gemini·Wiz·Perplexity Decider v1.3·OpenToolSearch를 포함한 여섯 모델을 모두 BizRouter를 통해 호출합니다. Claude Code·Codex·Antigravity가 원래 작업을 수행하는 데 필요한 로그인이나 모델 인증은 각 호스트에서 별도로 설정하세요.
 
 호스트를 시작할 터미널에서 다음 명령을 실행하면 키 값을 출력하지 않고 설정 여부를 확인할 수 있습니다. `configured`가 나오면 그 터미널에서 새 호스트 세션을 시작하세요.
 
@@ -25,6 +25,8 @@ v0.10.0은 새 설정 없이 기본 동작을 두 군데 바꿉니다. 보이지
 v0.11.0으로 올릴 때 설정을 그대로 두면 결과 문장이 바뀌는 곳은 두 군데입니다. 설정이 잘못되면 알림이 `Invalid local settings (<키>: <허용 범위>); using default routing.`처럼 거부한 키와 허용 범위를 밝히고, `rerank_min_score`로 후보가 모두 빠지면 기권 문구에 최고 점수, 기준, 비교한 후보 수가 들어갑니다. `report_detail`, `report_egress`, `daily_call_cap`, `daily_cost_cap_usd`는 켜야 동작합니다. `telemetry`를 켰다면 기록 줄에 `schema`와 `stages`가 더해집니다. `certify`와 `gate`의 출력에는 키가 더해지고, `gate.py`가 바뀌어 `SPEC_LOCK.sha256`을 다시 기록했습니다. 이 판부터 MIT 라이선스로 배포합니다. [v0.11.0 릴리스 노트](releases/v0.11.0.md)
 
 v0.12.0은 설정을 그대로 두면 라우팅과 결과 문장이 바뀌지 않습니다. `fit_profile` 명령, `shadow_policy`, `evaluate --ope`·`--monitor`는 켜거나 실행할 때만 동작합니다. `telemetry`를 켰다면 `--telemetry` 출력에 보고 전용 `confidence_sequences`가 더해집니다. [v0.12.0 릴리스 노트](releases/v0.12.0.md)
+
+v0.16.0은 여섯 번째 모델 `perplexity/pplx-decider-v1.3`을 추가하지만, 기본 설정을 그대로 두면 기존 5-모델 라우팅·폴백·하루 비용 상한(`daily_cost_cap_usd`)이 그대로 유지됩니다. `decision_model`, `specialty_routing`, `conflict_tiebreaker`, 3-암 `bandit.arms`를 켜거나 프롬프트에 `pplx-decider`를 명시할 때만 호출합니다. [v0.16.0 릴리스 노트](releases/v0.16.0.md)
 
 ## Claude Code
 

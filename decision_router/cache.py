@@ -8,7 +8,7 @@ import sqlite3
 import time
 
 from .host import state_db_path
-from .providers import (EMBED, ERRORS, GEMINI, JEV, RERANK, STAGES, TRANSIENT_CODES, WIZ,
+from .providers import (EMBED, ERRORS, GEMINI, JEV, PPLX, RERANK, STAGES, TRANSIENT_CODES, WIZ,
                         ProviderError, _answer as validate_answer, estimate_cost)
 
 
@@ -23,9 +23,10 @@ TELEMETRY_ALLOWLIST = frozenset({
     "cost_usd", "bandit_arm", "fallback", "meta_verified", "quality_dial",
     "budget_stop", "cost_incomplete", "fallback_error", "requested_model",
     "threshold", "threshold_source", "script", "lint_flagged", "stages",
+    "tiebreaker", "tiebreaker_model", "tiebreaker_consensus",
 })
-STAGE_KEYS = ("embed", "rerank", "jev", "gemini", "wiz")
-SKIP_REASONS = frozenset({"cache_hit", "circuit_open", "cost_budget"})
+STAGE_KEYS = ("embed", "rerank", "jev", "gemini", "wiz", "pplx")
+SKIP_REASONS = frozenset({"cache_hit", "circuit_open", "cost_budget", "deadline"})
 _STAGE_FAMILIES = ("ok", "failed", "skipped", "unavailable", "not_attempted")
 
 
@@ -430,6 +431,7 @@ BUCKETS = ("cheap", "escalation", "retrieval")
 MODEL_BUCKETS = {
     JEV: "cheap",
     WIZ: "cheap",
+    PPLX: "cheap",
     GEMINI: "escalation",
     EMBED: "retrieval",
     RERANK: "retrieval",
@@ -674,6 +676,38 @@ class DailyCap:
             "tail_cost_q": round(tail_q, 9) if tail_q is not None else None,
             "remaining_usd": round(remaining_usd, 9) if remaining_usd is not None else None,
         }
+
+    def tail_guard_triggered(self) -> bool:
+        """Read-only tail-cost guard check without mutating daily pacing state."""
+        if (self.pacing is None or self.cost_cap is None
+                or not bool(self.pacing.get("tail_cost_guard", True))):
+            return False
+        day = _utc_day(self.clock())
+        tail_quantile = float(self.pacing.get("tail_quantile", 0.9))
+        try:
+            path = state_db_path(DAILY_USAGE_DB)
+            if not path.is_file():
+                return False
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.15)) as db:
+                tables = {row[0] for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if "daily_usage" not in tables or "daily_cost_samples" not in tables:
+                    return False
+                row = db.execute("SELECT cost_usd FROM daily_usage WHERE day=?", (day,)).fetchone()
+                cost_usd = float(row[0]) if row else 0.0
+                if not math.isfinite(cost_usd) or cost_usd < 0.0:
+                    return False
+                esc_costs = [float(r[0]) for r in db.execute(
+                    "SELECT cost_usd FROM daily_cost_samples WHERE day=? AND bucket='escalation'",
+                    (day,),
+                ).fetchall() if type(r[0]) in (int, float) and math.isfinite(r[0]) and r[0] >= 0.0]
+        except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError):
+            return False
+        if len(esc_costs) < 3:
+            return False
+        q_pct = max(50, min(99, round(tail_quantile * 100)))
+        tail_q = _nearest_rank(sorted(esc_costs), q_pct)
+        return max(0.0, self.cost_cap - cost_usd) < tail_q
 
     def notice(self, require_model_attempt: bool) -> str:
         """Fixed wording with counts only: what the cap stopped and what this submission already sent."""

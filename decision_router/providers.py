@@ -1,4 +1,4 @@
-"""Fixed-origin HTTPS clients for the decision router's five model routes."""
+"""Fixed-origin HTTPS clients for the decision router's six model routes."""
 
 from __future__ import annotations
 
@@ -19,8 +19,10 @@ import time
 JEV = "typesafe/jev-latest"
 WIZ = "bizrouter/wiz"
 GEMINI = "google/gemini-decision-1"
+PPLX = "perplexity/pplx-decider-v1.3"
 EMBED = "bizrouter/opentoolsearch-embed-0.6b"
 RERANK = "bizrouter/opentoolsearch-rerank-0.6b"
+DECISION_MODELS = (JEV, WIZ, GEMINI, PPLX)
 MAX_REQUEST = 256 * 1024
 MAX_RESPONSE = 4 * 1024 * 1024
 DIMENSIONS = 1024
@@ -36,10 +38,19 @@ FALLBACK_ORDER = {
     JEV: (GEMINI,),
     GEMINI: (JEV,),
     WIZ: (JEV,),
+    PPLX: (JEV, GEMINI),
+}
+# 3-tier decision fallback used automatically when any PPLX opt-in route is enabled
+# and `fallback_models` is not explicitly configured.
+FALLBACK_ORDER_6 = {
+    JEV: (GEMINI, PPLX),
+    GEMINI: (JEV, PPLX),
+    WIZ: (JEV, PPLX),
+    PPLX: (JEV, GEMINI),
 }
 STAGES = {"before_send", "send_unknown", "after_send"}
 # Opt-in telemetry names one stage per model route.
-STAGE_NAMES = {EMBED: "embed", RERANK: "rerank", JEV: "jev", GEMINI: "gemini", WIZ: "wiz"}
+STAGE_NAMES = {EMBED: "embed", RERANK: "rerank", JEV: "jev", GEMINI: "gemini", WIZ: "wiz", PPLX: "pplx"}
 
 
 class ProviderError(Exception):
@@ -528,7 +539,7 @@ class Client:
 
     def decide(self, model: str, state: str, questions: dict) -> dict:
         self.last_model = None
-        if model not in (JEV, WIZ, GEMINI):
+        if model not in DECISION_MODELS:
             raise ProviderError("unsupported_model")
         with self._timed(model):
             if not _text(state):

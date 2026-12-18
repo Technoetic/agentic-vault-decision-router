@@ -18,7 +18,7 @@ import time
 
 from . import cache, catalog, certify, host, monitor, providers, router
 from .calibration import SettingError
-from .providers import EMBED, GEMINI, JEV, RERANK, WIZ
+from .providers import DECISION_MODELS, EMBED, GEMINI, JEV, PPLX, RERANK, WIZ
 
 
 SCHEMA = "avdr.doctor/1"
@@ -271,7 +271,10 @@ def run_doctor(*, certificate_path: Path | None = None, model: str | None = None
     facts = {
         "api_key_present": api_key_present,
         "config_valid": config_valid,
-        "models": [JEV, WIZ, GEMINI, EMBED, RERANK],
+        "models": [JEV, WIZ, GEMINI, PPLX, EMBED, RERANK],
+        "decision_model": policy.decision_model,
+        "specialty_routing": policy.specialty_routing,
+        "conflict_tiebreaker": policy.conflict_tiebreaker,
         "quality_dial": policy.calibration.quality_dial,
         "threshold": policy.calibration.threshold,
         "fusion": policy.fusion,
@@ -311,7 +314,7 @@ def main(argv=None) -> int:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--certificate", metavar="CERT.json",
                         help="Optional certificate file to verify against current spec and protocol.")
-    parser.add_argument("--model", choices=(JEV, WIZ, GEMINI),
+    parser.add_argument("--model", choices=DECISION_MODELS,
                         help="Optional model name for protocol digest comparison.")
     args = parser.parse_args(argv)
     cert_path = Path(args.certificate) if args.certificate else None

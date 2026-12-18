@@ -20,7 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from . import calibration, catalog, router, spec
-from .providers import GEMINI, JEV, WIZ
+from .providers import DECISION_MODELS, GEMINI, JEV, PPLX, WIZ
 
 MAX_INPUT_BYTES = 4 * 1024 * 1024
 CERTIFICATE_KEYS = ("spec_version", "spec_sha256", "alpha", "delta", "grid", "threshold",
@@ -428,7 +428,7 @@ def main(argv=None) -> int:
     parser.add_argument("--max-escalation", type=float, metavar="RATE",
                         help="Opt-in 2D Learn-then-Test bound: also certify that escalation rate P(score < threshold) "
                              "is at most RATE, splitting delta equally between error and escalation walks.")
-    parser.add_argument("--model", choices=(JEV, WIZ, GEMINI),
+    parser.add_argument("--model", choices=DECISION_MODELS,
                         help="Write the result as a per-model threshold for this model and name it in the "
                              "certificate's protocol block. With --check: the model to compare that block with.")
     parser.add_argument("--planned-runs", type=int, metavar="M",
