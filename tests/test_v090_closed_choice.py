@@ -48,7 +48,7 @@ from unittest.mock import patch
 
 from decision_router import bandit, cache, calibration, host, inputs, providers, router
 from decision_router import catalog as catalog_module
-from decision_router.providers import EMBED, GEMINI, JEV, RERANK, WIZ
+from decision_router.providers import EMBED, GEMINI, JEV, PPLX, RERANK, WIZ
 
 
 CANARY = "QX7-CANARY"
@@ -108,7 +108,7 @@ TOOL_STAGES = (SEARCH, RERANK, EMBED)
 FOUND_BY = frozenset({"dense", "dense+bm25", "named", "catalog"})
 LINT_KINDS = frozenset({"directive", "override", "superlative"})
 
-_MODEL = "|".join(map(re.escape, (JEV, WIZ, GEMINI)))
+_MODEL = "|".join(map(re.escape, (JEV, WIZ, GEMINI, PPLX)))
 _CODE = "|".join(sorted(providers.ERRORS))
 _STAGE = "|".join(sorted(providers.STAGES))
 
@@ -117,15 +117,16 @@ def _failure(models):
     return r"(?:%s) \((?:%s), (?:%s)\)" % ("|".join(map(re.escape, models)), _CODE, _STAGE)
 
 
-ROUTE_FAILURE = _failure((JEV, WIZ, GEMINI, EMBED, RERANK, "provider"))
+ROUTE_FAILURE = _failure((JEV, WIZ, GEMINI, PPLX, EMBED, RERANK, "provider"))
 _RECOVERY = (r"Decision Router failed: %s(?:, %s)*\. Recovered with (?:%s)\."
-             % (_failure((JEV, WIZ, GEMINI)), _failure((JEV, WIZ, GEMINI)), _MODEL))
+             % (_failure((JEV, WIZ, GEMINI, PPLX)), _failure((JEV, WIZ, GEMINI, PPLX)), _MODEL))
 NOTICE = re.compile(r"\A%s\Z" % _RECOVERY)
 
 # v0.11.0 host-facing texts (router.py, cache.py and host.py at v0.11.0). Each pattern names the
 # router function it mirrors; a deliberate template change must update it as well.
 EGRESS_HEAD = " | Sent this submission: "                    # router._egress_line
 REVIEW_CAPPED = " | Review skipped (local daily cap)."       # router._route, review stage
+TIEBREAKER_CAPPED = " | Tiebreaker skipped (local daily cap)."  # router._route, tiebreaker stage
 SEARCH_CAPPED = " | Tool search skipped (local daily cap)."  # router._route, decision then tool search
 RERANK_CAPPED = " | Rerank skipped (local daily cap)."       # router._tools, rerank stage
 CAP_NOTHING = "; nothing was sent or billed for this submission."  # cache.DailyCap.notice
@@ -166,7 +167,8 @@ def _profile_digest(bins):
 # (router._settings_warning over calibration.SettingError). Explicit alternatives; module
 # constants where the router keeps the text in one. Never a value or a user-chosen name.
 _BOOL_KEYS = ("allow_selected_text", "sanitize_selected_text", "low_cost_tagging", "hybrid_search",
-              "require_model_attempt", "telemetry", "tool_provenance", "report_detail", "report_egress")
+              "require_model_attempt", "telemetry", "tool_provenance", "report_detail", "report_egress",
+              "specialty_routing", "conflict_tiebreaker")
 SETTING_RANGES = (
     # router._labels
     ("labels", router._LABELS_RANGE),
@@ -180,7 +182,8 @@ SETTING_RANGES = (
     ("rerank_min_score", "null or a number from -1000000 to 1000000"),
     ("rerank_min_gap_ratio", "null or a number above 0 and at most 1"),
     ("circuit_allowed_fails", "null or an integer from 0 to 20"),
-    ("fallback_models", "null or a list of 1 to 3 of %s, %s, %s" % (JEV, WIZ, GEMINI)),
+    ("fallback_models", router._FALLBACK_RANGE),
+    ("decision_model", router._DECISION_MODEL_RANGE),
     ("cost_prices", router._PRICES_RANGE),
     ("fusion", '"rrf", "convex" or "peak"'),
     ("rrf_k", "an integer from 1 to 1000"),
@@ -207,6 +210,7 @@ SETTING_RANGES = (
     ("bandit.prior_alpha", "a number above 0 and at most 1e100"),
     ("bandit.prior_beta", "a number above 0 and at most 1e100"),
     ("bandit.discount", "a number from %s to 1" % bandit.MIN_DISCOUNT),
+    ("bandit.arms", bandit._ARMS_RANGE),
     # catalog.config, catalog._parse_examples, catalog.entries_with_examples, catalog.entry_bodies
     ("DR_CONFIG", "an absolute path"),
     ("AVDR_CONFIG", "an absolute path"),
@@ -231,13 +235,14 @@ REQUEST_KINDS = ("decision", "query embedding", "catalog embedding", "rerank")
 QUESTION_KINDS = ("fixed task list", "fixed yes/no question", "fixed clarity rubric", "fixed question")
 
 # Telemetry: cache.TELEMETRY_ALLOWLIST plus "schema", sorted by the kind of value each key holds.
-_MODELS = frozenset({JEV, WIZ, GEMINI})
+_MODELS = frozenset({JEV, WIZ, GEMINI, PPLX})
 TELEMETRY_WORDS = {
     "schema": frozenset({TELEMETRY_SCHEMA}),
     "route": frozenset({"decision", "decision_to_tool", "tool_search", "tool_rerank"}),  # router._route
     "model": _MODELS,
     "requested_model": _MODELS,
     "bandit_arm": _MODELS,
+    "tiebreaker_model": _MODELS,
     "error_code": frozenset(providers.ERRORS) | {"circuit_open"},
     "fallback_error": frozenset(providers.ERRORS),
     "quality_dial": frozenset(calibration.QUALITY_DIALS),
@@ -246,14 +251,14 @@ TELEMETRY_WORDS = {
     "script": frozenset({"hangul", "latin", "mixed", "other"}),  # inputs.script_class
 }
 TELEMETRY_FLAGS = frozenset({"escalated", "agreed", "abstained", "cache_hit", "circuit_open", "failed",
-                             "fallback", "meta_verified", "cost_incomplete"})
+                             "fallback", "meta_verified", "cost_incomplete", "tiebreaker"})
 TELEMETRY_NUMBERS = frozenset({"ts", "latency_ms", "strength", "margin", "cost_usd", "threshold", "lint_flagged"})
 TOKEN_KEYS = frozenset({"input_tokens", "output_tokens", "prompt_tokens", "total_tokens"})
 TELEMETRY_KEYS = frozenset({"stages", "usage"}) | frozenset(TELEMETRY_WORDS) | TELEMETRY_FLAGS | TELEMETRY_NUMBERS
 # cache._clean_stages and cache._stage_status_ok: fixed stage names and status words.
-STAGE_KEYS = frozenset({"embed", "rerank", "jev", "gemini", "wiz"})
+STAGE_KEYS = frozenset({"embed", "rerank", "jev", "gemini", "wiz", "pplx"})
 STAGE_STATUS = re.compile(r"ok|unavailable:budget|not_attempted:local_cap|failed:(?:%s)"
-                          r"|skipped:(?:cache_hit|circuit_open|cost_budget)" % _CODE)
+                          r"|skipped:(?:cache_hit|circuit_open|cost_budget|deadline)" % _CODE)
 
 LABEL_MARK = "LDESC-MARK"
 LABELS = {
@@ -820,7 +825,7 @@ class _Offline(unittest.TestCase):
             check = "no further review"
         elif recovered:
             check = "no review: recovered answer"
-        elif model != JEV:
+        elif model not in (JEV, PPLX):
             check = "no review on this route"
         elif escalations == 0:
             check = "no review: max_escalations=0"
@@ -876,6 +881,27 @@ class _Offline(unittest.TestCase):
             tail = tail[tag.end():]
             if not tail:
                 return
+            if (re.fullmatch(r" \| Tiebreaker skipped \(budget: (?:%s|tail_cost_guard)\)\." % "|".join(REVIEW_SKIP_REASONS), tail)
+                    or tail in (" | Tiebreaker skipped (circuit_open).", " | Tiebreaker skipped (deadline).")
+                    or re.fullmatch(r" \| Tiebreaker failed: " + _failure((JEV, PPLX)), tail)
+                    or (view.cap and tail == TIEBREAKER_CAPPED)):
+                return
+            tb = re.compile(r" \| (%s) tiebreaker: " % "|".join(map(re.escape, (JEV, PPLX)))).match(tail)
+            if tb:
+                third = render.match(tail, tb.end())
+                self.assertIsNotNone(third, _show(tail))
+                tb_at = third.end()
+                if view.detail:
+                    tb_note = self._note_pattern(view, tb.group(1), review=True).match(tail, tb_at)
+                    self.assertIsNotNone(tb_note, "report_detail is on: " + _show(tail[tb_at:]))
+                    tb_at = tb_note.end()
+                tb_tag = re.compile(
+                    r" (?:\[2-of-3 consensus; prefer (?:%s)\]|\[3-way conflict; prefer (?:%s)\] \[meta-unverified\])"
+                    % (_MODEL, _MODEL)).match(tail, tb_at)
+                self.assertIsNotNone(tb_tag, _show(tail))
+                tail = tail[tb_tag.end():]
+                if not tail:
+                    return
         if (re.fullmatch(r" \| Tool search failed: " + _failure((EMBED,)), tail)
                 or (view.cap and tail == SEARCH_CAPPED)):
             return

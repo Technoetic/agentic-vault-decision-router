@@ -538,6 +538,63 @@ def arbitrate_cascade(first: dict, second: dict, *, first_model: str, second_mod
     }
 
 
+def arbitrate_tiebreaker(first: dict, second: dict, third: dict, *,
+                         first_model: str, second_model: str, third_model: str,
+                         cal: CalibrationConfig) -> dict:
+    """Resolve a 2-model disagreement using a third independent decision model.
+
+    If the third model agrees with exactly one of the first two models, returns
+    2-of-3 consensus preferring that winning side with `meta_verified = True`.
+    If it bridges both (only possible on rubric scores where agreement uses a
+    0.5 band), prefers the third model as consensus. On a true 3-way split,
+    prefers the highest `meta_score` (tie-breaking toward `second_model`, then
+    `first_model`, then `third_model`) and marks `meta_verified = False`.
+    """
+    r1 = reliability(first, first_model, cal)
+    r2 = reliability(second, second_model, cal)
+    r3 = reliability(third, third_model, cal)
+    s1 = meta_score(first, first_model, cal)
+    s2 = meta_score(second, second_model, cal)
+    s3 = meta_score(third, third_model, cal)
+    agrees_first = answers_agree(third, first)
+    agrees_second = answers_agree(third, second)
+    if agrees_first and not agrees_second:
+        consensus = True
+        preferred = first_model
+        agreed_models = (first_model, third_model)
+        verified = True
+    elif agrees_second and not agrees_first:
+        consensus = True
+        preferred = second_model
+        agreed_models = (second_model, third_model)
+        verified = True
+    elif agrees_first and agrees_second:
+        consensus = True
+        preferred = third_model
+        agreed_models = (first_model, second_model, third_model)
+        verified = True
+    else:
+        consensus = False
+        agreed_models = ()
+        verified = False
+        ranked = ((s2, 2, second_model), (s1, 1, first_model), (s3, 0, third_model))
+        preferred = max(ranked)[2]
+    return {
+        "agreed": consensus,
+        "consensus": consensus,
+        "three_way_conflict": not consensus,
+        "agreed_models": agreed_models,
+        "first_reliability": round(r1, 4),
+        "second_reliability": round(r2, 4),
+        "third_reliability": round(r3, 4),
+        "first_meta_score": round(s1, 4),
+        "second_meta_score": round(s2, 4),
+        "third_meta_score": round(s3, 4),
+        "meta_verified": verified,
+        "preferred": preferred,
+    }
+
+
 def binomial_cdf(k: int, n: int, p: float) -> float:
     """P(Bin(n, p) <= k), summed in log space so a large n cannot overflow."""
     if k < 0:

@@ -4,6 +4,21 @@ Release notes for each version live in [`docs/releases/`](docs/releases/).
 This file is an index; the linked note is the record of what changed, what
 was verified, and what the limits are.
 
+## v0.16.0
+
+- Added 6th model route `perplexity/pplx-decider-v1.3` over BizRouter
+  `/v1/decisions` (`choice`, `noul`, `score`; same single `BIZROUTER_API_KEY`).
+- Added opt-in specialty routing (`specialty_routing`), selectable primary
+  model (`decision_model`: `typesafe/jev-latest` or
+  `perplexity/pplx-decider-v1.3`), opt-in 2-of-3 `conflict_tiebreaker`
+  arbitration on 2-model disagreements, opt-in 3-arm MetaLLM `bandit.arms`,
+  and 3-tier `FALLBACK_ORDER_6` resilience when `PPLX` is enabled.
+- Extended `doctor`, `certify`, `fit_profile`, `shadow`, `cache` (`pplx`
+  stage & `cheap` bucket), and fail-closed `daily_cost_cap_usd` (legacy
+  5-model `cost_prices` remains valid when `PPLX` is off; all 6 required when
+  `PPLX` is enabled). Default routing is unchanged.
+- Details: [docs/releases/v0.16.0.md](docs/releases/v0.16.0.md)
+
 ## v0.15.0
 
 - Repository and 3-host plugin manifests renamed from `agentic-vault-decision-router`

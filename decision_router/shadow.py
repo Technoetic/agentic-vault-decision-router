@@ -26,7 +26,9 @@ import time
 
 from .calibration import SettingError
 from .host import state_db_path
-from .providers import JEV
+from .providers import JEV, PPLX
+
+_SHADOW_MODELS = frozenset({JEV, PPLX})
 
 
 SCHEMA = "avdr.shadow/1"
@@ -140,7 +142,8 @@ def _clean_record(event: dict) -> dict | None:
     event_id = event.get("event_id")
     if not isinstance(event_id, str) or not _EVENT_ID.fullmatch(event_id):
         return None
-    if event.get("model") != JEV:
+    model = event.get("model")
+    if model not in _SHADOW_MODELS:
         return None
     numbers = {}
     for key, low, high in (("strength", 0.0, 1.0), ("current_threshold", 0.0, 1.0),
@@ -181,7 +184,7 @@ def _clean_record(event: dict) -> dict | None:
         "schema": SCHEMA,
         "ts": round(float(ts), 3) if ts is not None else round(time.time(), 3),
         "event_id": event_id,
-        "model": JEV,
+        "model": model,
         **numbers,
         "margin": margin,
         "logging_action": event["logging_action"],

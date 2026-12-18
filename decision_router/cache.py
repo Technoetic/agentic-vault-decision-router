@@ -8,7 +8,7 @@ import sqlite3
 import time
 
 from .host import state_db_path
-from .providers import (EMBED, ERRORS, GEMINI, JEV, RERANK, STAGES, TRANSIENT_CODES, WIZ,
+from .providers import (EMBED, ERRORS, GEMINI, JEV, PPLX, RERANK, STAGES, TRANSIENT_CODES, WIZ,
                         ProviderError, _answer as validate_answer, estimate_cost)
 
 
@@ -23,9 +23,10 @@ TELEMETRY_ALLOWLIST = frozenset({
     "cost_usd", "bandit_arm", "fallback", "meta_verified", "quality_dial",
     "budget_stop", "cost_incomplete", "fallback_error", "requested_model",
     "threshold", "threshold_source", "script", "lint_flagged", "stages",
+    "tiebreaker", "tiebreaker_model",
 })
-STAGE_KEYS = ("embed", "rerank", "jev", "gemini", "wiz")
-SKIP_REASONS = frozenset({"cache_hit", "circuit_open", "cost_budget"})
+STAGE_KEYS = ("embed", "rerank", "jev", "gemini", "wiz", "pplx")
+SKIP_REASONS = frozenset({"cache_hit", "circuit_open", "cost_budget", "deadline"})
 _STAGE_FAMILIES = ("ok", "failed", "skipped", "unavailable", "not_attempted")
 
 
@@ -430,6 +431,7 @@ BUCKETS = ("cheap", "escalation", "retrieval")
 MODEL_BUCKETS = {
     JEV: "cheap",
     WIZ: "cheap",
+    PPLX: "cheap",
     GEMINI: "escalation",
     EMBED: "retrieval",
     RERANK: "retrieval",

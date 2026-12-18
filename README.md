@@ -1,7 +1,7 @@
 # Decision Router
 
 <div align="center">
-  <a href="https://github.com/Technoetic/decision-router/releases/tag/v0.15.0"><img src="docs/art/release.svg" alt="v0.15.0 릴리스"></a>
+  <a href="https://github.com/Technoetic/decision-router/releases/tag/v0.16.0"><img src="docs/art/release.svg" alt="v0.16.0 릴리스"></a>
   <a href="docs/installation.md"><img src="docs/art/python.svg" alt="Python 3.10 이상 설치 안내"></a>
   <a href="https://github.com/Technoetic/decision-router/actions/workflows/test.yml"><img src="docs/art/checks.svg" alt="GitHub Actions 테스트 결과"></a>
 </div>
@@ -13,7 +13,7 @@
 **호스트별 설치**　[Claude Code](docs/installation.md#claude-code) · [Codex CLI](docs/installation.md#codex-cli) · [Antigravity CLI](docs/installation.md#antigravity-cli)
 
 > [!IMPORTANT]
-> v0.2.0부터 다섯 모델에 필요한 키는 **`BIZROUTER_API_KEY` 하나**입니다. Python 3.10 이상과 표준 라이브러리를 사용합니다. 호스트를 시작할 환경에 키를 설정하고, Codex는 <kbd>/hooks</kbd>에서 설치한 훅을 확인하세요. [설치 및 활성화 안내](docs/installation.md)
+> v0.2.0부터 여섯 모델에 필요한 키는 **`BIZROUTER_API_KEY` 하나**입니다. Python 3.10 이상과 표준 라이브러리를 사용합니다. 호스트를 시작할 환경에 키를 설정하고, Codex는 <kbd>/hooks</kbd>에서 설치한 훅을 확인하세요. [설치 및 활성화 안내](docs/installation.md)
 
 <a name="어떤-모델이-호출되나"></a>
 
@@ -22,7 +22,7 @@
 ```mermaid
 flowchart TD
     H["Claude Code · Codex · agy"] -->|"프롬프트 제출"| L["로컬 라우터<br/>의도와 전송 범위 확인"]
-    L -->|"판단 · 태깅"| D["Jev · Gemini · Wiz"]
+    L -->|"판단 · 태깅"| D["Jev · Gemini · Wiz · PPLX"]
     L -->|"도구 검색 · 후보 정렬"| S["OpenToolSearch<br/>Embed · Rerank"]
     D --> R["호스트가 원래 작업 계속"]
     S --> R
@@ -43,7 +43,8 @@ flowchart TD
 | “내일 오전 회의 일정을 찾아 줘” | `bizrouter/opentoolsearch-embed-0.6b` | 카탈로그에서 찾은 도구 후보. 후보가 여럿이면 재정렬합니다. 캘린더 도구는 개인 카탈로그에 등록하세요. |
 | “도구 후보 재정렬 calendar.list calendar.search” | `bizrouter/opentoolsearch-rerank-0.6b` | 등록된 두 후보를 요청과의 관련도 순으로 정렬한 목록. |
 | “저비용 태깅 …” | `bizrouter/wiz` | 짧은 입력을 지정한 분류표의 태그로 분류합니다. `low_cost_tagging`을 켜면 분류·태깅 요청에서 자동으로 선택합니다. |
-| “정밀 재평가 …” | `google/gemini-decision-1` | 명시적으로 요청한 문항의 판정. Jev의 판단 강도가 0.8 미만인 경우에도 같은 문항을 한 번 재평가합니다. |
+| “정밀 재평가 …” | `google/gemini-decision-1` | 명시적으로 요청한 문항의 판정. 1차 판단 강도가 0.8 미만인 경우에도 같은 문항을 한 번 재평가합니다. |
+| “pplx-decider …” 또는 `decision_model`·`specialty_routing`·`conflict_tiebreaker` | `perplexity/pplx-decider-v1.3` | 262K 문맥과 낮은 단가로 `noul`(예·아니오)·긴 선택 구간(800자 이상) 1차 판단, 또는 Jev↔Gemini 의견 충돌 시 2-of-3 타이브레이커를 수행합니다. |
 
 <details open>
 <summary><strong>두 경로의 동작 예시</strong></summary>
@@ -128,6 +129,9 @@ $$
   "allow_selected_text": false,
   "sanitize_selected_text": false,
   "low_cost_tagging": false,
+  "decision_model": null,
+  "specialty_routing": false,
+  "conflict_tiebreaker": false,
   "hybrid_search": true,
   "fusion": "rrf",
   "fusion_alpha": 0.5,
@@ -178,27 +182,28 @@ $$
 - 기본값 `require_model_attempt: true`는 새 제출마다 모델을 한 번 이상 시도합니다. 같은 제출 ID를 다시 받으면 중복 호출을 생략합니다. 첫 모델이 실패해도 대체 모델로 복구할 수 있으면 실패 이유와 실제 응답 모델을 함께 알립니다.
 - `daily_call_cap`이나 `daily_cost_cap_usd`를 설정했다면 하루 상한에 이른 뒤에는 `require_model_attempt: true`여도 모델을 시도하지 않습니다. 알림이 이 사실을 밝힙니다.
 - 이전처럼 캐시 적중이나 장애 대기 시간에 호출을 생략하려면 `require_model_attempt`를 `false`로 바꾸고 `decision_cache_ttl` 또는 `circuit_failure_threshold`를 양수로 설정하세요. 선택 원문은 판단 캐시에 저장하지 않습니다. v0.5의 판단 캐시는 재사용하지 않습니다.
-- `fallback_models`로 일시적 실패 시 대체 모델 순서를 정합니다. 기본적으로 Jev와 Gemini가 서로 대체합니다. 대체 응답을 같은 모델로 다시 검토하지 않습니다.
+- `fallback_models`로 일시적 실패 시 대체 모델 순서를 정합니다. 기본 5-모델 모드에서는 Jev와 Gemini가 서로 대체하고, `perplexity/pplx-decider-v1.3` 선택 기능을 켜면 `fallback_models`를 비워 두어도 3단 폴백(`Jev → Gemini → PPLX`, `PPLX → Jev → Gemini`)으로 자동 확장됩니다. 대체 응답을 같은 모델로 다시 검토하지 않습니다.
 - `first_attempt_seconds`(0.5~5.5초)를 지정하면 첫 판단 모델이 쓸 수 있는 시간을 그만큼으로 줄여 대체 모델이 시도할 시간을 남깁니다. 기본값 `null`은 첫 모델이 6초를 모두 쓸 수 있는 기존 동작입니다. `calibration.cost_budget`을 지정했거나 시도할 수 있는 대체 모델이 없으면 적용하지 않습니다. 느리지만 정상인 응답을 중단할 수 있으므로 응답 시간을 확인한 뒤 정하세요.
 
 ### 판단 기준과 비용
 
+- `decision_model`을 `"perplexity/pplx-decider-v1.3"`으로 지정하면 기본 1차 판단 모델을 Jev 대신 Perplexity Decider v1.3(262K 문맥, 동일 `/v1/decisions` 계약의 `choice`·`noul`·`score` 지원; BizRouter가 HTTP 400으로 거부하는 `locate`는 미지원)으로 전환하고, 신뢰도 미달 시 기존처럼 Gemini로 재평가합니다. `specialty_routing: true`를 켜면 짧은 분류·태깅은 `bizrouter/wiz`, `noul`(예·아니오) 및 800자 이상 긴 `<route-input>` 선택 구간은 `perplexity/pplx-decider-v1.3`, 일반 작업 판단은 `decision_model` 또는 `typesafe/jev-latest`로 특화 분기합니다. `conflict_tiebreaker: true`를 켜면 1차 모델과 Gemini의 재평가 판정이 갈릴 때 나머지 제3의 독립 판단 모델(Jev↔PPLX)을 한 번만 호출해 2-of-3 합의로 중재하며, 3자 모두 갈리면 `[3-way conflict; prefer …] [meta-unverified]`로 권고 표시합니다. 타이브레이커는 `tail_cost_guard`·`cost_budget`·서킷브레이커·일일 상한·잔여 마감 시간(1.2초 미만 시 생략)으로 보호됩니다. 세 설정 모두 기본값은 꺼짐입니다.
 - `calibration.quality_dial`은 `cost`, `balanced`, `quality` 중 하나입니다. `threshold`와 `max_escalations`를 직접 지정하면 해당 값이 우선합니다. `escalation_thresholds`에서 모델별 기준도 정할 수 있습니다.
 - `cost_prices`는 모델 이름을 키로, 입력과 출력 각각 100만 토큰당 달러 단가를 `{"input": 1, "output": 3}`처럼 지정합니다. 예시는 가상 단가입니다. `telemetry`를 켜면 로컬에 사용량과 산출 가능한 비용을 기록합니다. `cost_incomplete`가 참이면 일부 비용을 확인할 수 없다는 뜻입니다.
 - `python -B -m decision_router.certify pairs.json --alpha 0.1 --delta 0.1`은 직접 정답을 확인한 첫 판단 기록에서 재평가 기준을 계산합니다. 입력은 `[판단 강도, 정답 여부]` 목록이고, 파일을 읽기만 하며 외부로 보내지 않습니다. 판단 강도에는 라우터가 기준과 비교하는 값을 넣으세요. 보정 프로필을 쓴다면 보정한 뒤의 값입니다. 결과의 `apply`를 설정에 옮기면 판단 강도가 그 기준 이상인 첫 판단의 오류율이 `alpha` 이하라는 진술이 `1 - delta` 이상의 확률로 성립합니다. 이 진술은 기록과 같은 분포의 입력에만 해당하고, 시험할 기준 목록을 정답을 보기 전에 정했을 때만 성립합니다. `cost_budget` 때문에 재평가를 생략한 판단은 포함하지 않습니다. 표본이 부족하면 기준을 내지 않고 `certified: false`와 멈춘 지점을 출력합니다. 계산한 기준은 정확한 정수 연산을 쓰는 별도 검사기(`decision_router/spec.py`)를 통과해야 인증으로 출력하며, 검사기가 거부하면 `checker_rejected`로 보고합니다. 통과한 결과의 `certificate`를 파일로 저장해 두면 `python -B -m decision_router.certify pairs.json --check certificate.json`으로 같은 기록에 대해 나중에 다시 확인할 수 있습니다. 인증서에는 탐색이 멈춘 단계와 그 단계의 판단 수·오류 수(`stopped_at`)가 함께 적히고, 격자 끝까지 통과했으면 `"grid_exhausted"`가 적힙니다. `certify`는 명세의 `counts_at`과 `step_passes`로 그 단계가 실제로 실패하는지 다시 계산하고, 기준을 내지 못했으면 맨 위 단계가 실패하는지 확인합니다. 정확 계산으로는 통과하는 단계에서 탐색이 멈췄다면 `checker.discrepancy`에 `checker_disagrees_with_search`를 적습니다. 이때도 출력하는 기준은 탐색이 낸 더 보수적인 값입니다. `--check`에서 `holds`와 `fixed_sequence_result`가 모두 참이면 적힌 기준이 이 기록과 격자에서 고정 순서 시험이 멈추는 바로 그 지점입니다. `holds`가 참이고 `fixed_sequence_result`가 거짓이면 기준은 유효하지만, 더 낮은 기준도 통과하거나(`stopped_at.verdict`가 `passes`) 인증서에 적힌 멈춘 지점이 기록과 다릅니다(`claim_differs`). `holds`가 거짓이면 `fixed_sequence_result`도 거짓입니다. 격자 밖의 기준은 확인하지 않습니다. `telemetry`에는 적용한 기준(`threshold`)과 출처(`threshold_source`: `per_model`, `explicit`, `dial:<이름>`)가 남습니다.
-- 인증서의 `protocol`에는 `--model`로 지정한 모델, 라우터가 보내는 질문 틀의 SHA-256, 그 모델에 설정된 보정 프로필의 SHA-256(없으면 `null`)이 적힙니다. `--model`을 주지 않으면 Jev의 보정 프로필을 봅니다. `--check`는 지금 값과 비교해 `issued_under_this_protocol`과 다른 항목(`protocol_differs`)을 알려 줍니다. 인증할 때 `--model`을 줬다면 `--check`에도 같은 값을 주세요. 주지 않으면 모델 항목이 `null`인 값과 비교하므로 다르다고 나옵니다. 같은 값을 주고도 거짓이면 다시 인증하세요. v0.10.0 이하에서 만든 인증서에는 이 기록이 없어 세 항목 모두 다르다고 나옵니다. `typesafe/jev-latest`는 공급자가 가리키는 모델을 바꿀 수 있는 별칭이므로 모델 이름이 같아도 같은 모델이라는 보장은 아닙니다. 사용자 분류표의 문구와 의도 표지 문장의 형식은 질문 틀 해시에 들어가지 않으므로, 분류표를 바꿨다면 해시가 같아도 다시 인증하세요. 프로토콜이 달라도 라우터가 기준 적용을 막지는 않습니다. 재평가는 Jev의 첫 판단에만 적용되므로, `--model`로 Wiz나 Gemini의 기준을 계산해 `escalation_thresholds`에 넣어도 라우터는 그 값을 쓰지 않습니다.
+- 인증서의 `protocol`에는 `--model`로 지정한 모델, 라우터가 보내는 질문 틀의 SHA-256, 그 모델에 설정된 보정 프로필의 SHA-256(없으면 `null`)이 적힙니다. `--model`을 주지 않으면 Jev의 보정 프로필을 봅니다. `--check`는 지금 값과 비교해 `issued_under_this_protocol`과 다른 항목(`protocol_differs`)을 알려 줍니다. 인증할 때 `--model`을 줬다면 `--check`에도 같은 값을 주세요. 주지 않으면 모델 항목이 `null`인 값과 비교하므로 다르다고 나옵니다. 같은 값을 주고도 거짓이면 다시 인증하세요. v0.10.0 이하에서 만든 인증서에는 이 기록이 없어 세 항목 모두 다르다고 나옵니다. `typesafe/jev-latest`는 공급자가 가리키는 모델을 바꿀 수 있는 별칭이므로 모델 이름이 같아도 같은 모델이라는 보장은 아닙니다. 사용자 분류표의 문구와 의도 표지 문장의 형식은 질문 틀 해시에 들어가지 않으므로, 분류표를 바꿨다면 해시가 같아도 다시 인증하세요. 프로토콜이 달라도 라우터가 기준 적용을 막지는 않습니다. 재평가는 1차 판단 모델(`typesafe/jev-latest` 또는 `perplexity/pplx-decider-v1.3`)의 첫 판단에 적용되므로, `--model`로 Wiz나 Gemini의 기준을 계산해 `escalation_thresholds`에 넣어도 라우터는 그 값을 쓰지 않습니다.
 - 기준 0.8은 채점 규칙으로 읽을 수 있습니다. 판단 강도가 정답일 확률과 같다면, 강도가 기준 t 이상일 때만 첫 판단을 유지하는 규칙은 ‘맞으면 +1점, 틀리면 −t/(1−t)점, 재평가하면 0점’으로 채점할 때 기대 점수가 가장 높습니다([Kalai 외, arXiv:2509.04664](https://arxiv.org/abs/2509.04664)). t = 0.8이면 틀린 판단 하나가 맞은 판단 넷만큼 감점됩니다. 이 해석은 `calibration.models`에 Jev의 보정 프로필을 넣었을 때만 맞습니다. 기본 설정에는 보정 프로필이 없어 판단 강도가 보정하지 않은 값이고, 그 값은 정답일 확률이 아닙니다. 재평가도 실제로는 0점이 아닙니다. Gemini 호출 비용이 들고, 재평가한 답도 틀릴 수 있습니다.
 - 보정 프로필은 `"models": {"typesafe/jev-latest": [{"max_x": 0.7, "p": 0.6}, {"max_x": 1.0, "p": 0.9}]}`처럼 `calibration` 안에 적습니다. `max_x`는 판단 강도 구간의 위 끝이고 `p`는 그 구간에서 직접 확인한 정답률입니다. `max_x`는 커지고 `p`는 작아지지 않게 적으며, 모델 8개와 구간 64개까지 넣을 수 있습니다. 재평가 여부는 첫 판단을 낸 Jev의 프로필로 정합니다.
 - `python -B -m decision_router.fit_profile pairs.json`은 시간순으로 라벨링한 첫 판단 기록(`[보정 전 판단 강도, 정답 여부]` 목록, 최소 40건)에서 프로필을 만듭니다. 마지막 30%를 시간순으로 떼어 두고 Beta·Platt·temperature·isotonic 후보를 앞부분으로 맞춰, 떼어 둔 부분에서 보정하지 않은 값보다 log-loss와 Brier 점수가 모두 좋아지는 후보만 고릅니다. 고른 방식은 전체 기록으로 다시 맞추고, 결과의 `apply`를 설정에 옮기면 됩니다. 어느 후보도 이기지 못하면 `accepted: false`와 이유만 출력하고 적용할 프로필을 내지 않습니다. 출력에는 입력 기록 전체의 SHA-256(`data_sha256`), 후보별 검증 점수, Brier 분해(reliability−resolution+uncertainty), 기준별 net benefit(기준 0.8에서는 받아들인 오답 하나가 정답 넷을 상쇄합니다), 그리고 Inductive Venn-Abers 다중확률 구간(`venn_abers`: `[p0, p1]`, 정규화 확률 `p`, 구간 너비 요약)이 들어갑니다. 프로필을 맞춘 기록과 기준을 인증(`certify`)하는 기록은 겹치지 않게 나누세요.
 - `python -B -m decision_router.certify pairs.json --alpha 0.1 --delta 0.1 --max-escalation 0.3`처럼 `--max-escalation`을 주면 잠긴 명세(`spec.py`)를 바꾸지 않고 바깥에서 2차원 Learn-then-Test 다중 리스크 인증을 수행합니다. `delta`를 오류율 하향 고정 순서 검정과 재평가율 상향 고정 순서 검정에 절반씩 나누어 두 한계를 동시에 만족하는 가장 낮은 기준만 인증합니다.
-- `daily_bucket_caps`로 `cheap`(Jev·Wiz), `escalation`(Gemini), `retrieval`(Embed·Rerank) 세 버킷의 하루 호출 상한을 따로 둘 수 있습니다. `budget_pacing.enabled: true`를 켜면(하루 호출/비용 상한 필요) UTC 하루 경과 비율 대비 지출 속도로 Dual Mirror Descent 쌍대 승수(`mu`)를 갱신해 과속 지출 시 재평가 기준을 `max_threshold_drop` 범위 안에서 부드럽게 낮추고(`threshold_source: "paced:..."`), `tail_cost_guard`가 남은 일일 예산이 최근 재평가 비용 상위 분위수(`tail_quantile`, 기본 0.9)보다 적을 때 재평가를 미리 생략합니다. 기본값은 모두 꺼짐입니다.
+- `daily_bucket_caps`로 `cheap`(Jev·Wiz·PPLX), `escalation`(Gemini), `retrieval`(Embed·Rerank) 세 버킷의 하루 호출 상한을 따로 둘 수 있습니다. `budget_pacing.enabled: true`를 켜면(하루 호출/비용 상한 필요) UTC 하루 경과 비율 대비 지출 속도로 Dual Mirror Descent 쌍대 승수(`mu`)를 갱신해 과속 지출 시 재평가 기준을 `max_threshold_drop` 범위 안에서 부드럽게 낮추고(`threshold_source: "paced:..."`), `tail_cost_guard`가 남은 일일 예산이 최근 재평가 비용 상위 분위수(`tail_quantile`, 기본 0.9)보다 적을 때 재평가를 미리 생략합니다. 기본값은 모두 꺼짐입니다.
 - 인증 도구는 **한 번만** 돌린다고 가정한 계산입니다. 기록 수를 정답을 확인하기 전에 정하고, 그만큼 모은 기록으로 한 번 실행하세요. `certified: false`가 나온 뒤 라벨을 더 모아 통과할 때까지 다시 돌리거나, 결과를 보며 실행할 때를 고르면 `1 - delta`가 성립하지 않습니다. 예를 들어 `alpha`와 `delta`가 0.1이고 시험할 기준이 하나뿐이며, 라벨을 단 첫 판단이 모두 그 기준 이상이고 실제 오류율이 0.11이라고 합시다. 기록 200건으로 한 번만 실행하면 잘못 인증될 확률은 0.039입니다. 200건이 될 때까지 라벨을 하나 달 때마다 다시 돌리고 처음 통과할 때 멈추면 0.207, 10건마다 돌리면 0.148로 오릅니다. 실제 오류율이 경계값 0.10이면 인증될 확률이 세 경우에 0.093, 0.303, 0.238이고, 0.10을 조금이라도 넘으면 잘못 인증될 확률이 이 값에 가까워집니다. 여러 번 실행할 계획이라면 횟수 m을 미리 정하고(예: 기록이 100건, 200건, 300건일 때 한 번씩이면 m = 3) 매번 `--planned-runs m`을 주세요. `delta`를 m으로 나눈 값을 검사기가 읽는 십진수로 내림해 인증하고, 출력의 `planned_runs`에 지정한 값(`user_delta`)과 실제로 쓴 값(`effective_delta`)을 함께 적습니다(예: 0.1을 3으로 나누면 0.0333333). 모델 m개에 각각 인증한 결과를 함께 믿으려면 같은 방법으로 나눕니다. 근거는 합집합 한계(union bound)이며, 정한 횟수를 넘겨 실행하거나 정답을 보며 실행 시점을 고른 경우는 포함하지 않습니다. 나누면 필요한 기록이 늘어납니다. 오류가 하나도 없을 때 `alpha` 0.1에서 기준을 내려면 `delta`가 0.1이면 22건, 0.1을 5로 나누면 38건이 필요합니다.
 - 인증용 기록은 첫 판단 전부에 라벨을 달거나, 정답을 보기 전에 정한 일부(예: 무작위로 고른 판단)에만 다세요. 틀려 보이는 판단만 골라 확인하면 기록이 실제 입력과 다른 분포가 됩니다. 보정 프로필을 쓴다면 프로필을 맞추는 데 쓴 기록과 인증에 쓰는 기록이 겹치지 않게 나누세요. 같은 기록으로 보정하고 인증하면 보정이 그 기록의 우연한 패턴까지 맞춰 오류율을 낮게 보이게 할 수 있습니다.
 - 판단 강도는 화면과 기록에 정확한 값으로 나오지 않습니다. 훅 출력에는 Noul의 P(yes)만 소수 셋째 자리로 나오고(판단 강도는 그중 큰 쪽인 max(p, 1−p)이며 보정 전 값입니다), 선택과 점수의 강도는 나오지 않습니다. `report_detail`을 켜면 판단 줄의 `s`를 기준과의 비교가 뒤집히지 않는 자릿수로 보여 줍니다(예: 0.79996). `telemetry`는 기준과 비교한 판단 강도를 소수 넷째 자리로 반올림해 남깁니다. 라우터는 반올림하지 않은 값을 기준과 비교하므로, 기준보다 0.00005 미만 낮은 강도도 기록에는 기준과 같은 값으로 보입니다. 예를 들어 실제 강도 0.79996은 재평가로 가지만 기록에는 0.8로 남습니다. 이 기록으로 인증용 기록을 만들 때는 기준과 같은 값으로 남은 판단이 실제로 재평가됐는지 `escalated`로 확인하세요.
 - `calibration.cost_budget`은 **추가 판단의 예상 비용**을 제한합니다. 첫 판단 비용에 같은 토큰 수를 다음 모델 단가로 계산한 값을 더합니다. 예산을 넘거나 단가·사용량을 모르면 추가 판단을 생략합니다. 첫 시도와 도구 검색은 이 제한 밖에 있고, 실제 토큰 수도 달라질 수 있습니다.
 - `report_detail`을 켜면 판단 줄에 판단 강도 `s`와 그 근거, 비교한 기준을 붙입니다. 예: `s=0.83 (basis: model-reported, uncalibrated; review if s<0.8, dial:balanced)`. 보정 프로필이 있으면 `calibrated profile <해시 8자리>, raw 0.91 -> 0.83`처럼 프로필 해시와 보정 전 값을 함께 적습니다. 이 8자리는 `certify`가 인증서의 `protocol`에 적는 `calibration_profile_sha256`의 앞 8자리와 같습니다. 재평가할 수 없는 경로는 그 이유를 적습니다(예: `no review: recovered answer`). `s`는 모델이 보고한 값이나 보정한 값이며 오류율을 보장하지 않습니다.
 - `daily_call_cap`(1~100000 정수)과 `daily_cost_cap_usd`(0보다 크고 1000000 이하인 달러 금액)는 UTC 기준 하루의 외부 호출 시도 수와 예상 비용에 로컬 상한을 둡니다. 기본값 `null`은 아무것도 세지 않고 상태 파일도 만들지 않습니다. 설정하면 전송 직전마다 상한을 확인하고, 실패한 시도를 포함한 모든 시도를 상태 폴더(기본값 사용자 홈의 `.decision-router/state`, `DR_STATE_DIR`로 변경)의 `daily_usage.sqlite3`에 셉니다. 세는 대상은 훅이 제출을 처리하며 보내는 호출입니다. `decision_router.index`와 `evaluate --compare-fusion --live`의 요청은 세지도 막지도 않고, `evaluate --live`는 개인 설정을 쓰지 않으므로 상한이 적용되지 않습니다. 상한에 이르면 00:00 UTC까지 더 보내지 않고 `Local daily cap reached (N calls, est. $X) until 00:00 UTC; nothing was sent or billed for this submission.`처럼 알립니다. 같은 제출에서 이미 보낸 호출이 있으면 그 수를 알리고, 받은 판단이나 1단계 후보는 그대로 씁니다.
-- `daily_cost_cap_usd`는 다섯 모델 모두의 `cost_prices`가 있을 때만 유효합니다. 예상 비용은 검증된 응답의 토큰 수로만 계산합니다. 실패한 시도의 비용은 들어가지 않습니다. 실패한 시도와 비용을 기록하지 못한 호출은 알림에 `without a cost estimate`로 따로 셉니다. 비용은 응답을 받은 뒤에야 알 수 있으므로 상한을 넘기는 호출은 보내지고, 다음 호출부터 막힙니다. 실제 청구액과 다를 수 있습니다.
+- `daily_cost_cap_usd`는 기본 5개 모델(`typesafe/jev-latest`, `bizrouter/wiz`, `google/gemini-decision-1`, 임베딩, 재정렬)의 `cost_prices`가 모두 있어야 유효하며, `perplexity/pplx-decider-v1.3` 선택 기능(`decision_model`, `specialty_routing`, `conflict_tiebreaker`, `fallback_models`, `bandit.arms`)을 켠 경우에는 여섯 모델 모두의 `cost_prices`가 필요합니다(5-모델 단가만 설정된 하루 비용 상한에서는 프롬프트의 `pplx-decider` 명시 호출도 차단됩니다). 예상 비용은 검증된 응답의 토큰 수로만 계산합니다. 실패한 시도의 비용은 들어가지 않습니다. 실패한 시도와 비용을 기록하지 못한 호출은 알림에 `without a cost estimate`로 따로 셉니다. 비용은 응답을 받은 뒤에야 알 수 있으므로 상한을 넘기는 호출은 보내지고, 다음 호출부터 막힙니다. 실제 청구액과 다를 수 있습니다.
 - 보내기 전에 상태 파일을 0.15초 안에 읽거나 쓸 수 없으면 아무것도 보내지 않습니다. 응답을 받은 뒤 그 비용을 0.15초 안에 기록하지 못하면 그 제출의 나머지 호출은 보내지 않지만, 그 비용은 하루 합계에서 빠지므로 이후 제출에서 비용 상한을 그만큼 더 넘을 수 있습니다. 여러 제출이 동시에 실행되면 호출 수 상한은 지켜지지만, 비용 상한은 진행 중인 호출과 기록하지 못한 비용만큼 넘을 수 있습니다. 상한 설정이 잘못되면(단가가 빠진 `daily_cost_cap_usd` 포함) 다른 설정과 마찬가지로 설정 전체를 쓰지 않으므로 **상한 없이** 기본 라우팅으로 진행합니다. 알림에 나온 키를 고치세요.
 
 ### 섀도 정책과 오프폴리시 평가
@@ -213,7 +218,7 @@ $$
 
 위 분류표가 있으면 `저비용 태깅 배송 요청`에서 배송에 해당하는 의도 표지와 분류 기준을 Wiz에 보냅니다. 원문을 보내려면 `allow_selected_text`를 켜고 `저비용 태깅 <route-input>택배가 언제 도착하나요?</route-input>`처럼 지정합니다. `sanitize_selected_text`를 함께 켜면 감지한 이메일이나 전화번호 등을 유형 태그로 대체합니다. 비밀키·토큰·주소 속 비밀번호·숨은 유니코드 등 차단 대상이 있으면 선택 원문을 보내지 않습니다.
 
-`bandit.enabled`를 켜면 첫 판단 모델을 Thompson 샘플링으로 고릅니다. 첫 판단을 직접 확인한 경우에만 `[feedback: …]`의 코드를 사용하세요. 저장소에서 `python -B -m decision_router.feedback RECEIPT correct` 또는 `python -B -m decision_router.feedback RECEIPT incorrect`를 실행합니다. 코드는 한 번만 쓰며 최대 30일, 최근 미처리 4,096건까지 유지합니다. 모델 간 합의나 검토 생략으로 자동 보상하지 않습니다.
+`bandit.enabled`를 켜면 첫 판단 모델을 Thompson 샘플링으로 고릅니다. 기본 암(arm)은 `["typesafe/jev-latest", "google/gemini-decision-1"]`이며, `bandit.arms`로 `typesafe/jev-latest`·`google/gemini-decision-1`·`perplexity/pplx-decider-v1.3` 중 서로 다른 2~3개 모델을 지정할 수 있습니다(`pplx-decider-v1.3`을 포함하면 가장 낮은 비용 가중치 0, `jev-latest`는 0.5배, `gemini-decision-1`은 1배로 반영). 첫 판단을 직접 확인한 경우에만 `[feedback: …]`의 코드를 사용하세요. 저장소에서 `python -B -m decision_router.feedback RECEIPT correct` 또는 `python -B -m decision_router.feedback RECEIPT incorrect`를 실행합니다. 코드는 한 번만 쓰며 최대 30일, 최근 미처리 4,096건까지 유지합니다. 모델 간 합의나 검토 생략으로 자동 보상하지 않습니다.
 
 `bandit.discount`(0.5~1)를 1보다 작게 지정하면 피드백을 하나 반영할 때마다 이전 피드백의 가중치에 이 값을 곱해 최근 결과를 더 크게 반영합니다. 기본값 1은 모든 피드백을 같은 가중치로 유지하는 기존 동작입니다. 원래 집계는 그대로 남으므로 값을 1로 돌리면 이전 방식의 통계로 돌아갑니다.
 
@@ -273,7 +278,7 @@ python -B -m decision_router.gate
 
 `telemetry`를 켠 뒤 `python -B -m decision_router.evaluate --telemetry script`를 실행하면 로컬 기록의 재평가 비율을 문자 종류별(`hangul`, `latin`, `mixed`, `other`)로 묶어 봅니다. `route`, `model`, `quality_dial`, `threshold_source`로도 묶을 수 있고, 외부 요청은 하지 않습니다. 출력의 `escalation_rate_vs_rest`는 각 그룹의 재평가 비율을 그 그룹을 뺀 나머지 판단과 Fisher 정확 검정으로 비교합니다. 전체 비율에는 그 그룹이 들어 있으므로 기준으로 쓰지 않습니다. 그룹과 나머지가 각각 판단 30건 이상일 때만 검정하고, 여러 그룹을 함께 검정하므로 유의수준 0.05를 검정한 그룹 수로 나눕니다. `unknown` 그룹은 검정하지 않습니다.
 
-`telemetry` 기록의 각 줄에는 형식 표시 `"schema": "avdr.telemetry/2"`와 단계별 기록 `stages`가 있습니다. 이전 판이 쓴 줄에는 둘 다 없습니다. 단계(`embed`, `rerank`, `jev`, `gemini`, `wiz`)마다 상태, 걸린 시간(`ms`), 전송 시도 수(`calls`)를 남깁니다. 상태는 `ok`, `failed:<오류 코드>`(실패 시점 `send_stage` 포함), `skipped:<이유>`(`cache_hit`, `circuit_open`, `cost_budget`), `unavailable:budget`(시작하기 전에 시간을 다 씀), `not_attempted:local_cap`(하루 상한) 중 하나입니다. 필요하지 않았던 단계는 남기지 않습니다. 라우팅 전체 시간은 기존 `latency_ms`이며 파이썬 시작 시간은 포함하지 않습니다. `--telemetry` 출력에는 형식별 줄 수(`schemas`), 단계별 상태 수와 성공한 단계 시간의 중앙값·p90·p95·최댓값(`stages`), 전체 시간 분포(`total_ms`)가 추가됩니다. `first_attempt_seconds`를 정하기 전에 `stages.jev.ok_ms`를 확인하세요. Windows의 Python 3.12 이하에서는 시간 단위가 약 16ms여서 짧은 단계가 0으로 기록될 수 있습니다.
+`telemetry` 기록의 각 줄에는 형식 표시 `"schema": "avdr.telemetry/2"`와 단계별 기록 `stages`가 있습니다. 이전 판이 쓴 줄에는 둘 다 없습니다. 단계(`embed`, `rerank`, `jev`, `gemini`, `wiz`, `pplx`)마다 상태, 걸린 시간(`ms`), 전송 시도 수(`calls`)를 남깁니다. 상태는 `ok`, `failed:<오류 코드>`(실패 시점 `send_stage` 포함), `skipped:<이유>`(`cache_hit`, `circuit_open`, `cost_budget`, `deadline`), `unavailable:budget`(시작하기 전에 시간을 다 씀), `not_attempted:local_cap`(하루 상한) 중 하나입니다. 필요하지 않았던 단계는 남기지 않습니다. 라우팅 전체 시간은 기존 `latency_ms`이며 파이썬 시작 시간은 포함하지 않습니다. `--telemetry` 출력에는 형식별 줄 수(`schemas`), 단계별 상태 수와 성공한 단계 시간의 중앙값·p90·p95·최댓값(`stages`), 전체 시간 분포(`total_ms`)가 추가됩니다. `first_attempt_seconds`를 정하기 전에 `stages.jev.ok_ms`를 확인하세요. Windows의 Python 3.12 이하에서는 시간 단위가 약 16ms여서 짧은 단계가 0으로 기록될 수 있습니다.
 
 `--telemetry` 출력에는 `confidence_sequences`와 라벨 없는 입력 분포 변화 진단 `feature_drift`(전반부 vs 후반부 `script`·`route`·`strength_bin`의 TVD·JSD)가 함께 들어갑니다. 재평가 비율과, 재평가한 판단 중 두 답이 갈린 비율에 betting 기반 confidence sequence 구간을 붙입니다. 반복해서 들여다봐도 오류 예산을 다시 쓰지 않는 구간이며, 두 구간을 함께 볼 수 있도록 alpha를 나눕니다. 갈린 비율은 라벨링한 오류율이 아닙니다. 직접 라벨링한 `[오류 여부, 재평가 여부]` 기록은 `python -B -m decision_router.evaluate --monitor rows.json --error-target 0.1 [--e-gamma 0.01]`로 confidence sequence 구간, 비정상 급변 탐지 E-detector(`changepoint`: Shiryaev-Roberts·CUSUM, `ARL_0 >= 1/gamma`), 그리고 일반 운영 원인을 먼저 점검하는 경보 트리아지(`triage`: `needs_confirmation` vs `unexplained`)를 볼 수 있습니다. 보고만 하며 라우팅이나 보정을 자동으로 바꾸지 않습니다.
 
@@ -283,7 +288,7 @@ python -B -m decision_router.gate
 
 **유료 API 검사**는 `python -B -m decision_router.evaluate --live`로 따로 실행합니다. 개인 설정과 저장 상태를 격리하고 고정된 공개 예문 8건에 최대 20회 요청합니다. 종료 코드 0은 측정 완료를 뜻하며, 기대 결과와 일치했는지는 `all_pass`와 각 문항의 `passed`로 확인합니다. `--compare-fusion`과 함께 쓴 `--live`는 공개 예문 대신 비교에 빠진 벡터만 요청합니다.
 
-[GitHub Actions 실행 기록](https://github.com/Technoetic/decision-router/actions/workflows/test.yml) · [v0.15.0 릴리스 노트](docs/releases/v0.15.0.md) · [참고 문헌](docs/references.md) · [참고 문헌과 다른 점](docs/deviations.md)
+[GitHub Actions 실행 기록](https://github.com/Technoetic/decision-router/actions/workflows/test.yml) · [v0.16.0 릴리스 노트](docs/releases/v0.16.0.md) · [참고 문헌](docs/references.md) · [참고 문헌과 다른 점](docs/deviations.md)
 
 <details>
 <summary><strong>라우터 소스와 파일별 역할</strong></summary>
@@ -316,7 +321,7 @@ SPEC_LOCK.sha256    ← spec.py, gate.py, tests/test_spec_sanity.py의 SHA-256 �
 
 </details>
 
-**공급자 문서**　[검색·재정렬 API](https://bizrouter.ai/docs/embeddings) · [판단 API](https://bizrouter.ai/docs/decisions) · [Jev 모델 지정](https://bizrouter.ai/docs/systemone)
+**공급자 문서**　[검색·재정렬 API](https://bizrouter.ai/docs/embeddings) · [판단 API](https://bizrouter.ai/docs/decisions) · [Jev 모델 지정](https://bizrouter.ai/docs/systemone) · [Perplexity Decider v1.3](https://huggingface.co/perplexity-ai/pplx-decider-v1.3)
 
 <a name="라이선스"></a>
 

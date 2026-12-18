@@ -20,10 +20,12 @@ import time
 
 from .calibration import SettingError
 from .host import state_db_path
-from .providers import GEMINI, JEV
+from .providers import GEMINI, JEV, PPLX
 
 ARMS = (JEV, GEMINI)
-_BANDIT_KEYS = ("enabled", "cost_weight", "prior_alpha", "prior_beta", "discount")
+ALL_ARMS = (JEV, GEMINI, PPLX)
+_BANDIT_KEYS = ("enabled", "cost_weight", "prior_alpha", "prior_beta", "discount", "arms")
+_ARMS_RANGE = f"a list of 2 to 3 distinct models from {JEV}, {GEMINI}, {PPLX}"
 DEFAULT_PRIOR_ALPHA = 1.0
 DEFAULT_PRIOR_BETA = 1.0
 DEFAULT_COST_WEIGHT = 0.1
@@ -64,22 +66,48 @@ def load_config(settings: dict):
     discount = raw.get("discount", DEFAULT_DISCOUNT)
     if type(discount) not in (int, float) or not MIN_DISCOUNT <= discount <= 1:
         raise SettingError("bandit.discount", f"a number from {MIN_DISCOUNT} to 1")
+    arms_raw = raw.get("arms")
+    if arms_raw is None:
+        arms = ARMS
+    else:
+        if (not isinstance(arms_raw, list) or not 2 <= len(arms_raw) <= 3
+                or any(not isinstance(arm, str) or arm not in ALL_ARMS for arm in arms_raw)
+                or len(set(arms_raw)) != len(arms_raw)):
+            raise SettingError("bandit.arms", _ARMS_RANGE)
+        arms = tuple(arms_raw)
     return BanditConfig(cost_weight=float(cost_weight), prior_alpha=float(prior_alpha),
-                        prior_beta=float(prior_beta), discount=float(discount))
+                        prior_beta=float(prior_beta), discount=float(discount), arms=arms)
+
+
+def _arm_cost_penalty(arm: str, arms: tuple[str, ...], weight: float) -> float:
+    """Cost penalty for one arm relative to the configured bandit arm set.
+
+    Default 2-arm `(JEV, GEMINI)` preserves exact legacy behavior (`GEMINI` pays
+    `weight`, `JEV` pays 0). When `PPLX` is in `arms`, `PPLX` is the cheapest
+    arm (0), `GEMINI` pays `weight`, and `JEV` pays `0.5 * weight` alongside
+    `GEMINI` (or `weight` in a 2-arm `(PPLX, JEV)` set).
+    """
+    if PPLX not in arms:
+        return weight if arm == GEMINI else 0.0
+    if arm == PPLX:
+        return 0.0
+    if arm == GEMINI:
+        return weight
+    return 0.5 * weight if GEMINI in arms else weight
 
 
 class BanditConfig:
-    """Validated bandit settings; the arms are the two decision models."""
+    """Validated bandit settings; arms default to (JEV, GEMINI) and optionally include PPLX."""
 
     def __init__(self, *, cost_weight: float = DEFAULT_COST_WEIGHT,
                  prior_alpha: float = DEFAULT_PRIOR_ALPHA, prior_beta: float = DEFAULT_PRIOR_BETA,
-                 discount: float = DEFAULT_DISCOUNT):
+                 discount: float = DEFAULT_DISCOUNT, arms: tuple[str, ...] = ARMS):
         self.cost_weight = cost_weight
         self.prior_alpha = prior_alpha
         self.prior_beta = prior_beta
         # 1.0 keeps every applied reward at full weight (the v0.6.0 behaviour).
         self.discount = discount
-        self.arms = ARMS
+        self.arms = tuple(arms)
 
 
 def bandit_reward(*, agreed: bool, escalated: bool, first_model: str, cost_weight: float) -> float:
@@ -246,7 +274,8 @@ class Bandit:
                 if arm not in self.config.arms or not _valid_prob(weight):
                     return False
                 db.execute("DELETE FROM pending_feedback WHERE digest=?", (digest,))
-                reward = 1.0 - (weight if arm == GEMINI else 0.0) if correct else 0.0
+                penalty = _arm_cost_penalty(arm, self.config.arms, weight)
+                reward = max(0.0, min(1.0, 1.0 - penalty)) if correct else 0.0
                 self._apply(db, arm, reward)
         except _LEDGER_ERRORS:
             return False

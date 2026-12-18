@@ -23,7 +23,7 @@ import math
 from pathlib import Path
 
 from . import calibration
-from .providers import GEMINI, JEV, WIZ
+from .providers import DECISION_MODELS, GEMINI, JEV, PPLX, WIZ
 
 
 SCHEMA = "avdr.calibration-profile/1"
@@ -673,7 +673,7 @@ def main(argv=None) -> int:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("pairs", help="JSON list of chronological [score, correct] or "
                                       "{\"score\", \"correct\"} rows for the first model.")
-    parser.add_argument("--model", choices=(JEV, WIZ, GEMINI), default=JEV,
+    parser.add_argument("--model", choices=DECISION_MODELS, default=JEV,
                         help="Model name written into the apply setting (default: %(default)s).")
     parser.add_argument("--validation-fraction", type=float, default=0.3,
                         help="Last fraction of rows held out in time order, 0.2 to 0.5 "
