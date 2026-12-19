@@ -739,7 +739,8 @@ INVALID_SETTINGS = [
      calibration._PROFILE_RANGE, ["zzmodel", "987654"]),
     ({"bandit": "zz-bandit"}, "bandit", "an object", ["zz-bandit"]),
     ({"bandit": {"zzbanditkey": 1}}, "bandit", "an object with only enabled, cost_weight, prior_alpha, prior_beta, "
-     "discount, arms", ["zzbanditkey"]),
+     "discount, arms, reward_model, lambda_cost, lambda_latency, group_window_seconds, min_group",
+     ["zzbanditkey"]),
     ({"bandit": {"enabled": True, "arms": ["zzmodel-arm", JEV]}}, "bandit.arms",
      bandit._ARMS_RANGE, ["zzmodel-arm"]),
     ({"bandit": {"enabled": "zz-on"}}, "bandit.enabled", "true or false", ["zz-on"]),

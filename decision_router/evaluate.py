@@ -18,7 +18,8 @@ import tempfile
 import time
 from unittest.mock import patch
 
-from . import cache, calibration, catalog, certify, fit_profile, host, inputs, monitor, providers, router, shadow
+from . import (bandit, cache, calibration, catalog, certify, fit_profile, host, inputs, monitor, providers,
+               router, shadow)
 from .host import state_db_path
 from .providers import EMBED, GEMINI, JEV, RERANK, WIZ
 
@@ -52,6 +53,12 @@ TOOL_RETRIEVAL_PERMUTATIONS = 200
 TOOL_RETRIEVAL_SCHEMA = "avdr.tool-retrieval-report/1"
 TOOL_RETRIEVAL_BOOST_CAP = 0.06
 TOOL_RETRIEVAL_EXACT_NULL_LEVEL = 0.05
+# v0.17.0 report-only blocks: separate seeds so earlier null figures do not move.
+TOOL_RETRIEVAL_ORDER_SEED = 20261218
+TOOL_RETRIEVAL_ORDER_SHUFFLES = 20
+TRUNCATION_K_VALUES = (25, 20, 10, 5)
+TRUNCATION_M_VALUES = (1, 5)
+BANDIT_REWARD_SCHEMA = "avdr.bandit-reward/1"
 
 
 @dataclass(frozen=True)
@@ -409,17 +416,28 @@ def _eval_tool_retrieval(section: dict) -> dict:
 
 
 def _tool_retrieval_order(records, examples, case, *, fusion, dense_order=None, usage_counts=None,
-                          boost_cap=0.0, exact_name=False):
+                          boost_cap=0.0, exact_name=False, content_key_order=False, limit_k=None,
+                          tool_adjust=False, query_vector=None, vectors_by_name=None):
     order_in = case["dense_rank"] if dense_order is None else dense_order
+    tie_keys = catalog.content_keys(records, examples=examples) if content_key_order else None
     if exact_name:
-        matched = catalog.match_exact_names(case["query"], records)
+        matched = catalog.match_exact_names(case["query"], records, tie_keys=tie_keys)
         if matched:
-            return matched
+            return matched[:limit_k] if limit_k is not None else matched
     cosine = {name: 1.0 / math.sqrt(1.0 + idx * idx) for idx, name in enumerate(order_in)}
     lex = catalog.bm25_scores(case["query"], records, examples=examples)
-    order, fused_scores = catalog.fusion_order_scores(order_in, cosine, lex, fusion=fusion, rrf_k=60, alpha=0.5)
+    order, fused_scores = catalog.fusion_order_scores(order_in, cosine, lex, fusion=fusion, rrf_k=60, alpha=0.5,
+                                                      tie_keys=tie_keys)
+    if limit_k is not None:
+        order = order[:limit_k]
     if usage_counts and boost_cap > 0.0:
-        order, _ = catalog.apply_usage_boost(order, fused_scores, usage_counts, cap=boost_cap)
+        order, _ = catalog.apply_usage_boost(order, fused_scores, usage_counts, cap=boost_cap, tie_keys=tie_keys)
+    if tool_adjust and query_vector is not None and vectors_by_name:
+        pool = order[:catalog.SHORTLIST_SIZE]
+        adjusted, _ = catalog.apply_tool_adjust(
+            pool, {name: float(fused_scores.get(name, 0.0)) for name in pool},
+            query_vector, vectors_by_name, cfg={"enabled": True, **catalog.TOOL_ADJUST_DEFAULTS})
+        order = adjusted + order[catalog.SHORTLIST_SIZE:]
     return order
 
 
@@ -466,6 +484,127 @@ def _synthetic_vectors(records, cases):
         doc_vectors.append(_features(parsed["name"] + " " + parsed["description"]))
     query_vectors = [_features(case["query"]) for case in cases]
     return doc_vectors, query_vectors
+
+
+def _clean_tool_retrieval(records, examples, cases, variants, observed) -> dict:
+    """Raw and clean MRR@3 / Recall@3 per variant; flagged rows score 0, denominator kept."""
+    total = max(1, len(cases))
+    variants_block = {}
+    for name, variant in variants.items():
+        mrr_clean = 0.0
+        hits_clean = 0
+        by_flag = {flag: 0 for flag in monitor.AUDIT_FLAGS}
+        flagged = 0
+        for case in cases:
+            flags = []
+            if case["expected"] in case["query"]:
+                flags.append("query_names_answer")
+            if variant.get("exact_name") and catalog.match_exact_names(case["query"], records):
+                flags.append("exact_name_shortcut")
+            for flag in flags:
+                by_flag[flag] += 1
+            if flags:
+                flagged += 1
+                continue
+            order = _tool_retrieval_order(records, examples, case, **variant)
+            target = case["expected"]
+            mrr_clean += _mrr_at_k(order, target, 3)
+            hits_clean += int(target in order[:3])
+        variants_block[name] = {
+            "raw_mrr_at_3": observed[name]["mrr_at_3"],
+            "raw_recall_at_3": observed[name]["recall_at_3"],
+            "clean_mrr_at_3": round(mrr_clean / total, 6),
+            "clean_recall_at_3": round(hits_clean / total, 6),
+            "flagged_rows": flagged,
+            "flagged_rate": round(flagged / total, 6),
+            "by_flag": by_flag,
+        }
+    return {
+        "scope": "Flagged rows are scored 0 without being dropped; the denominator stays the number of "
+                 "fixture cases. Five of six queries name the expected tool, so raw scores lean on name "
+                 "matching and clean scores do not.",
+        "flags": list(monitor.AUDIT_FLAGS),
+        "variants": variants_block,
+    }
+
+
+def _order_invariance(records, examples, cases, *, shuffles=TOOL_RETRIEVAL_ORDER_SHUFFLES,
+                      seed=TOOL_RETRIEVAL_ORDER_SEED) -> dict:
+    """Shuffle the fixture catalog array and check whether rankings and MRR@3/Recall@3 move."""
+    def signature(rec, ex, content_key_order):
+        rows = []
+        for case in cases:
+            order = _tool_retrieval_order(rec, ex, case, fusion="rrf",
+                                          content_key_order=content_key_order)
+            target = case["expected"]
+            rows.append((_mrr_at_k(order, target, 3), int(target in order[:3]), tuple(order)))
+        return rows
+
+    base_off = signature(records, examples, False)
+    base_on = signature(records, examples, True)
+    rng = random.Random(seed)
+    mismatches = {"off": 0, "on": 0}
+    for _ in range(shuffles):
+        names = list(records)
+        rng.shuffle(names)
+        rec = {name: records[name] for name in names}
+        ex = {name: examples[name] for name in names if name in examples}
+        if signature(rec, ex, False) != base_off:
+            mismatches["off"] += 1
+        if signature(rec, ex, True) != base_on:
+            mismatches["on"] += 1
+    return {
+        "scope": "Report-only. The same fixture catalog is shuffled with random.Random(seed); a mismatch "
+                 "means ranking or MRR@3/Recall@3 depended on the configured array order. "
+                 "content_key_order: true should give zero mismatches.",
+        "shuffles": shuffles,
+        "seed": seed,
+        "content_key_order_off": {"mismatches": mismatches["off"], "invariant": mismatches["off"] == 0},
+        "content_key_order_on": {"mismatches": mismatches["on"], "invariant": mismatches["on"] == 0},
+    }
+
+
+def _truncation_monotonicity(records, examples, cases, usage_counts, doc_vectors, query_vectors) -> dict:
+    """Shrink candidate pool k and shown count m; report prefix breaks. Report-only, never gated."""
+    vectors_by_name = {}
+    for name, vector in zip(records, doc_vectors):
+        vectors_by_name[json.loads(records[name])["name"]] = vector
+    block = {
+        "scope": "Report-only regression check: does shrinking the candidate pool k or the shown "
+                 "count m keep a prefix of the larger pool's ranking? Prefix breaks on the plain "
+                 "path are fixed as a regression; usage boost and tool_adjust breaks are observations.",
+        "k_values": list(TRUNCATION_K_VALUES),
+        "m_values": list(TRUNCATION_M_VALUES),
+        "prefix_mismatches": [],
+        "nonmonotone_cases": [],
+        "adjust_nonmonotone_cases": [],
+    }
+    for idx, case in enumerate(cases):
+        label = case.get("id", "hybrid-" + str(idx + 1))
+        full_plain = _tool_retrieval_order(records, examples, case, fusion="rrf")
+        full_boost = _tool_retrieval_order(records, examples, case, fusion="rrf",
+                                           usage_counts=usage_counts, boost_cap=TOOL_RETRIEVAL_BOOST_CAP)
+        full_adjust = _tool_retrieval_order(records, examples, case, fusion="rrf", tool_adjust=True,
+                                            query_vector=query_vectors[idx], vectors_by_name=vectors_by_name)
+        for k in TRUNCATION_K_VALUES:
+            for m in TRUNCATION_M_VALUES:
+                plain = _tool_retrieval_order(records, examples, case, fusion="rrf", limit_k=k)
+                if plain[:m] != full_plain[:m]:
+                    block["prefix_mismatches"].append({"case": label, "k": k, "m": m})
+                boosted = _tool_retrieval_order(records, examples, case, fusion="rrf", limit_k=k,
+                                                usage_counts=usage_counts,
+                                                boost_cap=TOOL_RETRIEVAL_BOOST_CAP)
+                if boosted[:m] != full_boost[:m]:
+                    block["nonmonotone_cases"].append({"case": label, "k": k, "m": m})
+                adjusted = _tool_retrieval_order(records, examples, case, fusion="rrf", limit_k=k,
+                                                 tool_adjust=True, query_vector=query_vectors[idx],
+                                                 vectors_by_name=vectors_by_name)
+                if adjusted[:m] != full_adjust[:m]:
+                    block["adjust_nonmonotone_cases"].append({"case": label, "k": k, "m": m})
+    block["prefix_preserving"] = not block["prefix_mismatches"]
+    block["nonmonotone_count"] = len(block["nonmonotone_cases"])
+    block["adjust_nonmonotone_count"] = len(block["adjust_nonmonotone_cases"])
+    return block
 
 
 def evaluate_tool_retrieval(dataset_path: Path = DEFAULT_DATASET, *, permutations: int = TOOL_RETRIEVAL_PERMUTATIONS,
@@ -575,6 +714,9 @@ def evaluate_tool_retrieval(dataset_path: Path = DEFAULT_DATASET, *, permutation
         labels = [int(row["weak_ok"]) for row in test]
         stratified_calibration = fit_profile.stratified_metrics(predictions, labels, tiers, threshold=0.8)
         stratified_calibration["source"] = "calibration_cascade.test tiered by k-NN distance to validation rows"
+    clean_block = _clean_tool_retrieval(records, examples, cases, variants, observed)
+    order_invariance = _order_invariance(records, examples, cases)
+    truncation = _truncation_monotonicity(records, examples, cases, usage_counts, doc_vectors, query_vectors)
     return {
         "schema": TOOL_RETRIEVAL_SCHEMA,
         "scope": "Report-only offline comparison on eval/dataset.json hybrid_cases. Nothing is sent; no user data.",
@@ -588,6 +730,9 @@ def evaluate_tool_retrieval(dataset_path: Path = DEFAULT_DATASET, *, permutation
         "permutation_null": permutation_null,
         "familiarity_tiers": familiarity_tiers,
         "familiarity_stratified_calibration": stratified_calibration,
+        "clean": clean_block,
+        "order_invariance": order_invariance,
+        "truncation_monotonicity": truncation,
         "notes": [
             "A positive delta inside the permutation null quantiles (or p_value above 0.05) is reported as no_improvement.",
             "The permutation null shuffles each case's dense_rank list with random.Random(seed).",
@@ -1781,6 +1926,86 @@ def evaluate_hubness(*, k: int = 5) -> tuple[dict, int]:
     return diag, 0
 
 
+def evaluate_bandit_reward() -> dict:
+    """Offline, send-free report of Hydra relative reward shaping on synthetic groups.
+
+    Checks group-mean cost/latency normalisation, the nonzero-group gate, zero
+    denominators, the [0, 1] clamp, skipped shaping when the group is below
+    min_group or a cost/latency is missing, critical-path latency, and
+    equivalence of the legacy reward when lambda terms are zero.
+    """
+    lam_c = bandit.DEFAULT_LAMBDA_COST
+    lam_l = bandit.DEFAULT_LAMBDA_LATENCY
+    # Group with costs 1 and 3, equal latency: ratios 0.5 and 1.5.
+    mean_cost = (1.0 + 3.0) / 2.0
+    shaped = [bandit.relative_reward(base_reward=1.0, cost_usd=cost, latency_ms=100.0,
+                                     mean_cost=mean_cost, mean_latency=100.0, group_has_success=True,
+                                     lambda_cost=lam_c, lambda_latency=lam_l)
+              for cost in (1.0, 3.0)]
+    expected_shaped = [round(1.0 - (lam_c * 0.5 + lam_l * 1.0), 6),
+                       round(1.0 - (lam_c * 1.5 + lam_l * 1.0), 6)]
+    ratios = [round(cost / mean_cost, 6) for cost in (1.0, 3.0)]
+    # All-failed group: no penalty even with large lambdas.
+    gate_off = [bandit.relative_reward(base_reward=0.0, cost_usd=cost, latency_ms=100.0,
+                                       mean_cost=mean_cost, mean_latency=100.0, group_has_success=False,
+                                       lambda_cost=0.5, lambda_latency=0.5)
+                for cost in (1.0, 3.0)]
+    zero_denom = bandit.relative_reward(base_reward=1.0, cost_usd=5.0, latency_ms=5.0,
+                                        mean_cost=0.0, mean_latency=0.0, group_has_success=True,
+                                        lambda_cost=1.0, lambda_latency=1.0)
+    clamped = bandit.relative_reward(base_reward=0.05, cost_usd=10.0, latency_ms=100.0,
+                                     mean_cost=1.0, mean_latency=100.0, group_has_success=True,
+                                     lambda_cost=1.0, lambda_latency=1.0)
+    rows = [
+        {"group_digest": "g1", "ts": 1000, "cost_usd": 1.0, "latency_ms": 100.0, "reward": 1.0},
+        {"group_digest": "g1", "ts": 1001, "cost_usd": 3.0, "latency_ms": 300.0, "reward": 0.8},
+        {"group_digest": "g2", "ts": 1000, "cost_usd": 1.0, "latency_ms": 100.0, "reward": 0.0},
+    ]
+    stats = bandit.group_stats(rows, window_seconds=86400, now=1100)
+    stale = bandit.group_stats(rows, window_seconds=60, now=2000)
+    incomplete = bandit.group_stats(
+        rows + [{"group_digest": "g1", "ts": 1002, "cost_usd": None, "latency_ms": 100.0, "reward": 0.0}],
+        window_seconds=86400, now=1100)
+    legacy_samples = [bandit.relative_reward(base_reward=base, cost_usd=2.0, latency_ms=50.0,
+                                            mean_cost=2.0, mean_latency=50.0, group_has_success=True,
+                                            lambda_cost=0.0, lambda_latency=0.0)
+                      for base in (0.0, 0.9, 1.0)]
+    stages = {"jev": 100.0, "gemini": 200.0, "embed": 50.0, "rerank": 80.0}
+    serial = bandit.critical_path_ms(stages)
+    parallel = bandit.critical_path_ms(stages, lanes=[["jev", "gemini"], ["embed"]])
+    checks = {
+        "ratios_match_group_mean": ratios == [0.5, 1.5],
+        "shaped_match_formula": shaped == expected_shaped,
+        "nonzero_gate_skips_penalty": gate_off == [0.0, 0.0],
+        "zero_denominator_no_penalty": zero_denom == 1.0,
+        "clamped_at_zero": clamped == 0.0,
+        "min_group_skips_singleton": stats["g2"]["count"] < 2 and stats["g2"]["nonzero"] is False,
+        "window_excludes_stale": stale == {},
+        "incomplete_cost_blocks_shaping": incomplete["g1"]["cost_complete"] is False,
+        "legacy_equivalent_with_zero_lambdas": legacy_samples == [0.0, 0.9, 1.0],
+        "critical_path_serial_is_sum": serial == 430.0,
+        "critical_path_parallel_uses_max": parallel == 330.0,
+    }
+    return {
+        "schema": BANDIT_REWARD_SCHEMA,
+        "scope": "Report-only offline check of Hydra Eq.(2)/(4)/(5) relative reward shaping on synthetic "
+                 "groups. Sends nothing; no user data.",
+        "reward_model": "relative_usd_latency",
+        "lambdas": {"lambda_cost": lam_c, "lambda_latency": lam_l},
+        "group_example": {"mean_cost": mean_cost, "ratios": ratios, "shaped_rewards": shaped,
+                          "group_stats": stats["g1"]},
+        "legacy_equivalence": {"base_rewards": [0.0, 0.9, 1.0], "shaped": legacy_samples,
+                               "equivalent": legacy_samples == [0.0, 0.9, 1.0]},
+        "checks": checks,
+        "all_pass": all(checks.values()),
+        "notes": [
+            "A group needs at least min_group receipts within group_window_seconds; otherwise shaping is "
+            "skipped (reason singleton) and the base reward is applied unchanged.",
+            "Missing cost or latency skips shaping (cost_incomplete / latency_missing); no estimate is made.",
+        ],
+    }
+
+
 def _print_json(value) -> None:
     # ASCII-only JSON. The report can hold Hangul (perturbation texts, catalog
     # names), and print() stops with UnicodeEncodeError on a console whose code
@@ -1809,6 +2034,9 @@ def main(argv=None) -> int:
     mode.add_argument("--tool-retrieval", action="store_true",
                       help="Offline on/off comparison of usage_boost_cap, exact-name fast path and peak-rank "
                            "fusion on the tool_retrieval fixture, with a seeded permutation null. Sends nothing.")
+    mode.add_argument("--bandit-reward", action="store_true",
+                      help="Offline report of the opt-in relative_usd_latency bandit reward model on "
+                           "synthetic groups. Sends nothing.")
     parser.add_argument("--compare-fusion", metavar="LABELS.json",
                         help='Compare RRF and convex fusion on your labelled queries ([{"query": ..., '
                              '"gold": "tool.name"}, ...]) and your catalog. Sends nothing without --live.')
@@ -1832,6 +2060,9 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if (args.clip_weight is not None or args.switch_tau is not None) and not args.ope:
         parser.error("--clip-weight and --switch-tau require --ope")
+    if args.bandit_reward and (args.clip_weight is not None or args.switch_tau is not None
+                               or args.alpha != 0.05):
+        parser.error("--bandit-reward cannot be combined with --ope options")
     if not args.monitor and (args.error_target is not None or args.escalation_target is not None
                              or args.e_gamma is not None):
         parser.error("--e-gamma and target options require --monitor")
@@ -1839,8 +2070,14 @@ def main(argv=None) -> int:
         parser.error("--alpha requires --monitor or --ope")
     if args.alphas is not None and not args.compare_fusion:
         parser.error("--alphas requires --compare-fusion")
-    if args.compare_fusion and (args.telemetry or args.ope or args.monitor or args.hubness or args.tool_retrieval):
-        parser.error("--compare-fusion cannot be combined with --telemetry, --ope, --monitor, --hubness or --tool-retrieval")
+    if args.compare_fusion and (args.telemetry or args.ope or args.monitor or args.hubness or args.tool_retrieval
+                                or args.bandit_reward):
+        parser.error("--compare-fusion cannot be combined with --telemetry, --ope, --monitor, --hubness, "
+                     "--tool-retrieval or --bandit-reward")
+    if args.bandit_reward:
+        report = evaluate_bandit_reward()
+        _print_json(report)
+        return 0 if report["all_pass"] else 1
     if args.tool_retrieval:
         report = evaluate_tool_retrieval()
         _print_json(report)

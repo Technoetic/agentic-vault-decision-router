@@ -1,7 +1,7 @@
 # Decision Router
 
 <div align="center">
-  <a href="https://github.com/Technoetic/decision-router/releases/tag/v0.16.0"><img src="docs/art/release.svg" alt="v0.16.0 릴리스"></a>
+  <a href="https://github.com/Technoetic/decision-router/releases/tag/v0.17.0"><img src="docs/art/release.svg" alt="v0.17.0 릴리스"></a>
   <a href="docs/installation.md"><img src="docs/art/python.svg" alt="Python 3.10 이상 설치 안내"></a>
   <a href="https://github.com/Technoetic/decision-router/actions/workflows/test.yml"><img src="docs/art/checks.svg" alt="GitHub Actions 테스트 결과"></a>
 </div>
@@ -132,6 +132,10 @@ $$
   "decision_model": null,
   "specialty_routing": false,
   "conflict_tiebreaker": false,
+  "score_axes": false,
+  "score_bands": null,
+  "tool_adjust": false,
+  "content_key_order": false,
   "hybrid_search": true,
   "fusion": "rrf",
   "fusion_alpha": 0.5,
@@ -155,7 +159,7 @@ $$
   "daily_cost_cap_usd": null,
   "daily_bucket_caps": null,
   "budget_pacing": {"enabled": false, "step_size": 0.25, "max_threshold_drop": 0.15, "tail_quantile": 0.9, "tail_cost_guard": true},
-  "bandit": {"enabled": false, "discount": 1.0},
+  "bandit": {"enabled": false, "discount": 1.0, "reward_model": "legacy"},
   "calibration": {
     "quality_dial": "balanced",
     "cost_budget": null,
@@ -212,7 +216,7 @@ $$
 
 `epsilon`을 0보다 크게 하면 후보와 현재 정책이 갈리고 판단 강도가 현재 기준에서 `band` 안에 있을 때, 확률 `epsilon`으로 후보 행동을 실제로 취합니다. 재평가를 건너뛰거나 추가로 할 수 있으므로 비용과 품질이 실제로 바뀝니다. 갈리는 구간 전체에 지지가 생기려면 `band`를 두 기준의 차이 이상으로 정하세요. 비용 예산이나 하루 상한이 재평가를 막으면 그 사실을 `override`로 적고 성향점수를 비웁니다.
 
-기록을 직접 확인해 각 행에 숫자 `reward`(예: 최종 정답이면 1, 틀리면 0, 재평가 비용만큼 감점)를 붙인 뒤 `python -B -m decision_router.evaluate --ope rows.jsonl [--switch-tau 10.0]`을 실행하면 IPS·SNIPS·doubly robust·SWITCH-DR·PSIS-IPS 추정값, PSIS 꼬리 지수 `k_hat`(`<0.5` 양호, `<0.7` 주의, `>=0.7` 신뢰 불가), 온라인 예측 보상 모형 기반 anytime-valid 이득 구간 `gain_cs`, 보수적 승격 게이트 `promotion_gate`(`promote`/`hold`/`reject`), 강도 구간별 공변량 균형과 지지 부족(`covariate_balance.shortfall`)을 함께 출력합니다. 후보 행동이 실제 행동과 다른데 성향점수가 1인 행이 있으면 지지가 없는 반사실이라 추정값을 내지 않고 `unsupported_counterfactual_rows`로 보고합니다. 보상은 사용자가 정한 값이며, 기록되지 않은 교란이나 빠진 지지를 추정기가 고쳐 주지는 않습니다.
+기록을 직접 확인해 각 행에 숫자 `reward`(예: 최종 정답이면 1, 틀리면 0, 재평가 비용만큼 감점)를 붙인 뒤 `python -B -m decision_router.evaluate --ope rows.jsonl [--switch-tau 10.0]`을 실행하면 IPS·SNIPS·doubly robust·SWITCH-DR·PSIS-IPS 추정값, PSIS 꼬리 지수 `k_hat`(`<0.5` 양호, `<0.7` 주의, `>=0.7` 신뢰 불가), 온라인 예측 보상 모형 기반 anytime-valid 이득 구간 `gain_cs`, 보수적 승격 게이트 `promotion_gate`(`promote`/`hold`/`reject`), 강도 구간별 공변량 균형과 지지 부족(`covariate_balance.shortfall`)을 함께 출력합니다. 후보 행동이 실제 행동과 다른데 성향점수가 1인 행이 있으면 지지가 없는 반사실이라 추정값을 내지 않고 `unsupported_counterfactual_rows`로 보고합니다. 보상은 사용자가 정한 값이며, 기록되지 않은 교란이나 빠진 지지를 추정기가 고쳐 주지는 않습니다. 행에 선택 필드 `failure_kind`가 있으면 `infra`·`not_an_outcome` 행을 빼고 추정하며(`failure_breakdown`, `excluded_infra`) `policy` 행은 보상 0으로 강제하고, 같은 분모에서 실패를 0점으로 둔 `error_as_zero` 블록을 함께 냅니다. `--monitor` 행에 `flags`가 있으면 플래그 행을 오류 1로 강제한 `audit.clean_error_rate`와 `by_flag`를 더합니다.
 
 ### 태깅과 피드백
 
@@ -221,6 +225,10 @@ $$
 `bandit.enabled`를 켜면 첫 판단 모델을 Thompson 샘플링으로 고릅니다. 기본 암(arm)은 `["typesafe/jev-latest", "google/gemini-decision-1"]`이며, `bandit.arms`로 `typesafe/jev-latest`·`google/gemini-decision-1`·`perplexity/pplx-decider-v1.3` 중 서로 다른 2~3개 모델을 지정할 수 있습니다(3-암 구성에서 `pplx-decider-v1.3`은 비용 페널티 0, `jev-latest`는 0.5배, `gemini-decision-1`은 1배로 반영되며, `[pplx-decider-v1.3, jev-latest]` 2-암 구성에서는 `jev-latest`가 1배입니다; 발급 시점의 페널티가 영수증에 고정됩니다). 첫 판단을 직접 확인한 경우에만 `[feedback: …]`의 코드를 사용하세요. 저장소에서 `python -B -m decision_router.feedback RECEIPT correct` 또는 `python -B -m decision_router.feedback RECEIPT incorrect`를 실행합니다. 코드는 한 번만 쓰며 최대 30일, 최근 미처리 4,096건까지 유지합니다. 모델 간 합의나 검토 생략으로 자동 보상하지 않습니다.
 
 `bandit.discount`(0.5~1)를 1보다 작게 지정하면 피드백을 하나 반영할 때마다 이전 피드백의 가중치에 이 값을 곱해 최근 결과를 더 크게 반영합니다. 기본값 1은 모든 피드백을 같은 가중치로 유지하는 기존 동작입니다. 원래 집계는 그대로 남으므로 값을 1로 돌리면 이전 방식의 통계로 돌아갑니다.
+
+`bandit.reward_model`을 `"relative_usd_latency"`로 지정하면(Hydra Eq.(2)/(4)/(5) 패턴을 라우터 단위로 옮긴 선택 기능, 기본값 `"legacy"`) 정답·오답 기본 보상에서 그룹 평균 대비 비용과 지연을 뺍니다: `r̃ = clamp01(r − gate · (lambda_cost · C / mean_g(C) + lambda_latency · L / mean_g(L)))`. `C`는 `cost_prices`로 계산한 단일 달러 비용(`cost_usd` 합계, 그중 EMBED/RERANK 몫을 `tool_cost_usd`로 분리)이고, `L`은 텔레메트리 `stages[*].ms` 실측값의 임계 경로 지연입니다(현재처럼 단계가 직렬이면 합, 병렬 레인이 주어지면 레인별 `max`). 분모가 0이면 해당 페널티는 0입니다. `gate`는 같은 그룹에 보상이 0보다 큰 영수증이 있을 때만 1이라 전원 실패한 그룹은 공제하지 않습니다. 그룹은 로컬 무작위 salt(`reward_salt`)로 키드 해시한 `group_digest`(준비된 상태의 경계와 질문 종류만 사용)로 묶으며 프롬프트 원문·답변·도구명·호스트 ID는 저장하지 않습니다. `lambda_cost`·`lambda_latency`(0~1, 기본 0.1), `group_window_seconds`(60~86400, 기본 86400), `min_group`(2~16, 기본 2)을 정합니다. 그룹 크기가 `min_group` 미만(`singleton`), 가격이 없거나 비용이 불완전(`cost_incomplete`), 지연 측정값이 없음(`latency_missing`)이면 추정하지 않고 정형을 건너뛰어(`reward_shaping: "not_applied"`) 기본 보상을 씁니다. 오프라인 확인은 `python -B -m decision_router.evaluate --bandit-reward`(스키마 `avdr.bandit-reward/1`, 외부 전송 없음)입니다.
+
+장애를 `failure_kind`(`none`·`infra`·`policy`·`not_an_outcome`)로 나눕니다. `infra`(전송 실패·속도 제한·HTTP 오류·인증 실패·보내기 전 타임아웃)는 밴딧 학습에서 제외하고, `policy`(보낸 뒤 타임아웃·`send_unknown`·잘못된 응답)는 보상 0으로 학습하며, `not_an_outcome`(로컬 상한·예산 생략·설정 오류)은 결과도 실패도 아닙니다. `python -B -m decision_router.feedback RECEIPT infra-error`는 영수증을 소비하되 학습에 반영하지 않고 `excluded_feedback`에만 세며, `policy-error`는 보상 0을 적용합니다(기존 `correct`·`incorrect` 유지). `shadow_policy` 기록에는 실패 시 선택 필드 `failure_kind`·`failure_code`가 붙고, `evaluate --ope`에서는 `infra`·`not_an_outcome` 행을 추정에서 빼 `failure_breakdown`·`excluded_infra`로 보고하며 `policy` 행은 보상 0으로 강제합니다. `error_as_zero` 블록은 같은 분모를 유지한 채 실패 행을 0점으로 둔 추정치입니다. `--monitor` 행에 `failure_kind`나 `flags`가 있으면 `failure_breakdown`·`error_as_zero`, `audit` 블록이 더해집니다.
 
 ### 도구 검색과 카탈로그 점검
 
@@ -239,6 +247,10 @@ $$
 - `rerank_min_score`로 후보가 모두 빠지면 기권 문구에 최고 점수, 기준, 비교한 후보 수를 넣고, 맞는 도구가 없다는 증거가 아니라고 밝힙니다. 예: `No matching catalog tool (abstained: best 0.4 < min 0.95 over 3 candidates; not proof that no suitable tool exists); handle directly without fabricating tool calls.` 이 설정을 쓰지 않으면 문구는 그대로입니다.
 - `tool_provenance`를 켜면 후보마다 `found_by`가 붙습니다. `dense`는 임베딩 순위만으로, `dense+bm25`는 의도 표지의 핵심어나 선택 구간의 낱말이 BM25 색인에서도 일치한 후보입니다. 직접 지정한 후보는 `named`, 카탈로그 전체를 재정렬한 경우는 `catalog`입니다. 두 근거를 하나의 점수로 합쳐 표시하지 않습니다.
 - `catalog_lint`는 도구 이름과 설명에서 “항상 이 도구를 사용”, “most effective function”처럼 도구를 설명하는 대신 선택하는 쪽에 지시하거나 자신을 최상급으로 내세우는 문구를 찾습니다. `flag`는 해당 후보에 `flags`를 붙이고, `drop`은 임베딩 전에 후보에서 제외한 뒤 제외한 수를 알립니다. 기본값은 `off`입니다.
+- `score_axes: true`(기본 false, via-align 패턴)는 정렬 순서를 바꾸지 않고 각 제안에 관련도 `score`와 길이 보정 점수 `score_z = (score − m(L)) / (0.5 · m(L))`, `len_chars`, `axis_band`를 나란히 붙입니다. `m(L)`은 `score_axes`를 켠 실행에서만 로컬에 쌓는 `(설명 길이, 재정렬 점수)` 표본(숫자만, 최대 500건, `score_axes_samples.json`)에서 만든 선형 보간표이며 표본이 20건 미만이거나 길이 구간이 하나면 `score_z`는 `null`, 밴드는 `unknown`입니다. 밴드는 `score + z` 합을 `score_bands: {"high": …, "medium": …}`와 비교한 3단계(`high`/`medium`/`low`)이고 임계값을 정하지 않으면 `uncalibrated`입니다(via-align의 단백질 점수용 20/12 상수는 이식하지 않았습니다). `score` 순위와 `z` 순위가 어긋나면 `meta.score_axes.disagreement: true`와(`report_detail`이면) 고정 각주가 붙습니다. `meta`에는 숫자와 고정 문자열만 남깁니다.
+- `tool_adjust`(기본 false, 또는 `{"enabled": true, "max_neighbors": 16, "max_rank_drop": 1, "max_score_drop_ratio": 0.1, "vote_weight": 0.2}`)는 현재 질의의 후보(최대 25개)와 이미 계산·캐시된 문서 벡터만으로 `query → 이웃 → 히트` 제3자 투표를 계산해 재정렬 입력 순서를 보정합니다. 경로 강도는 약한 링크 `min(cos(q,c), cos(c,h))`(0 미만은 0)이고 히트마다 가장 강한 `max_neighbors` 경로를 씁니다. `max_rank_drop`칸 넘게 내려가거나 조정 점수가 `max_score_drop_ratio` 넘게 떨어지는 후보는 원래 점수를 유지하고 `guard_blocked`에 셉니다. `meta.tool_adjust`는 `applied`, `voted_neighbors`, `changed_positions`, `guard_blocked` 숫자만 남기며, 재정렬 점수 자체는 건드리지 않습니다. 근거가 아직 없는 도메인 유추이므로 기본 꺼짐입니다.
+- `content_key_order: true`(기본 false)는 동점 타이브레이커를 설정 배열 순서 대신 항목 내용(`name`, `description`, `examples`, `body`)의 정규화 JSON SHA-256 키(같으면 이름)로 바꿉니다. 카탈로그 배열 순서·시간·스레드와 무관하게 같은 순위가 나옵니다.
+- `python -B -m decision_router.evaluate --tool-retrieval`은 기존 변형 수치를 유지하면서 `clean`(감사 플래그 행을 0점 처리하되 분모 유지; `query_names_answer`, `exact_name_shortcut`), `order_invariance`(카탈로그 배열 20회 셔플, `content_key_order` 켜짐 불일치 0), `truncation_monotonicity`(후보 상한 k와 표시 수 m 축소 시 접두사 보존; 기본 경로 불일치 0, usage boost·`tool_adjust` 비단조 사례는 관찰값) 블록을 더합니다. 모두 보고 전용입니다.
 
 > [!CAUTION]
 > `catalog_lint`는 알려진 문구 유형을 찾는 정규식 검사입니다. 다르게 표현했거나 검사를 피하도록 다듬은 설명은 통과할 수 있으므로, 출처를 모르는 도구 설명을 안전하게 만들어 주지 않습니다. 정상 설명이 표시되면 문구를 고치거나 `flag`로 두고 직접 확인하세요.
@@ -270,7 +282,7 @@ python -B -m decision_router.gate
 | `decision_router.gate` | 인증의 정의가 담긴 `spec.py`, 게이트, 기본 검증 테스트의 SHA-256이 `SPEC_LOCK.sha256`과 같은지, `spec.py`가 `fractions.Fraction` 외에는 가져오지 않는지 확인합니다. 깨끗한 인터프리터에서 명세를 불러와 예시 인증서 13개(판정마다 하나, 보조 함수의 조기 반환마다 하나)를 확인하면서 세 가지를 봅니다. 실제로 적재되는 모듈이 예상한 두 개뿐인지, `spec.py`의 실행 가능한 문장이 모두 한 번 이상 실행됐는지(`sys.settrace`), 확인하는 동안 PEP 578 감사 이벤트가 하나도 없는지입니다. 정적 검사와 적재 검사가 다르면 적재 검사를 따릅니다. 문장이 한 번 실행됐다고 모든 입력에서 옳다는 뜻은 아니고, 감사 훅은 감사 대상 동작만 보므로 격리 장치가 아닙니다. |
 | `description_lint` | 정상 설명 26건이 표시되지 않고, 조작 문구를 넣은 설명 12건이 모두 표시되는지 확인합니다. |
 
-`calibration_cascade.bootstrap`의 구간, `calibration_cascade.exact_interval`, `tool_retrieval.convex_fusion_diagnostic`, `certified_threshold.simulation.monte_carlo`, `perturbation_robustness`는 보고만 하고 통과 여부에는 반영하지 않습니다. `evaluate`의 JSON은 ASCII로만 출력하므로 한글은 `\uXXXX` 형태로 보이고, JSON으로 읽으면 원래 글자가 됩니다.
+`calibration_cascade.bootstrap`의 구간, `calibration_cascade.exact_interval`, `tool_retrieval.convex_fusion_diagnostic`, `certified_threshold.simulation.monte_carlo`, `perturbation_robustness`, `tool_retrieval`의 `clean`·`order_invariance`·`truncation_monotonicity`와 `evaluate --bandit-reward` 보고는 통과 여부에는 반영하지 않습니다. `evaluate`의 JSON은 ASCII로만 출력하므로 한글은 `\uXXXX` 형태로 보이고, JSON으로 읽으면 원래 글자가 됩니다.
 
 - `exact_interval`은 같은 24행 정확도의 Clopper-Pearson 95% 구간입니다(23/24이면 0.789~0.999). 이 크기에서는 백분위 부트스트랩 구간이 실제 정확도를 95%보다 적게 포함합니다.
 - `monte_carlo`는 모의 실험 300회의 위반율에 몬테카를로 표준오차, 단측 95% Clopper-Pearson 상한, 표준오차 0.01에 필요한 반복 수, 시드, Python 판과 플랫폼을 붙입니다. 위반이 15회이면 표준오차 0.0126, 상한 0.076입니다. 다른 기기와는 정수 개수, 검사기 판정, `portable_counts_sha256`만 비교하세요. 부동소수점 값은 플랫폼마다 마지막 자리가 다를 수 있습니다.
@@ -288,7 +300,7 @@ python -B -m decision_router.gate
 
 **유료 API 검사**는 `python -B -m decision_router.evaluate --live`로 따로 실행합니다. 개인 설정과 저장 상태를 격리하고 고정된 공개 예문 8건에 최대 20회 요청합니다. 종료 코드 0은 측정 완료를 뜻하며, 기대 결과와 일치했는지는 `all_pass`와 각 문항의 `passed`로 확인합니다. `--compare-fusion`과 함께 쓴 `--live`는 공개 예문 대신 비교에 빠진 벡터만 요청합니다.
 
-[GitHub Actions 실행 기록](https://github.com/Technoetic/decision-router/actions/workflows/test.yml) · [v0.16.0 릴리스 노트](docs/releases/v0.16.0.md) · [참고 문헌](docs/references.md) · [참고 문헌과 다른 점](docs/deviations.md)
+[GitHub Actions 실행 기록](https://github.com/Technoetic/decision-router/actions/workflows/test.yml) · [v0.17.0 릴리스 노트](docs/releases/v0.17.0.md) · [참고 문헌](docs/references.md) · [참고 문헌과 다른 점](docs/deviations.md)
 
 <details>
 <summary><strong>라우터 소스와 파일별 역할</strong></summary>
@@ -297,7 +309,7 @@ python -B -m decision_router.gate
 ```text
 decision_router/    ← 라우터 패키지 (Python 3.10+ 표준 라이브러리 전용)
 ├── __init__.py     ← 파이썬 패키지 선언
-├── bandit.py       ← 첫 모델 선택, 검증된 피드백 집계와 선택적 감쇠
+├── bandit.py       ← 첫 모델 선택, 검증된 피드백 집계, 선택적 감쇠·그룹 상대 비용·지연 보상
 ├── cache.py        ← 검증형 결정 캐시, 서킷브레이커, 비민감 원격계측, 하루/3-버킷 상한·Dual Mirror Descent 페이싱
 ├── calibration.py  ← 마진·엔트로피, PAVA 등단조 보정, 캐스케이드 합의 중재, 재평가 기준 인증
 ├── catalog.py      ← 도구 카탈로그, TDWA·BM25 융합, CSLS/QB-Norm 허브니스 완화·진단, 설명 점검, BLOB 캐시

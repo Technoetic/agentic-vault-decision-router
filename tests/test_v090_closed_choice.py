@@ -255,7 +255,7 @@ TELEMETRY_FLAGS = frozenset({"escalated", "agreed", "abstained", "cache_hit", "c
                              "tiebreaker", "tiebreaker_consensus"})
 TELEMETRY_NUMBERS = frozenset({"ts", "latency_ms", "strength", "margin", "cost_usd", "threshold", "lint_flagged"})
 TOKEN_KEYS = frozenset({"input_tokens", "output_tokens", "prompt_tokens", "total_tokens"})
-TELEMETRY_KEYS = frozenset({"stages", "usage"}) | frozenset(TELEMETRY_WORDS) | TELEMETRY_FLAGS | TELEMETRY_NUMBERS
+TELEMETRY_KEYS = frozenset({"stages", "usage", "score_axes", "tool_adjust"}) | frozenset(TELEMETRY_WORDS) | TELEMETRY_FLAGS | TELEMETRY_NUMBERS
 # cache._clean_stages and cache._stage_status_ok: fixed stage names and status words.
 STAGE_KEYS = frozenset({"embed", "rerank", "jev", "gemini", "wiz", "pplx"})
 STAGE_STATUS = re.compile(r"ok|unavailable:budget|not_attempted:local_cap|failed:(?:%s)"
@@ -717,6 +717,26 @@ class _Offline(unittest.TestCase):
             for count in value.values():
                 self.assertIs(type(count), int)
                 self.assertGreaterEqual(count, 0)
+        elif key == "score_axes":
+            # v0.17.0: numeric parallel-axis report (disagreement flag, counts only).
+            self.assertIsInstance(value, dict)
+            self.assertLessEqual(set(value), {"disagreement", "z_items", "band_counts"})
+            self.assertIs(type(value.get("disagreement")), bool)
+            self.assertIs(type(value.get("z_items")), int)
+            self.assertIsInstance(value.get("band_counts"), dict)
+            self.assertLessEqual(set(value["band_counts"]),
+                                 {"high", "medium", "low", "unknown", "uncalibrated"})
+            for count in value["band_counts"].values():
+                self.assertIs(type(count), int)
+                self.assertGreaterEqual(count, 0)
+        elif key == "tool_adjust":
+            # v0.17.0: third-party vote adjustment counters only.
+            self.assertIsInstance(value, dict)
+            self.assertLessEqual(set(value), {"applied", "voted_neighbors", "changed_positions",
+                                              "guard_blocked"})
+            self.assertIs(type(value.get("applied")), bool)
+            for name in ("voted_neighbors", "changed_positions", "guard_blocked"):
+                self.assertIs(type(value.get(name)), int)
         elif key in TELEMETRY_WORDS:
             self.assertIsInstance(value, str, key)
             self.assertIn(value, TELEMETRY_WORDS[key], key)

@@ -28,12 +28,18 @@ No code is copied and no dependency is added.
 
 import math
 
+from .shadow import FAILURE_KINDS
+
 
 SCHEMA = "avdr.confidence-sequence/1"
 EDETECTOR_SCHEMA = "avdr.e-detector/1"
 DRIFT_SCHEMA = "avdr.feature-drift/1"
 DEFAULT_ALPHA = 0.05
 DEFAULT_E_GAMMA = 0.01
+# Fixed vocabulary of audit flags for evaluation and rate rows (v0.17.0).
+# Every flag is derived from local rules or supplied fields; no extra model call.
+AUDIT_FLAGS = ("query_names_answer", "exact_name_shortcut", "catalog_lint",
+               "delimiter_spoof", "pii_or_secret_leak", "user_flagged")
 GRID_POINTS = 201
 MIN_DRIFT_ROWS = 20
 DRIFT_TVD_WARNING = 0.25
@@ -339,7 +345,8 @@ def triage_alert(*, cs_alert: bool = False, changepoint_alert: bool = False,
                  budget_override_rate: float | None = None,
                  model_alias_unpinned: bool = False,
                  independent_runs: int | None = None,
-                 min_independent_runs: int = 3) -> dict:
+                 min_independent_runs: int = 3,
+                 audit_flags: int | None = None) -> dict:
     """Classify a monitoring alert before escalating it to an unexplained failure.
 
     Follows the AstroQ revisit/needs_confirmation pattern and BioQ's
@@ -365,6 +372,12 @@ def triage_alert(*, cs_alert: bool = False, changepoint_alert: bool = False,
         if type(independent_runs) is not int or independent_runs < 0:
             raise ValueError("independent_runs must be a non-negative integer")
         checks.append({"check": "low_independent_runs", "matched": independent_runs < min_independent_runs})
+    if audit_flags is not None:
+        if type(audit_flags) is not int or audit_flags < 0:
+            raise ValueError("audit_flags must be a non-negative integer")
+        # An explanation candidate only: flagged rows can explain an alert
+        # without changing how the alert itself is computed.
+        checks.append({"check": "audit_flags", "matched": audit_flags > 0})
     triggered = bool(cs_alert or changepoint_alert)
     matched = [entry["check"] for entry in checks if entry["matched"]]
     if not triggered:
@@ -497,6 +510,14 @@ def summarize_rates(rows, *, alpha: float = DEFAULT_ALPHA,
     ``1 - alpha`` under the usual conditional-mean assumptions. When targets
     are supplied, a betting E-detector checks for upward changepoints alongside
     the confidence sequence and triages alerts before marking them unexplained.
+
+    Optional v0.17.0 fields on dict rows: ``failure_kind`` (none | infra |
+    policy | not_an_outcome) adds ``failure_breakdown`` and an
+    ``error_as_zero`` error-rate sequence that counts infra and policy rows as
+    errors over the same denominator; ``flags`` (a list from ``AUDIT_FLAGS``)
+    adds ``audit: {flagged_rows, flagged_rate, by_flag, clean_error_rate}``
+    with flagged rows forced to error=1 and the denominator kept. Rows without
+    either field give the unchanged v0.16.0 report.
     """
     alpha = _validate_alpha(alpha)
     if e_gamma is not None:
@@ -507,16 +528,36 @@ def summarize_rates(rows, *, alpha: float = DEFAULT_ALPHA,
         raise ValueError("too many rows")
     errors = []
     escalations = []
+    failure_kinds = []
+    flags_by_row = []
     for row in rows:
-        if isinstance(row, dict) and set(row) == {"error", "escalated"}:
-            row = (row["error"], row["escalated"])
-        if not isinstance(row, (list, tuple)) or len(row) != 2:
+        if isinstance(row, dict):
+            extra = set(row) - {"error", "escalated", "failure_kind", "flags"}
+            if extra or "error" not in row or "escalated" not in row:
+                raise ValueError("rows must be [error, escalated] pairs")
+            failure_kind = row.get("failure_kind")
+            if failure_kind is not None and failure_kind not in FAILURE_KINDS:
+                raise ValueError("failure_kind must be none, infra, policy or not_an_outcome")
+            row_flags = row.get("flags")
+            if row_flags is None:
+                row_flags = []
+            if (not isinstance(row_flags, (list, tuple))
+                    or any(not isinstance(flag, str) or flag not in AUDIT_FLAGS for flag in row_flags)):
+                raise ValueError("flags must be a list of known audit flags")
+            pair = (row["error"], row["escalated"])
+            failure_kinds.append(failure_kind or "none")
+            flags_by_row.append(tuple(dict.fromkeys(row_flags)))
+        else:
+            pair = row
+            failure_kinds.append("none")
+            flags_by_row.append(())
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
             raise ValueError("rows must be [error, escalated] pairs")
-        for value in row:
+        for value in pair:
             if type(value) is not bool and (type(value) is not int or value not in (0, 1)):
                 raise ValueError("error and escalated must be true/false or 1/0")
-        errors.append(int(row[0]))
-        escalations.append(int(row[1]))
+        errors.append(int(pair[0]))
+        escalations.append(int(pair[1]))
     per_sequence_alpha = alpha / 2.0
     error_summary = summarize_sequence(errors, alpha=per_sequence_alpha, target=error_target)
     escalation_summary = summarize_sequence(
@@ -532,6 +573,40 @@ def summarize_rates(rows, *, alpha: float = DEFAULT_ALPHA,
                  "target; it does not change routing or recalibrate anything."),
     }
     active_targets = int(error_target is not None) + int(escalation_target is not None)
+    has_failure = any(kind != "none" for kind in failure_kinds)
+    flagged_rows = sum(1 for row_flags in flags_by_row if row_flags)
+    audit_info = None
+    if has_failure:
+        breakdown = {kind: 0 for kind in FAILURE_KINDS}
+        for kind in failure_kinds:
+            breakdown[kind] += 1
+        result["failure_breakdown"] = breakdown
+        # Error-as-zero: infra and policy failures count as errors over the same
+        # denominator (Hydra section 7.1); rows are not dropped.
+        forced = 0
+        errors_eaz = []
+        for error, kind in zip(errors, failure_kinds):
+            extra_error = error == 0 and kind in ("infra", "policy")
+            forced += int(extra_error)
+            errors_eaz.append(int(error == 1 or extra_error))
+        eaz = summarize_sequence(errors_eaz, alpha=per_sequence_alpha, target=error_target)
+        eaz["forced_rows"] = forced
+        result["error_as_zero"] = eaz
+    if flagged_rows:
+        by_flag = {flag: 0 for flag in AUDIT_FLAGS}
+        for row_flags in flags_by_row:
+            for flag in row_flags:
+                by_flag[flag] += 1
+        errors_clean = [int(error == 1 or bool(row_flags))
+                        for error, row_flags in zip(errors, flags_by_row)]
+        clean_summary = summarize_sequence(errors_clean, alpha=per_sequence_alpha, target=error_target)
+        audit_info = {
+            "flagged_rows": flagged_rows,
+            "flagged_rate": round(flagged_rows / len(rows), 6),
+            "by_flag": by_flag,
+            "clean_error_rate": clean_summary,
+        }
+        result["audit"] = audit_info
     if active_targets:
         gamma_total = DEFAULT_E_GAMMA if e_gamma is None else e_gamma
         per_detector_gamma = gamma_total / active_targets
@@ -556,5 +631,6 @@ def summarize_rates(rows, *, alpha: float = DEFAULT_ALPHA,
             budget_override_rate=ctx.get("budget_override_rate"),
             model_alias_unpinned=bool(ctx.get("model_alias_unpinned", False)),
             independent_runs=ctx.get("independent_runs"),
+            audit_flags=flagged_rows if flagged_rows else None,
         )
     return result

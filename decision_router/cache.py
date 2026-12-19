@@ -24,6 +24,7 @@ TELEMETRY_ALLOWLIST = frozenset({
     "budget_stop", "cost_incomplete", "fallback_error", "requested_model",
     "threshold", "threshold_source", "script", "lint_flagged", "stages",
     "tiebreaker", "tiebreaker_model", "tiebreaker_consensus",
+    "score_axes", "tool_adjust",
 })
 STAGE_KEYS = ("embed", "rerank", "jev", "gemini", "wiz", "pplx")
 SKIP_REASONS = frozenset({"cache_hit", "circuit_open", "cost_budget", "deadline"})

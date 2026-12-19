@@ -4,6 +4,26 @@ Release notes for each version live in [`docs/releases/`](docs/releases/).
 This file is an index; the linked note is the record of what changed, what
 was verified, and what the limits are.
 
+## v0.17.0
+
+- Absorbed Perplexity Hydra patterns (all opt-in, default behaviour and
+  `avdr.*` schemas unchanged): `bandit.reward_model: "relative_usd_latency"`
+  with group-mean cost/latency normalisation, nonzero-group gate and
+  critical-path latency; `failure_kind` taxonomy
+  (`infra`/`policy`/`not_an_outcome`) with `feedback` `infra-error` and
+  `policy-error` labels, shadow-row classification and error-as-zero
+  `--ope`/`--monitor` blocks; anti-cheat `AUDIT_FLAGS` with denominator-
+  preserving `clean_*` tool-retrieval and monitor metrics; new
+  `evaluate --bandit-reward` report (`avdr.bandit-reward/1`).
+- Absorbed Anthropic `via-align` retrieval patterns (opt-in): `score_axes`
+  parallel `score`/length-adjusted `z` axes with disagreement warning and
+  `uncalibrated`-by-default bands, `tool_adjust` third-party via vote with
+  rank-drop/score-drop guards, `content_key_order` content-hash tie-breaking,
+  and report-only `clean`, `order_invariance`, `truncation_monotonicity`
+  blocks in `evaluate --tool-retrieval`.
+- Step-budget milestone metadata (issue item 1-4) is deferred to the roadmap.
+- Details: [docs/releases/v0.17.0.md](docs/releases/v0.17.0.md)
+
 ## v0.16.0
 
 - Added 6th model route `perplexity/pplx-decider-v1.3` over BizRouter
