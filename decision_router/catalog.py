@@ -39,6 +39,13 @@ HUBNESS_MODES = ("off", "csls", "qbnorm")
 HUBNESS_SCHEMA = "avdr.hubness/1"
 MAX_CONFIG_BYTES = 131072
 SHORTLIST_SIZE = 25
+# v0.17.0 via-align additions (all opt-in).
+SCORE_AXES_MIN_SAMPLES = 20
+SCORE_AXES_SAMPLES_FILE = "score_axes_samples.json"
+SCORE_AXES_MAX_SAMPLES = 500
+TOPIC_BAND_LABELS = ("high", "medium", "low", "unknown", "uncalibrated")
+TOOL_ADJUST_DEFAULTS = {"max_neighbors": 16, "max_rank_drop": 1, "max_score_drop_ratio": 0.1,
+                        "vote_weight": 0.2}
 _CONFIG_RANGE = f"a UTF-8 JSON object of at most {MAX_CONFIG_BYTES} bytes"
 # Never name the entry: a catalog entry is rejected exactly when private text is found in it.
 _ENTRY_RANGE = (f"a list of at most 128 objects with unique names of {NAME_RULE} "
@@ -454,20 +461,29 @@ def bm25_scores(query: str, catalog: dict, *, examples=None, bodies=None,
     return scores
 
 
-def reciprocal_rank_fusion(dense_order: list[str], lexical_scores: dict[str, float], *, rrf_k: int = 60) -> list[str]:
+def reciprocal_rank_fusion(dense_order: list[str], lexical_scores: dict[str, float], *, rrf_k: int = 60,
+                           tie_keys: dict | None = None) -> list[str]:
     """Fuse dense and BM25 rankings using Cormack et al. (SIGIR 2009) Reciprocal Rank Fusion."""
-    positive_lex = [name for name, sc in sorted(lexical_scores.items(), key=lambda p: p[1], reverse=True) if sc > 0.0]
+    if tie_keys is not None:
+        positive_lex = [name for name, sc in sorted(lexical_scores.items(),
+                                                     key=lambda p: (-p[1], tie_keys.get(p[0], ""), p[0]))
+                        if sc > 0.0]
+    else:
+        positive_lex = [name for name, sc in sorted(lexical_scores.items(), key=lambda p: p[1], reverse=True)
+                        if sc > 0.0]
     if not positive_lex:
         return list(dense_order)
     fused = {name: 1.0 / (rrf_k + rank) for rank, name in enumerate(dense_order, start=1)}
     for rank, name in enumerate(positive_lex, start=1):
         fused[name] = fused.get(name, 0.0) + 1.0 / (rrf_k + rank)
     dense_pos = {name: idx for idx, name in enumerate(dense_order)}
+    if tie_keys is not None:
+        return sorted(dense_order, key=lambda name: (-fused[name], tie_keys.get(name, ""), name))
     return sorted(dense_order, key=lambda name: (-fused[name], dense_pos[name]))
 
 
 def convex_fusion(dense_order: list[str], dense_scores: dict[str, float], lexical_scores: dict[str, float], *,
-                  alpha: float = 0.5) -> list[str]:
+                  alpha: float = 0.5, tie_keys: dict | None = None) -> list[str]:
     """Rank by alpha * dense + (1 - alpha) * BM25 after min-max scaling each score list.
 
     Bruch, Gai and Ingber (arXiv:2210.11934) report that a convex combination of
@@ -486,12 +502,16 @@ def convex_fusion(dense_order: list[str], dense_scores: dict[str, float], lexica
 
     dense, lexical = scaled(dense_scores), scaled(lexical_scores)
     dense_pos = {name: idx for idx, name in enumerate(dense_order)}
+    if tie_keys is not None:
+        return sorted(dense_order,
+                      key=lambda name: (-(alpha * dense[name] + (1.0 - alpha) * lexical[name]),
+                                        tie_keys.get(name, ""), name))
     return sorted(dense_order,
                   key=lambda name: (-(alpha * dense[name] + (1.0 - alpha) * lexical[name]), dense_pos[name]))
 
 
 def peak_rank_fusion(dense_order: list[str], lexical_scores: dict[str, float], *,
-                     rrf_k: int = 60) -> list[str]:
+                     rrf_k: int = 60, tie_keys: dict | None = None) -> list[str]:
     """Order candidates by each tool's best rank across the dense and BM25 lists.
 
     Sum-based fusion dilutes a candidate that is ranked highly by one retriever
@@ -499,8 +519,13 @@ def peak_rank_fusion(dense_order: list[str], lexical_scores: dict[str, float], *
     arXiv:2601.07782 multi-step tool retrieval framing). Deterministic: ties
     keep dense order. No positive lexical score leaves dense order unchanged.
     """
-    positive_lex = [name for name, sc in sorted(lexical_scores.items(), key=lambda p: p[1], reverse=True)
-                    if sc > 0.0]
+    if tie_keys is not None:
+        positive_lex = [name for name, sc in sorted(lexical_scores.items(),
+                                                     key=lambda p: (-p[1], tie_keys.get(p[0], ""), p[0]))
+                        if sc > 0.0]
+    else:
+        positive_lex = [name for name, sc in sorted(lexical_scores.items(), key=lambda p: p[1], reverse=True)
+                        if sc > 0.0]
     if not positive_lex:
         return list(dense_order)
     dense_pos = {name: idx for idx, name in enumerate(dense_order)}
@@ -508,30 +533,44 @@ def peak_rank_fusion(dense_order: list[str], lexical_scores: dict[str, float], *
     for rank, name in enumerate(positive_lex, start=1):
         if name in dense_pos:
             best[name] = min(best.get(name, rank), rank)
+    if tie_keys is not None:
+        return sorted(dense_order, key=lambda name: (best.get(name, len(dense_order) + 1),
+                                                      tie_keys.get(name, ""), name))
     return sorted(dense_order, key=lambda name: (best.get(name, len(dense_order) + 1), dense_pos[name]))
 
 
 def fusion_order_scores(dense_order: list[str], dense_scores: dict[str, float],
                         lexical_scores: dict[str, float], *, fusion: str = "rrf", rrf_k: int = 60,
-                        alpha: float = 0.5) -> tuple[list[str], dict[str, float]]:
+                        alpha: float = 0.5, tie_keys: dict | None = None) -> tuple[list[str], dict[str, float]]:
     """Apply one fusion and return (order, fused scores) for usage boosting.
 
     The orders for "rrf" and "convex" match reciprocal_rank_fusion and
-    convex_fusion exactly; "peak" ranks by best rank.
+    convex_fusion exactly; "peak" ranks by best rank. With `tie_keys`, score
+    ties break by content key instead of the configured array order.
     """
     if fusion not in FUSIONS:
         raise ValueError("invalid fusion")
-    positive_lex = sorted(((name, sc) for name, sc in lexical_scores.items() if sc > 0.0),
-                          key=lambda p: p[1], reverse=True)
+    if tie_keys is not None:
+        positive_lex = sorted(((name, sc) for name, sc in lexical_scores.items() if sc > 0.0),
+                              key=lambda p: (-p[1], tie_keys.get(p[0], ""), p[0]))
+    else:
+        positive_lex = sorted(((name, sc) for name, sc in lexical_scores.items() if sc > 0.0),
+                              key=lambda p: p[1], reverse=True)
     if not positive_lex:
         return list(dense_order), {name: float(dense_scores.get(name, 0.0)) for name in dense_order}
     dense_pos = {name: idx for idx, name in enumerate(dense_order)}
+
+    def secondary(name):
+        if tie_keys is not None:
+            return (tie_keys.get(name, ""), name)
+        return dense_pos[name]
+
     if fusion == "peak":
         best = {name: rank for rank, name in enumerate(dense_order, start=1)}
         for rank, (name, _) in enumerate(positive_lex, start=1):
             if name in dense_pos:
                 best[name] = min(best.get(name, rank), rank)
-        order = sorted(dense_order, key=lambda name: (best.get(name, len(dense_order) + 1), dense_pos[name]))
+        order = sorted(dense_order, key=lambda name: (best.get(name, len(dense_order) + 1), secondary(name)))
         return order, {name: 1.0 / best.get(name, len(dense_order) + 1) for name in order}
     if fusion == "convex":
         def scaled(scores):
@@ -541,17 +580,17 @@ def fusion_order_scores(dense_order: list[str], dense_scores: dict[str, float],
             return {name: ((scores.get(name, 0.0) - low) / span if span > 0 else 0.0) for name in dense_order}
         dense, lexical = scaled(dense_scores), scaled(lexical_scores)
         scores = {name: alpha * dense[name] + (1.0 - alpha) * lexical[name] for name in dense_order}
-        order = sorted(dense_order, key=lambda name: (-scores[name], dense_pos[name]))
+        order = sorted(dense_order, key=lambda name: (-scores[name], secondary(name)))
         return order, scores
     fused = {name: 1.0 / (rrf_k + rank) for rank, name in enumerate(dense_order, start=1)}
     for rank, (name, _) in enumerate(positive_lex, start=1):
         fused[name] = fused.get(name, 0.0) + 1.0 / (rrf_k + rank)
-    order = sorted(dense_order, key=lambda name: (-fused[name], dense_pos[name]))
+    order = sorted(dense_order, key=lambda name: (-fused[name], secondary(name)))
     return order, fused
 
 
 def apply_usage_boost(order: list[str], fused_scores: dict[str, float], usage_counts: dict | None, *,
-                      cap: float = 0.0) -> tuple[list[str], dict]:
+                      cap: float = 0.0, tie_keys: dict | None = None) -> tuple[list[str], dict]:
     """Add a bounded local-usage boost to the top 20 candidates only.
 
     The total boost never exceeds ``cap * best_fused_score``, so personalization
@@ -586,13 +625,20 @@ def apply_usage_boost(order: list[str], fused_scores: dict[str, float], usage_co
         total_boost = limit
     scores = {name: float(fused_scores.get(name, 0.0)) + boosts.get(name, 0.0) for name in order}
     positions = {name: idx for idx, name in enumerate(order)}
-    boosted_order = sorted(order, key=lambda name: (-scores[name], positions[name]))
+    if tie_keys is not None:
+        boosted_order = sorted(order, key=lambda name: (-scores[name], tie_keys.get(name, ""), name))
+    else:
+        boosted_order = sorted(order, key=lambda name: (-scores[name], positions[name]))
     info.update(applied=True, boosted=len(boosts), total_boost=round(total_boost, 12))
     return boosted_order, info
 
 
-def match_exact_names(text: str, catalog: dict) -> list[str]:
-    """Registered tool names that occur in `text` as a whole token (partial names do not match)."""
+def match_exact_names(text: str, catalog: dict, *, tie_keys: dict | None = None) -> list[str]:
+    """Registered tool names that occur in `text` as a whole token (partial names do not match).
+
+    With `tie_keys` (content-key ordering), several matches come back in
+    content-key order rather than catalog array order.
+    """
     if not isinstance(text, str) or not text:
         return []
     matched = []
@@ -600,6 +646,8 @@ def match_exact_names(text: str, catalog: dict) -> list[str]:
         pattern = r"(?<![A-Za-z0-9_.:/-])" + re.escape(name) + r"(?![A-Za-z0-9_.:/-])"
         if re.search(pattern, text):
             matched.append(name)
+    if tie_keys is not None:
+        matched.sort(key=lambda name: (tie_keys.get(name, ""), name))
     return matched
 
 
@@ -825,11 +873,297 @@ def hubness_diagnostics(names: list[str], doc_vectors: list[list[float]],
     }
 
 
+def entry_content_key(name, record, *, examples=None, body=None) -> str:
+    """SHA-256 of one entry's normalized content: name, description, examples, body.
+
+    The key depends only on what the entry contains (canonical JSON, UTF-8 with
+    sorted keys), never on the configured array order, time, thread or host.
+    """
+    parsed = json.loads(record) if isinstance(record, str) else record
+    entry = {"name": parsed.get("name", name), "description": parsed.get("description")}
+    if examples:
+        entry["examples"] = list(examples)
+    if body is not None:
+        entry["body"] = body
+    payload = json.dumps(entry, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def content_keys(catalog: dict, *, examples=None, bodies=None) -> dict[str, str]:
+    """Content key for every entry of a catalog (see entry_content_key)."""
+    examples = examples or {}
+    bodies = bodies or {}
+    return {name: entry_content_key(name, raw, examples=examples.get(name), body=bodies.get(name))
+            for name, raw in catalog.items()}
+
+
+def order_by_content_key(names, catalog: dict, *, examples=None, bodies=None) -> list[str]:
+    """Order names by content key (ties by name): independent of catalog array order."""
+    keys = content_keys(catalog, examples=examples, bodies=bodies)
+    return sorted(names, key=lambda name: (keys.get(name, ""), name))
+
+
+def fit_length_expectation(samples) -> dict | None:
+    """Linear interpolation table m(L) of expected score by entry description length.
+
+    `samples` is an iterable of (length_chars, score) pairs from local history.
+    Needs at least SCORE_AXES_MIN_SAMPLES numeric samples covering at least two
+    distinct lengths; otherwise returns None so `z` stays null instead of
+    relying on an invented expectation.
+    """
+    pairs = []
+    for item in samples or ():
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            continue
+        length, score = item
+        if (type(length) in (int, float) and math.isfinite(length) and length >= 0
+                and type(score) in (int, float) and math.isfinite(score)):
+            pairs.append((float(length), float(score)))
+    if len(pairs) < SCORE_AXES_MIN_SAMPLES:
+        return None
+    grouped = {}
+    for length, score in pairs:
+        grouped.setdefault(round(length, 3), []).append(score)
+    if len(grouped) < 2:
+        return None
+    points = [[length, round(math.fsum(scores) / len(scores), 6)]
+              for length, scores in sorted(grouped.items())]
+    return {"points": points, "n": len(pairs)}
+
+
+def expected_score_at(length, table) -> float | None:
+    """Linearly interpolated m(L) from a fit_length_expectation table, or None."""
+    if not isinstance(table, dict):
+        return None
+    points = table.get("points")
+    if not isinstance(points, list) or not points or type(length) not in (int, float) or not math.isfinite(length):
+        return None
+    x = float(length)
+    if x <= points[0][0]:
+        return float(points[0][1])
+    if x >= points[-1][0]:
+        return float(points[-1][1])
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        if x <= x1:
+            if x1 == x0:
+                return float(y1)
+            return float(y0 + (y1 - y0) * (x - x0) / (x1 - x0))
+    return float(points[-1][1])
+
+
+def length_adjusted_z(score, length, table) -> float | None:
+    """via-align Z = (score - m(L)) / (0.5 * m(L)); None without a positive expectation."""
+    if type(score) not in (int, float) or not math.isfinite(score):
+        return None
+    expected = expected_score_at(length, table)
+    if expected is None or expected <= 0.0:
+        return None
+    return round((float(score) - expected) / (0.5 * expected), 6)
+
+
+def classify_score_band(score, z, bands=None) -> str:
+    """Three-step reliability band on score + z, or unknown / uncalibrated.
+
+    Without calibrated `bands` ({"high": x, "medium": y} on the score + z sum)
+    the band is "uncalibrated": no arbitrary threshold is presented as trust.
+    Without `z` it is "unknown".
+    """
+    if z is None or type(score) not in (int, float) or not math.isfinite(score):
+        return "unknown"
+    if (not isinstance(bands, dict) or type(bands.get("high")) not in (int, float)
+            or type(bands.get("medium")) not in (int, float)):
+        return "uncalibrated"
+    total = float(score) + float(z)
+    if total >= float(bands["high"]):
+        return "high"
+    if total >= float(bands["medium"]):
+        return "medium"
+    return "low"
+
+
+def score_axes_report(entries, *, table=None, bands=None) -> dict:
+    """Parallel `score` (relevance) and length-adjusted `z` axes for one ranked list.
+
+    `entries` is an ordered list of {"name", "score", "length"} mappings (the
+    relevance order). The order is never changed here: this only adds numbers,
+    per-axis ranks, bands and a disagreement flag (via-align "How to read a hit").
+    """
+    rows = []
+    for index, entry in enumerate(entries or ()):
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+            continue
+        score = entry.get("score")
+        if type(score) not in (int, float) or not math.isfinite(score):
+            continue
+        length = entry.get("length")
+        z = length_adjusted_z(score, length, table) if type(length) in (int, float) else None
+        rows.append({"name": entry["name"], "score": float(score),
+                     "length": int(length) if type(length) in (int, float) and math.isfinite(length) else 0,
+                     "z": z, "index": index})
+    score_order = sorted(rows, key=lambda row: (-row["score"], row["index"]))
+    rank_score = {row["name"]: rank for rank, row in enumerate(score_order, start=1)}
+    with_z = [row for row in rows if row["z"] is not None]
+    z_order = sorted(with_z, key=lambda row: (-row["z"], row["index"]))
+    rank_z = {row["name"]: rank for rank, row in enumerate(z_order, start=1)}
+    band_counts = {label: 0 for label in TOPIC_BAND_LABELS}
+    items = {}
+    for row in rows:
+        band = classify_score_band(row["score"], row["z"], bands)
+        band_counts[band] += 1
+        items[row["name"]] = {
+            "score": round(row["score"], 6),
+            "len_chars": row["length"],
+            "score_z": row["z"],
+            "rank_score": rank_score[row["name"]],
+            "rank_z": rank_z.get(row["name"]),
+            "axis_band": band,
+        }
+    disagreement = False
+    if len(with_z) >= 2:
+        score_top = [row["name"] for row in score_order if row["z"] is not None]
+        z_top = [row["name"] for row in z_order]
+        if score_top[:1] != z_top[:1] or set(score_top[:5]) != set(z_top[:5]):
+            disagreement = True
+    return {"items": items, "disagreement": disagreement, "z_items": len(with_z),
+            "band_counts": band_counts}
+
+
+def load_score_samples() -> list:
+    """Read the bounded local (length, score) sample list; [] when absent or unreadable."""
+    try:
+        path = state_db_path(SCORE_AXES_SAMPLES_FILE)
+        if not path.is_file():
+            return []
+        data = json.loads(path.read_text(encoding="utf-8"))
+        samples = data.get("samples") if isinstance(data, dict) else None
+        if not isinstance(samples, list):
+            return []
+        return [pair for pair in samples if isinstance(pair, list) and len(pair) == 2]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def record_score_samples(pairs) -> bool:
+    """Append (length, score) numbers to the local score-axes sample store."""
+    cleaned = []
+    for pair in pairs or ():
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            continue
+        length, score = pair
+        if (type(length) in (int, float) and math.isfinite(length) and length >= 0
+                and type(score) in (int, float) and math.isfinite(score)):
+            cleaned.append([round(float(length), 3), round(float(score), 6)])
+    if not cleaned:
+        return False
+    combined = (load_score_samples() + cleaned)[-SCORE_AXES_MAX_SAMPLES:]
+    try:
+        path = state_db_path(SCORE_AXES_SAMPLES_FILE)
+        path.write_text(json.dumps({"samples": combined}) + "\n", encoding="utf-8")
+    except (OSError, TypeError, ValueError):
+        return False
+    return True
+
+
+def apply_tool_adjust(order, base_scores, query_vector, vectors_by_name, *, cfg=None) -> tuple[list[str], dict]:
+    """Third-party via vote adjustment over the current query's candidates only.
+
+    via-align pattern (opt-in `tool_adjust`): a hit h receives votes from paths
+    query -> c -> h where c is another candidate, path strength is the weaker
+    link min(cos(q,c), cos(c,h)) clamped at 0, and the strongest
+    `max_neighbors` paths per hit are kept. `adj = (1 - vote_weight) * base_share
+    + vote_weight * vote_share` decides the proposed order. Guards: a candidate
+    that would drop more than `max_rank_drop` places, or whose adjusted share
+    falls below `base_share - max_score_drop_ratio * max(base_share)`, keeps its
+    base share. Uses only vectors already computed for this query; deterministic.
+    """
+    options = {**TOOL_ADJUST_DEFAULTS, **(cfg or {})}
+    info = {"applied": False, "voted_neighbors": 0, "changed_positions": 0, "guard_blocked": 0}
+    candidates = [name for name in order if isinstance(name, str) and name in base_scores]
+    if len(candidates) < 2 or not query_vector or not isinstance(vectors_by_name, dict):
+        return list(order), info
+    vectors = {}
+    for name in candidates:
+        vector = vectors_by_name.get(name)
+        if not _valid_vector(list(vector) if isinstance(vector, (list, tuple)) else vector,
+                             len(query_vector)):
+            return list(order), info
+        vectors[name] = list(vector)
+    norm_query = _normalize(list(query_vector))
+    norm_vectors = {name: _normalize(vector) for name, vector in vectors.items()}
+
+    def cosine(a, b):
+        return math.fsum(x * y for x, y in zip(a, b))
+
+    query_links = {name: max(0.0, cosine(norm_query, norm_vectors[name])) for name in candidates}
+    max_neighbors = options["max_neighbors"]
+    if type(max_neighbors) is not int or max_neighbors < 1:
+        max_neighbors = TOOL_ADJUST_DEFAULTS["max_neighbors"]
+    strengths = {}
+    for hit in candidates:
+        paths = []
+        for via in candidates:
+            if via == hit:
+                continue
+            strength = min(query_links[via], max(0.0, cosine(norm_vectors[via], norm_vectors[hit])))
+            if strength > 0.0:
+                paths.append((strength, via))
+        paths.sort(key=lambda pair: (-pair[0], pair[1]))
+        strengths[hit] = paths[:max_neighbors]
+    total_path = math.fsum(strength for paths in strengths.values() for strength, _ in paths)
+    if total_path <= 0.0:
+        return list(order), info
+    total_base = math.fsum(max(0.0, float(base_scores[name])) for name in candidates)
+    if total_base <= 0.0:
+        return list(order), info
+    vote_share = {hit: math.fsum(s for s, _ in paths) / total_path for hit, paths in strengths.items()}
+    base_share = {name: max(0.0, float(base_scores[name])) / total_base for name in candidates}
+    max_base = max(base_share.values())
+    weight = float(options["vote_weight"])
+    adjusted = {name: (1.0 - weight) * base_share[name] + weight * vote_share[name] for name in candidates}
+    base_pos = {name: idx for idx, name in enumerate(candidates)}
+    proposed = sorted(candidates, key=lambda name: (-adjusted[name], base_pos[name]))
+    proposed_rank = {name: idx for idx, name in enumerate(proposed)}
+    max_drop = options["max_rank_drop"] if type(options["max_rank_drop"]) is int else 1
+    ratio = float(options["max_score_drop_ratio"])
+    blocked = set()
+    for name in candidates:
+        if proposed_rank[name] - base_pos[name] > max_drop:
+            blocked.add(name)
+        elif adjusted[name] < base_share[name] - ratio * max_base - 1e-12:
+            blocked.add(name)
+    if blocked:
+        final_scores = {name: (base_share[name] if name in blocked else adjusted[name])
+                        for name in candidates}
+        final = sorted(candidates, key=lambda name: (-final_scores[name], base_pos[name]))
+    else:
+        final = list(proposed)
+    # Enforce the rank-drop ceiling on the final order for every candidate.
+    for _ in range(len(final) * len(final) + 1):
+        violator = next((idx for idx, name in enumerate(final)
+                         if idx - base_pos[name] > max_drop), None)
+        if violator is None:
+            break
+        name = final.pop(violator)
+        final.insert(base_pos[name] + max_drop, name)
+        blocked.add(name)
+    positions = [idx for idx, name in enumerate(order) if isinstance(name, str) and name in base_scores]
+    new_order = list(order)
+    for position, name in zip(positions, final):
+        new_order[position] = name
+    info["applied"] = True
+    info["voted_neighbors"] = len({via for paths in strengths.values() for _, via in paths})
+    info["changed_positions"] = sum(1 for old, new in zip(candidates, final) if old != new)
+    info["guard_blocked"] = len(blocked)
+    return new_order, info
+
+
 def ranked_candidates(client, query, catalog, *, hybrid: bool = True, rrf_k: int = 60, examples=None,
                       fusion: str = "rrf", fusion_alpha: float = 0.5, bodies=None, lexical_query=None,
                       hubness_norm: str = "off", probe_vectors=None, exact_name_text: str | None = None,
                       usage_counts: dict | None = None, usage_boost_cap: float = 0.0,
-                      familiarity_cfg: dict | None = None, info: dict | None = None):
+                      familiarity_cfg: dict | None = None, info: dict | None = None,
+                      score_axes: bool = False, tool_adjust: dict | None = None,
+                      content_key_order: bool = False):
     """Retrieve up to 25 candidates and say which retriever supports each one.
 
     Returns (names, found_by). `found_by` maps a name to "dense+bm25" when the
@@ -840,16 +1174,21 @@ def ranked_candidates(client, query, catalog, *, hybrid: bool = True, rrf_k: int
 
     Opt-in additions (all off by default): `exact_name_text` returns registered
     names found there as "exact-name" with no embedding call at all;
-    `usage_boost_cap` adds the bounded top-20 local usage boost; and
+    `usage_boost_cap` adds the bounded top-20 local usage boost;
     `familiarity_cfg` fills `info` with the k-NN density tier using vectors
-    already computed for ranking (no extra API calls).
+    already computed for ranking (no extra API calls). v0.17.0 additions:
+    `content_key_order` breaks ties by entry content key instead of catalog
+    array order, `tool_adjust` applies the third-party via vote with drop
+    guards, and `score_axes` exposes fusion scores in `info` for the parallel
+    score/z report (the ranking order itself is unchanged).
     """
     if fusion not in FUSIONS:
         raise ValueError("invalid fusion")
     if hubness_norm not in HUBNESS_MODES:
         raise ValueError("invalid hubness_norm")
+    tie_keys = content_keys(catalog, examples=examples, bodies=bodies) if content_key_order else None
     if exact_name_text is not None:
-        matched = match_exact_names(exact_name_text, catalog)
+        matched = match_exact_names(exact_name_text, catalog, tie_keys=tie_keys)
         if matched:
             if info is not None:
                 info["knn_distance"] = None
@@ -869,7 +1208,11 @@ def ranked_candidates(client, query, catalog, *, hybrid: bool = True, rrf_k: int
         dense_vals = hubness_normalize_scores(raw_sims, vectors, probe_vectors, mode=hubness_norm)
     else:
         dense_vals = raw_sims
-    ranked = sorted(zip(catalog, dense_vals), key=lambda pair: pair[1], reverse=True)
+    if tie_keys is not None:
+        ranked = sorted(zip(catalog, dense_vals),
+                        key=lambda pair: (-pair[1], tie_keys.get(pair[0], ""), pair[0]))
+    else:
+        ranked = sorted(zip(catalog, dense_vals), key=lambda pair: pair[1], reverse=True)
     order = [name for name, _ in ranked]
     dense_scores = dict(ranked)
     found_by = {name: "dense" for name in order}
@@ -878,14 +1221,24 @@ def ranked_candidates(client, query, catalog, *, hybrid: bool = True, rrf_k: int
         lex = bm25_scores(query if lexical_query is None else lexical_query, catalog,
                           examples=examples, bodies=bodies)
         order, fused_scores = fusion_order_scores(order, dense_scores, lex, fusion=fusion, rrf_k=rrf_k,
-                                                  alpha=fusion_alpha)
+                                                  alpha=fusion_alpha, tie_keys=tie_keys)
         for name, score in lex.items():
             if score > 0.0:
                 found_by[name] = "dense+bm25"
     if usage_boost_cap and usage_counts:
-        order, boost_info = apply_usage_boost(order, fused_scores, usage_counts, cap=usage_boost_cap)
+        order, boost_info = apply_usage_boost(order, fused_scores, usage_counts, cap=usage_boost_cap,
+                                              tie_keys=tie_keys)
         if info is not None:
             info["usage_boost"] = boost_info
+    if isinstance(tool_adjust, dict) and tool_adjust.get("enabled", False):
+        shortlist = order[:SHORTLIST_SIZE]
+        vectors_by_name = dict(zip(catalog, vectors))
+        adjusted, adjust_info = apply_tool_adjust(
+            shortlist, {name: float(fused_scores.get(name, 0.0)) for name in shortlist},
+            query_vector, vectors_by_name, cfg=tool_adjust)
+        order = adjusted + order[SHORTLIST_SIZE:]
+        if info is not None:
+            info["tool_adjust"] = adjust_info
     if familiarity_cfg is not None and info is not None:
         cfg = {**DEFAULT_FAMILIARITY, **familiarity_cfg}
         distance = knn_density(query_vector, vectors, k=cfg["k"])
@@ -893,6 +1246,8 @@ def ranked_candidates(client, query, catalog, *, hybrid: bool = True, rrf_k: int
         info["familiarity"] = classify_familiarity(
             distance, familiar_max=float(cfg["familiar_max"]), related_max=float(cfg["related_max"]))
     order = order[:25]
+    if score_axes and info is not None:
+        info["fused_scores"] = {name: float(fused_scores.get(name, 0.0)) for name in order}
     return order, {name: found_by[name] for name in order}
 
 
@@ -900,14 +1255,18 @@ def candidates(client, query, catalog, *, hybrid: bool = True, rrf_k: int = 60, 
                fusion: str = "rrf", fusion_alpha: float = 0.5, bodies=None, lexical_query=None,
                hubness_norm: str = "off", probe_vectors=None, exact_name_text: str | None = None,
                usage_counts: dict | None = None, usage_boost_cap: float = 0.0,
-               familiarity_cfg: dict | None = None, info: dict | None = None):
+               familiarity_cfg: dict | None = None, info: dict | None = None,
+               score_axes: bool = False, tool_adjust: dict | None = None,
+               content_key_order: bool = False):
     """Retrieve up to 25 candidate tools via dense cosine similarity, fused with BM25 when enabled."""
     return ranked_candidates(client, query, catalog, hybrid=hybrid, rrf_k=rrf_k, examples=examples,
                              fusion=fusion, fusion_alpha=fusion_alpha, bodies=bodies,
                              lexical_query=lexical_query, hubness_norm=hubness_norm,
                              probe_vectors=probe_vectors, exact_name_text=exact_name_text,
                              usage_counts=usage_counts, usage_boost_cap=usage_boost_cap,
-                             familiarity_cfg=familiarity_cfg, info=info)[0]
+                             familiarity_cfg=familiarity_cfg, info=info,
+                             score_axes=score_axes, tool_adjust=tool_adjust,
+                             content_key_order=content_key_order)[0]
 
 
 def filter_reranked(names: list[str], scored: list[tuple[int, float | None]], *,

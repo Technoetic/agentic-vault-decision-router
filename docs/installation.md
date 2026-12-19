@@ -28,6 +28,8 @@ v0.12.0은 설정을 그대로 두면 라우팅과 결과 문장이 바뀌지 �
 
 v0.16.0은 여섯 번째 모델 `perplexity/pplx-decider-v1.3`을 추가하지만, 기본 설정을 그대로 두면 기존 5-모델 라우팅·폴백·하루 비용 상한(`daily_cost_cap_usd`)이 그대로 유지됩니다. `decision_model`, `specialty_routing`, `conflict_tiebreaker`, 3-암 `bandit.arms`를 켜거나 프롬프트에 `pplx-decider`를 명시할 때만 호출합니다. [v0.16.0 릴리스 노트](releases/v0.16.0.md)
 
+v0.17.0은 설정을 그대로 두면 라우팅 판정과 결과 문장이 바뀌지 않습니다. Hydra 보상 모델(`bandit.reward_model: "relative_usd_latency"`), 장애 이중 분류(`failure_kind`), `feedback`의 `infra-error`·`policy-error`, via-align 도구 검색 옵션(`score_axes`, `tool_adjust`, `content_key_order`)은 모두 기본값이 꺼짐이며, `evaluate --bandit-reward`와 `--tool-retrieval`의 `clean`·`order_invariance`·`truncation_monotonicity` 블록은 보고 전용입니다. [v0.17.0 릴리스 노트](releases/v0.17.0.md)
+
 ## Claude Code
 
 ```sh

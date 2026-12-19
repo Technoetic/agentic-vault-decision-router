@@ -26,9 +26,43 @@ import time
 
 from .calibration import SettingError
 from .host import state_db_path
-from .providers import JEV, PPLX
+from .providers import ERRORS, JEV, PPLX
 
 _SHADOW_MODELS = frozenset({JEV, PPLX})
+
+# Fixed two-way failure taxonomy (v0.17.0, Hydra sections 4.2 and 7.1).
+#   none            a real outcome
+#   infra           infrastructure failure: excluded from bandit learning
+#   policy          policy/timeout-after-send/malformed reply: reward 0 (error-as-zero)
+#   not_an_outcome  local cap, budget skip, configuration error: neither outcome nor failure
+FAILURE_KINDS = ("none", "infra", "policy", "not_an_outcome")
+_INFRA_CODES = frozenset({"transport", "rate_limit", "http_error", "authentication"})
+_POLICY_CODES = frozenset({"malformed_response"})
+_NOT_OUTCOME_CODES = frozenset({"local_cap", "missing_api_key", "invalid_input", "sensitive_input",
+                                "unsupported_model"})
+
+
+def classify_failure(code, stage: str = "before_send") -> str:
+    """Classify a provider error code and send stage into one fixed failure kind.
+
+    Unknown codes are excluded from training and evaluation (fail closed) rather
+    than being scored as a policy failure.
+    """
+    if code is None:
+        return "none"
+    if code in _INFRA_CODES:
+        return "infra"
+    if code == "timeout":
+        return "infra" if stage == "before_send" else "policy"
+    if code in _POLICY_CODES:
+        return "policy"
+    if code in _NOT_OUTCOME_CODES:
+        return "not_an_outcome"
+    return "not_an_outcome"
+
+
+def is_failure_kind(value) -> bool:
+    return isinstance(value, str) and value in FAILURE_KINDS
 
 
 SCHEMA = "avdr.shadow/1"
@@ -177,10 +211,18 @@ def _clean_record(event: dict) -> dict | None:
     override = event.get("override")
     if override is not None and override not in _OVERRIDES:
         return None
+    failure_kind = event.get("failure_kind")
+    if failure_kind is not None and failure_kind not in FAILURE_KINDS:
+        return None
+    failure_code = event.get("failure_code")
+    if failure_code is not None and failure_code not in ERRORS:
+        return None
+    if failure_kind is None and failure_code is not None:
+        failure_kind = classify_failure(failure_code)
     ts = event.get("ts")
     if ts is not None and not _valid_number(ts, 0.0, 1e12):
         return None
-    return {
+    row = {
         "schema": SCHEMA,
         "ts": round(float(ts), 3) if ts is not None else round(time.time(), 3),
         "event_id": event_id,
@@ -195,6 +237,13 @@ def _clean_record(event: dict) -> dict | None:
         "meta_verified": meta_verified,
         "override": override,
     }
+    # Optional v0.17.0 fields are added only when supplied, so rows written by
+    # earlier releases and rows without a failure keep their exact shape.
+    if failure_kind is not None and failure_kind != "none":
+        row["failure_kind"] = failure_kind
+    if failure_code is not None:
+        row["failure_code"] = failure_code
+    return row
 
 
 def record_shadow(event: dict) -> bool:
@@ -259,6 +308,9 @@ def _validate_ope_rows(rows) -> list[dict]:
         override = row.get("override")
         if override is not None and override not in _OVERRIDES:
             raise ValueError("unknown override")
+        failure_kind = row.get("failure_kind")
+        if failure_kind is not None and failure_kind not in FAILURE_KINDS:
+            raise ValueError("failure_kind must be none, infra, policy or not_an_outcome")
         parsed.append({
             "logging_action": logging_action,
             "candidate_action": candidate_action,
@@ -268,6 +320,7 @@ def _validate_ope_rows(rows) -> list[dict]:
             "mu_candidate": float(mu_candidate) if mu_candidate is not None else None,
             "mu_logging": float(mu_logging) if mu_logging is not None else None,
             "override": override,
+            "failure_kind": failure_kind or "none",
         })
     return parsed
 
@@ -625,6 +678,103 @@ def covariate_balance(rows: list[dict]) -> dict:
     }
 
 
+def _estimate_ope_rows(parsed: list[dict], *, clip_weight: float | None, eff_tau: float,
+                       alpha: float, reward_bounds: tuple[float, float] | None) -> dict:
+    """Core IPS/SNIPS/DR/SWITCH-DR estimates and diagnostics over validated rows."""
+    balance = covariate_balance(parsed)
+    core = {
+        "rows": len(parsed),
+        "matched": 0,
+        "differing": 0,
+        "unsupported": 0,
+        "logging_policy_value": None,
+        "candidate_escalation_rate": None,
+        "ips": None,
+        "snips": None,
+        "doubly_robust": None,
+        "switch_dr": None,
+        "switch_dr_switched_rows": 0,
+        "psis_ips": None,
+        "psis": None,
+        "gain_cs": None,
+        "promotion_gate": "hold",
+        "covariate_balance": balance,
+        "reward_model": None,
+        "effective_sample_size": None,
+        "max_weight": None,
+        "reason": None,
+    }
+    if not parsed:
+        core["reason"] = "no_rows"
+        return core
+    core["logging_policy_value"] = round(
+        math.fsum(row["reward"] for row in parsed) / len(parsed), 8)
+    core["candidate_escalation_rate"] = round(
+        sum(row["candidate_action"] for row in parsed) / len(parsed), 8)
+    weights = []
+    for row in parsed:
+        matched = row["logging_action"] == row["candidate_action"]
+        core["matched"] += matched
+        core["differing"] += not matched
+        unsupported = (row["override"] is not None or row["propensity"] is None
+                       or (not matched and row["propensity"] >= 1.0))
+        core["unsupported"] += unsupported
+        weight = 1.0 / row["propensity"] if matched and row["propensity"] else 0.0
+        if clip_weight is not None:
+            weight = min(weight, float(clip_weight))
+        weights.append(weight)
+    if core["unsupported"]:
+        core["reason"] = "unsupported_counterfactual_rows"
+        return core
+    count = len(parsed)
+    weight_sum = math.fsum(weights)
+    core["ips"] = round(math.fsum(
+        weight * row["reward"] for weight, row in zip(weights, parsed)) / count, 8)
+    core["snips"] = round(math.fsum(
+        weight * row["reward"] for weight, row in zip(weights, parsed)) / weight_sum, 8) \
+        if weight_sum > 0 else None
+    psis_full = psis_diagnostics(weights)
+    smoothed = psis_full.pop("smoothed_weights")
+    core["psis"] = psis_full
+    if smoothed is not None:
+        core["psis_ips"] = round(math.fsum(
+            w * row["reward"] for w, row in zip(smoothed, parsed)) / count, 8)
+    if all(row["mu_candidate"] is not None for row in parsed):
+        mu_candidate = [row["mu_candidate"] for row in parsed]
+        mu_logging = [row["mu_logging"] for row in parsed]
+        core["reward_model"] = "supplied"
+    else:
+        mu_candidate, mu_logging = _cross_fitted_mu(parsed)
+        core["reward_model"] = "cross_fitted_strength_bin_action"
+    core["doubly_robust"] = round(math.fsum(
+        mu_c + weight * (row["reward"] - mu_l)
+        for weight, row, mu_c, mu_l in zip(weights, parsed, mu_candidate, mu_logging)
+    ) / count, 8)
+    sw = switch_dr_estimate(parsed, weights, mu_candidate, mu_logging, tau=eff_tau)
+    core["switch_dr"] = sw["estimate"]
+    core["switch_dr_switched_rows"] = sw["switched_rows"]
+    gain_cs = off_policy_confidence_sequence(
+        parsed, weights, clip_weight=clip_weight, switch_tau=eff_tau,
+        alpha=alpha, reward_bounds=reward_bounds)
+    core["gain_cs"] = gain_cs
+    psis_ok = psis_full["reliability"] in ("good", "ok")
+    unbiased_cs = (gain_cs["switched_rows"] == 0
+                   and gain_cs["counterfactual_switched_risk_rows"] == 0
+                   and clip_weight is None)
+    if gain_cs["lower"] > 0.0 and psis_ok and unbiased_cs:
+        core["promotion_gate"] = "promote"
+    elif gain_cs["upper"] < 0.0 and psis_ok and unbiased_cs:
+        core["promotion_gate"] = "reject"
+    else:
+        core["promotion_gate"] = "hold"
+    core["effective_sample_size"] = round(
+        weight_sum * weight_sum / math.fsum(weight * weight for weight in weights), 4) \
+        if weight_sum > 0 else 0.0
+    core["max_weight"] = round(max(weights), 8) if weights else None
+    core["reason"] = "estimated"
+    return core
+
+
 def off_policy_evaluation(rows, *, clip_weight: float | None = None,
                           switch_tau: float | None = None,
                           alpha: float = DEFAULT_OPE_ALPHA,
@@ -639,6 +789,13 @@ def off_policy_evaluation(rows, *, clip_weight: float | None = None,
     Also reports PSIS k-hat weight-tail diagnostics, an anytime-valid
     confidence sequence on policy value gain, a conservative promotion gate,
     and strength-bin covariate balance / shortfall.
+
+    Optional v0.17.0 ``failure_kind`` on a row (none | infra | policy |
+    not_an_outcome): ``infra`` and ``not_an_outcome`` rows are left out of the
+    estimate, and ``policy`` rows are scored 0. When any row carries the field
+    the report adds ``failure_breakdown``, ``excluded_infra`` and an
+    ``error_as_zero`` block that keeps every failure in the denominator at
+    reward 0 (Hydra section 7.1). Without the field the output is unchanged.
     """
     parsed = _validate_ope_rows(rows)
     if clip_weight is not None and not _valid_number(clip_weight, 0.0, 1e6, inclusive_low=False):
@@ -646,102 +803,82 @@ def off_policy_evaluation(rows, *, clip_weight: float | None = None,
     eff_tau = DEFAULT_SWITCH_TAU if switch_tau is None else float(switch_tau)
     if not _valid_number(eff_tau, 0.0, 1e6, inclusive_low=False):
         raise ValueError("switch_tau must be a positive finite number")
-    balance = covariate_balance(parsed)
+    has_failure = any(row["failure_kind"] != "none" for row in parsed)
+    if has_failure:
+        main_rows = []
+        for row in parsed:
+            kind = row["failure_kind"]
+            if kind in ("infra", "not_an_outcome"):
+                continue
+            if kind == "policy":
+                row = {**row, "reward": 0.0}
+            main_rows.append(row)
+    else:
+        main_rows = parsed
+    core = _estimate_ope_rows(main_rows, clip_weight=clip_weight, eff_tau=eff_tau,
+                              alpha=alpha, reward_bounds=reward_bounds)
     result = {
         "schema": "avdr.ope/1",
-        "rows": len(parsed),
-        "matched": 0,
-        "differing": 0,
-        "unsupported": 0,
-        "logging_policy_value": None,
-        "candidate_escalation_rate": None,
-        "ips": None,
-        "snips": None,
-        "doubly_robust": None,
-        "switch_dr": None,
+        "rows": core["rows"],
+        "matched": core["matched"],
+        "differing": core["differing"],
+        "unsupported": core["unsupported"],
+        "logging_policy_value": core["logging_policy_value"],
+        "candidate_escalation_rate": core["candidate_escalation_rate"],
+        "ips": core["ips"],
+        "snips": core["snips"],
+        "doubly_robust": core["doubly_robust"],
+        "switch_dr": core["switch_dr"],
         "switch_tau": eff_tau,
-        "switch_dr_switched_rows": 0,
-        "psis_ips": None,
-        "psis": None,
-        "gain_cs": None,
-        "promotion_gate": "hold",
-        "covariate_balance": balance,
-        "reward_model": None,
-        "effective_sample_size": None,
-        "max_weight": None,
+        "switch_dr_switched_rows": core["switch_dr_switched_rows"],
+        "psis_ips": core["psis_ips"],
+        "psis": core["psis"],
+        "gain_cs": core["gain_cs"],
+        "promotion_gate": core["promotion_gate"],
+        "covariate_balance": core["covariate_balance"],
+        "reward_model": core["reward_model"],
+        "effective_sample_size": core["effective_sample_size"],
+        "max_weight": core["max_weight"],
         "clip_weight": float(clip_weight) if clip_weight is not None else None,
-        "reason": None,
+        "reason": core["reason"],
         "note": ("Rewards are user-supplied. IPS/SNIPS need the recorded propensity to be "
                  "the true logging probability; doubly robust and SWITCH-DR also use a reward "
                  "model. PSIS k-hat flags heavy importance-weight tails (>= 0.7 unreliable). "
                  "None of these repairs unlogged confounding or missing support."),
     }
-    if not parsed:
-        result["reason"] = "no_rows"
+    if not has_failure:
         return result
-    result["logging_policy_value"] = round(
-        math.fsum(row["reward"] for row in parsed) / len(parsed), 8)
-    result["candidate_escalation_rate"] = round(
-        sum(row["candidate_action"] for row in parsed) / len(parsed), 8)
-    weights = []
+    breakdown = {kind: 0 for kind in FAILURE_KINDS}
     for row in parsed:
-        matched = row["logging_action"] == row["candidate_action"]
-        result["matched"] += matched
-        result["differing"] += not matched
-        unsupported = (row["override"] is not None or row["propensity"] is None
-                       or (not matched and row["propensity"] >= 1.0))
-        result["unsupported"] += unsupported
-        weight = 1.0 / row["propensity"] if matched and row["propensity"] else 0.0
-        if clip_weight is not None:
-            weight = min(weight, float(clip_weight))
-        weights.append(weight)
-    if result["unsupported"]:
-        result["reason"] = "unsupported_counterfactual_rows"
-        return result
-    count = len(parsed)
-    weight_sum = math.fsum(weights)
-    result["ips"] = round(math.fsum(
-        weight * row["reward"] for weight, row in zip(weights, parsed)) / count, 8)
-    result["snips"] = round(math.fsum(
-        weight * row["reward"] for weight, row in zip(weights, parsed)) / weight_sum, 8) \
-        if weight_sum > 0 else None
-    psis_full = psis_diagnostics(weights)
-    smoothed = psis_full.pop("smoothed_weights")
-    result["psis"] = psis_full
-    if smoothed is not None:
-        result["psis_ips"] = round(math.fsum(
-            w * row["reward"] for w, row in zip(smoothed, parsed)) / count, 8)
-    if all(row["mu_candidate"] is not None for row in parsed):
-        mu_candidate = [row["mu_candidate"] for row in parsed]
-        mu_logging = [row["mu_logging"] for row in parsed]
-        result["reward_model"] = "supplied"
-    else:
-        mu_candidate, mu_logging = _cross_fitted_mu(parsed)
-        result["reward_model"] = "cross_fitted_strength_bin_action"
-    result["doubly_robust"] = round(math.fsum(
-        mu_c + weight * (row["reward"] - mu_l)
-        for weight, row, mu_c, mu_l in zip(weights, parsed, mu_candidate, mu_logging)
-    ) / count, 8)
-    sw = switch_dr_estimate(parsed, weights, mu_candidate, mu_logging, tau=eff_tau)
-    result["switch_dr"] = sw["estimate"]
-    result["switch_dr_switched_rows"] = sw["switched_rows"]
-    gain_cs = off_policy_confidence_sequence(
-        parsed, weights, clip_weight=clip_weight, switch_tau=eff_tau,
-        alpha=alpha, reward_bounds=reward_bounds)
-    result["gain_cs"] = gain_cs
-    psis_ok = psis_full["reliability"] in ("good", "ok")
-    unbiased_cs = (gain_cs["switched_rows"] == 0
-                   and gain_cs["counterfactual_switched_risk_rows"] == 0
-                   and clip_weight is None)
-    if gain_cs["lower"] > 0.0 and psis_ok and unbiased_cs:
-        result["promotion_gate"] = "promote"
-    elif gain_cs["upper"] < 0.0 and psis_ok and unbiased_cs:
-        result["promotion_gate"] = "reject"
-    else:
-        result["promotion_gate"] = "hold"
-    result["effective_sample_size"] = round(
-        weight_sum * weight_sum / math.fsum(weight * weight for weight in weights), 4) \
-        if weight_sum > 0 else 0.0
-    result["max_weight"] = round(max(weights), 8) if weights else None
-    result["reason"] = "estimated"
+        breakdown[row["failure_kind"]] += 1
+    result["failure_breakdown"] = breakdown
+    result["excluded_infra"] = breakdown["infra"] + breakdown["not_an_outcome"]
+    if not main_rows:
+        result["reason"] = "all_rows_excluded"
+    # Error-as-zero (Hydra section 7.1): every infra and policy failure stays in
+    # the denominator with reward 0, so checkpoints compare on the same set.
+    eaz_rows = []
+    forced = 0
+    for row in parsed:
+        kind = row["failure_kind"]
+        if kind == "not_an_outcome":
+            continue
+        if kind in ("infra", "policy"):
+            row = {**row, "reward": 0.0, "override": None}
+            if row["propensity"] is None:
+                row["propensity"] = 1.0 if row["logging_action"] == row["candidate_action"] else None
+            forced += 1
+        eaz_rows.append(row)
+    eaz = _estimate_ope_rows(eaz_rows, clip_weight=clip_weight, eff_tau=eff_tau,
+                             alpha=alpha, reward_bounds=reward_bounds)
+    result["error_as_zero"] = {
+        "rows": eaz["rows"],
+        "forced_zero_rows": forced,
+        "logging_policy_value": eaz["logging_policy_value"],
+        "ips": eaz["ips"],
+        "snips": eaz["snips"],
+        "doubly_robust": eaz["doubly_robust"],
+        "switch_dr": eaz["switch_dr"],
+        "reason": eaz["reason"],
+    }
     return result

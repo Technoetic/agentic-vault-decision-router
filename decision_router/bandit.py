@@ -7,11 +7,22 @@ rewards and pending receipt digests without prompts, answers or host IDs.
 An optional `discount` below 1 applies geometric forgetting to each arm's
 sufficient statistics (the pattern ParetoBandit uses for drifting model
 quality), so old feedback fades instead of outweighing recent feedback forever.
+
+Opt-in `reward_model: "relative_usd_latency"` (v0.17.0, pattern from Perplexity
+Hydra Eq.(2)/(4)/(5)) shapes a receipt's binary reward by its USD cost and
+critical-path latency relative to the mean of its request group, with a
+nonzero-group gate. The group is identified only by a keyed digest of the
+request boundary and question kind under a local random salt; no prompt text,
+answer, host ID or tool name is stored. The default `"legacy"` keeps the v0.6.0
+reward bit-for-bit unchanged.
 """
 
 from contextlib import closing
 import hashlib
+import hmac
+import json
 import math
+import os
 import random
 import re
 import secrets
@@ -21,10 +32,12 @@ import time
 from .calibration import SettingError
 from .host import state_db_path
 from .providers import GEMINI, JEV, PPLX
+from .shadow import FAILURE_KINDS
 
 ARMS = (JEV, GEMINI)
 ALL_ARMS = (JEV, GEMINI, PPLX)
-_BANDIT_KEYS = ("enabled", "cost_weight", "prior_alpha", "prior_beta", "discount", "arms")
+_BANDIT_KEYS = ("enabled", "cost_weight", "prior_alpha", "prior_beta", "discount", "arms",
+                "reward_model", "lambda_cost", "lambda_latency", "group_window_seconds", "min_group")
 _ARMS_RANGE = f"a list of 2 to 3 distinct models from {JEV}, {GEMINI}, {PPLX}"
 DEFAULT_PRIOR_ALPHA = 1.0
 DEFAULT_PRIOR_BETA = 1.0
@@ -33,11 +46,39 @@ DEFAULT_DISCOUNT = 1.0
 MIN_DISCOUNT = 0.5
 MAX_PENDING = 4096
 RECEIPT_TTL = 30 * 24 * 60 * 60
+REWARD_MODELS = ("legacy", "relative_usd_latency")
+DEFAULT_LAMBDA_COST = 0.1
+DEFAULT_LAMBDA_LATENCY = 0.1
+DEFAULT_GROUP_WINDOW_SECONDS = 86400.0
+MIN_GROUP_WINDOW_SECONDS = 60.0
+MAX_GROUP_WINDOW_SECONDS = 86400.0
+DEFAULT_MIN_GROUP = 2
+MAX_MIN_GROUP = 16
+SALT_FILE = "reward_salt"
+_GROUP_HISTORY_SECONDS = 2 * 86400
 _LEDGER_ERRORS = (sqlite3.Error, OSError, ValueError, TypeError, OverflowError)
+_PENDING_EXTRA_COLUMNS = (
+    ("penalty", "REAL"),
+    ("group_digest", "TEXT"),
+    ("reward_model", "TEXT"),
+    ("lambda_cost", "REAL"),
+    ("lambda_latency", "REAL"),
+    ("min_group", "INTEGER"),
+    ("group_window_seconds", "REAL"),
+    ("completed", "INTEGER DEFAULT 0"),
+    ("cost_usd", "REAL"),
+    ("tool_cost_usd", "REAL"),
+    ("latency_ms", "REAL"),
+    ("stage_ms", "TEXT"),
+)
 
 
 def _valid_prob(value) -> bool:
     return type(value) in (int, float) and 0 <= value <= 1
+
+
+def _valid_nonneg(value) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and 0 <= value
 
 
 def load_config(settings: dict):
@@ -75,8 +116,28 @@ def load_config(settings: dict):
                 or len(set(arms_raw)) != len(arms_raw)):
             raise SettingError("bandit.arms", _ARMS_RANGE)
         arms = tuple(arms_raw)
+    reward_model = raw.get("reward_model", "legacy")
+    if not isinstance(reward_model, str) or reward_model not in REWARD_MODELS:
+        raise SettingError("bandit.reward_model", '"legacy" or "relative_usd_latency"')
+    lambda_cost = raw.get("lambda_cost", DEFAULT_LAMBDA_COST)
+    if not _valid_prob(lambda_cost):
+        raise SettingError("bandit.lambda_cost", "a number from 0 to 1")
+    lambda_latency = raw.get("lambda_latency", DEFAULT_LAMBDA_LATENCY)
+    if not _valid_prob(lambda_latency):
+        raise SettingError("bandit.lambda_latency", "a number from 0 to 1")
+    window = raw.get("group_window_seconds", DEFAULT_GROUP_WINDOW_SECONDS)
+    if (type(window) not in (int, float) or not math.isfinite(window)
+            or not MIN_GROUP_WINDOW_SECONDS <= window <= MAX_GROUP_WINDOW_SECONDS):
+        raise SettingError("bandit.group_window_seconds",
+                           f"a number from {int(MIN_GROUP_WINDOW_SECONDS)} to {int(MAX_GROUP_WINDOW_SECONDS)}")
+    min_group = raw.get("min_group", DEFAULT_MIN_GROUP)
+    if type(min_group) is not int or not 2 <= min_group <= MAX_MIN_GROUP:
+        raise SettingError("bandit.min_group", f"an integer from 2 to {MAX_MIN_GROUP}")
     return BanditConfig(cost_weight=float(cost_weight), prior_alpha=float(prior_alpha),
-                        prior_beta=float(prior_beta), discount=float(discount), arms=arms)
+                        prior_beta=float(prior_beta), discount=float(discount), arms=arms,
+                        reward_model=reward_model, lambda_cost=float(lambda_cost),
+                        lambda_latency=float(lambda_latency),
+                        group_window_seconds=float(window), min_group=min_group)
 
 
 def _arm_cost_penalty(arm: str, arms: tuple[str, ...], weight: float) -> float:
@@ -101,13 +162,26 @@ class BanditConfig:
 
     def __init__(self, *, cost_weight: float = DEFAULT_COST_WEIGHT,
                  prior_alpha: float = DEFAULT_PRIOR_ALPHA, prior_beta: float = DEFAULT_PRIOR_BETA,
-                 discount: float = DEFAULT_DISCOUNT, arms: tuple[str, ...] = ARMS):
+                 discount: float = DEFAULT_DISCOUNT, arms: tuple[str, ...] = ARMS,
+                 reward_model: str = "legacy", lambda_cost: float = DEFAULT_LAMBDA_COST,
+                 lambda_latency: float = DEFAULT_LAMBDA_LATENCY,
+                 group_window_seconds: float = DEFAULT_GROUP_WINDOW_SECONDS,
+                 min_group: int = DEFAULT_MIN_GROUP):
         self.cost_weight = cost_weight
         self.prior_alpha = prior_alpha
         self.prior_beta = prior_beta
         # 1.0 keeps every applied reward at full weight (the v0.6.0 behaviour).
         self.discount = discount
         self.arms = tuple(arms)
+        self.reward_model = reward_model
+        self.lambda_cost = lambda_cost
+        self.lambda_latency = lambda_latency
+        self.group_window_seconds = group_window_seconds
+        self.min_group = min_group
+
+    @property
+    def relative(self) -> bool:
+        return self.reward_model == "relative_usd_latency"
 
 
 def bandit_reward(*, agreed: bool, escalated: bool, first_model: str, cost_weight: float) -> float:
@@ -117,11 +191,148 @@ def bandit_reward(*, agreed: bool, escalated: bool, first_model: str, cost_weigh
     return max(0.0, min(1.0, base - cost))
 
 
+def critical_path_ms(stage_ms, *, lanes=None) -> float:
+    """Latency along the critical path from per-stage measured milliseconds.
+
+    `stage_ms` maps a stage name to milliseconds (or a stage entry with an
+    `ms` key); entries without a finite non-negative number are ignored. With
+    no `lanes`, every stage is serial and the total is their sum, which is how
+    the current router calls every stage one after another. `lanes` names
+    groups of stages that run in parallel: a group contributes its slowest
+    stage and the groups are summed, so parallel work adds only its latest
+    peer (Hydra Eq.(4)/(5)). Stages not named in any lane stay serial.
+    """
+    if not isinstance(stage_ms, dict):
+        return 0.0
+    values = {}
+    for name, raw in stage_ms.items():
+        val = raw.get("ms") if isinstance(raw, dict) else raw
+        if _valid_nonneg(val):
+            values[str(name)] = float(val)
+    if not lanes:
+        return round(math.fsum(values.values()), 3)
+    total = 0.0
+    used = set()
+    for lane in lanes:
+        names = [str(stage) for stage in lane if str(stage) in values]
+        if not names:
+            continue
+        total += max(values[name] for name in names)
+        used.update(names)
+    total += math.fsum(value for name, value in values.items() if name not in used)
+    return round(total, 3)
+
+
+def relative_reward(*, base_reward: float, cost_usd: float | None, latency_ms: float | None,
+                    mean_cost: float | None, mean_latency: float | None,
+                    group_has_success: bool,
+                    lambda_cost: float = DEFAULT_LAMBDA_COST,
+                    lambda_latency: float = DEFAULT_LAMBDA_LATENCY) -> float:
+    """Hydra Eq.(2)/(5) relative reward for one receipt.
+
+    r_tilde = clamp01(r - gate * (lambda_cost * C / mean_g(C)
+                                  + lambda_latency * L / mean_g(L)))
+
+    `cost_usd` is the single USD scale (token cost plus tool cost, already
+    summed in the router's `cost_usd`); `latency_ms` is the critical-path
+    latency. `gate` is 1 only when another receipt in the group has reward
+    above 0 (`group_has_success`), so an all-failed group is not penalised. A
+    penalty term whose denominator is missing or zero contributes 0.
+    """
+    reward = max(0.0, min(1.0, float(base_reward)))
+    if not group_has_success:
+        return reward
+    penalty = 0.0
+    if cost_usd is not None and mean_cost is not None and mean_cost > 0:
+        penalty += float(lambda_cost) * float(cost_usd) / float(mean_cost)
+    if latency_ms is not None and mean_latency is not None and mean_latency > 0:
+        penalty += float(lambda_latency) * float(latency_ms) / float(mean_latency)
+    return max(0.0, min(1.0, reward - penalty))
+
+
+def group_stats(rows, *, window_seconds: float = DEFAULT_GROUP_WINDOW_SECONDS,
+                now: float | None = None) -> dict:
+    """Summarise reward groups from receipt rows inside the time window.
+
+    Each row is a mapping with `group_digest` and optionally `ts`, `cost_usd`,
+    `latency_ms` and `reward`. Returns `{digest: {...}}` with `count`,
+    `mean_cost`, `mean_latency`, `cost_complete`, `latency_complete` (every row
+    in the group has a numeric value, so an incomplete cost never produces a
+    made-up mean) and `nonzero` (at least one row has reward above 0).
+    """
+    current = time.time() if now is None else float(now)
+    collect = {}
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        digest = row.get("group_digest")
+        if not isinstance(digest, str) or not digest:
+            continue
+        ts = row.get("ts")
+        if ts is not None and (type(ts) not in (int, float) or not math.isfinite(ts)
+                               or ts < current - window_seconds):
+            continue
+        entry = collect.setdefault(digest, {"count": 0, "costs": [], "latencies": [], "nonzero": False})
+        entry["count"] += 1
+        cost = row.get("cost_usd")
+        latency = row.get("latency_ms")
+        entry["costs"].append(float(cost) if _valid_nonneg(cost) else None)
+        entry["latencies"].append(float(latency) if _valid_nonneg(latency) else None)
+        reward = row.get("reward")
+        if type(reward) in (int, float) and math.isfinite(reward) and reward > 0:
+            entry["nonzero"] = True
+    result = {}
+    for digest, entry in collect.items():
+        costs, latencies = entry["costs"], entry["latencies"]
+        cost_complete = bool(costs) and all(value is not None for value in costs)
+        latency_complete = bool(latencies) and all(value is not None for value in latencies)
+        result[digest] = {
+            "count": entry["count"],
+            "mean_cost": round(math.fsum(costs) / len(costs), 12) if cost_complete else None,
+            "mean_latency": round(math.fsum(latencies) / len(latencies), 6) if latency_complete else None,
+            "cost_complete": cost_complete,
+            "latency_complete": latency_complete,
+            "nonzero": entry["nonzero"],
+        }
+    return result
+
+
+def _group_salt() -> bytes:
+    """Read the local random salt, or create a private one under the state dir."""
+    path = state_db_path(SALT_FILE)
+    try:
+        data = path.read_bytes().strip()
+        if len(data) >= 32:
+            return data
+    except OSError:
+        pass
+    salt = secrets.token_hex(32).encode("ascii")
+    try:
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(salt)
+    except OSError:
+        pass
+    return salt
+
+
+def group_digest(boundary: str, qid: str) -> str | None:
+    """Keyed digest of a request group: prepared-state boundary and question kind only."""
+    if not isinstance(boundary, str) or not isinstance(qid, str) or not boundary or not qid:
+        return None
+    try:
+        salt = _group_salt()
+    except (OSError, ValueError):
+        return None
+    return hmac.new(salt, (boundary + "\x00" + qid).encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+
+
 class Bandit:
     """Thompson sampling over Beta priors, persisted in a local SQLite ledger."""
 
     def __init__(self, config: BanditConfig | None = None):
         self.config = config or BanditConfig()
+        self.last_feedback: dict | None = None
 
     @property
     def _forgetting(self) -> bool:
@@ -142,8 +353,22 @@ class Bandit:
                 "issued INTEGER NOT NULL, penalty REAL)"
             )
             cols = {row[1] for row in db.execute("PRAGMA table_info(pending_feedback)").fetchall()}
-            if "penalty" not in cols:
-                db.execute("ALTER TABLE pending_feedback ADD COLUMN penalty REAL")
+            for name, column_type in _PENDING_EXTRA_COLUMNS:
+                if name not in cols:
+                    db.execute(f"ALTER TABLE pending_feedback ADD COLUMN {name} {column_type}")
+            if self.config.relative:
+                # Tables for opt-in relative reward shaping only, so a legacy
+                # state database keeps exactly its v0.16.0 table set.
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS reward_groups ("
+                    "digest BLOB PRIMARY KEY, group_digest TEXT, arm TEXT NOT NULL, ts INTEGER NOT NULL,"
+                    "cost_usd REAL, tool_cost_usd REAL, latency_ms REAL, stage_ms TEXT,"
+                    "reward REAL, reward_shaping TEXT, shaping_reason TEXT)"
+                )
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS excluded_feedback ("
+                    "kind TEXT PRIMARY KEY, count INTEGER NOT NULL)"
+                )
             if self._forgetting:
                 # Kept beside arm_feedback, which stays the undiscounted record.
                 db.execute(
@@ -234,9 +459,12 @@ class Bandit:
             return False
         return True
 
-    def issue_receipt(self, arm: str) -> str | None:
+    def issue_receipt(self, arm: str, *, group_digest: str | None = None) -> str | None:
         """Issue after a fresh first-arm success. This does not count a pull."""
         if arm not in self.config.arms or not _valid_prob(self.config.cost_weight):
+            return None
+        if group_digest is not None and (not isinstance(group_digest, str)
+                                         or not re.fullmatch(r"[0-9a-f]{32}", group_digest)):
             return None
         penalty = _arm_cost_penalty(arm, self.config.arms, self.config.cost_weight)
         try:
@@ -246,11 +474,21 @@ class Bandit:
                 db.execute("BEGIN IMMEDIATE")
                 now = int(time.time())
                 db.execute("DELETE FROM pending_feedback WHERE issued <= ?", (now - RECEIPT_TTL,))
-                db.execute(
-                    "INSERT INTO pending_feedback(digest, arm, cost_weight, issued, penalty)"
-                    " VALUES (?, ?, ?, ?, ?)",
-                    (digest, arm, self.config.cost_weight, now, penalty),
-                )
+                if self.config.relative:
+                    db.execute(
+                        "INSERT INTO pending_feedback(digest, arm, cost_weight, issued, penalty,"
+                        " group_digest, reward_model, lambda_cost, lambda_latency, min_group,"
+                        " group_window_seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (digest, arm, self.config.cost_weight, now, penalty, group_digest,
+                         self.config.reward_model, self.config.lambda_cost, self.config.lambda_latency,
+                         self.config.min_group, self.config.group_window_seconds),
+                    )
+                else:
+                    db.execute(
+                        "INSERT INTO pending_feedback(digest, arm, cost_weight, issued, penalty)"
+                        " VALUES (?, ?, ?, ?, ?)",
+                        (digest, arm, self.config.cost_weight, now, penalty),
+                    )
                 db.execute(
                     "DELETE FROM pending_feedback WHERE rowid IN "
                     "(SELECT rowid FROM pending_feedback ORDER BY rowid DESC LIMIT -1 OFFSET ?)",
@@ -260,22 +498,100 @@ class Bandit:
             return None
         return receipt
 
-    def submit_feedback(self, receipt: str, *, correct: bool) -> bool:
-        """Consume an unexpired receipt and apply its independent label atomically."""
-        if (type(correct) is not bool or not isinstance(receipt, str)
-                or not re.fullmatch(r"[0-9a-f]{32}", receipt)):
+    def complete_receipt(self, receipt: str, *, cost_usd: float | None = None,
+                         tool_cost_usd: float | None = None, latency_ms: float | None = None,
+                         stage_ms: dict | None = None) -> bool:
+        """Record measured cost, latency and stage times on an issued receipt.
+
+        Only a receipt issued with `reward_model: "relative_usd_latency"` stores
+        numbers. Each numeric field is optional; a missing value stays NULL so
+        reward shaping is skipped with a named reason instead of an estimate.
+        """
+        if not isinstance(receipt, str) or not re.fullmatch(r"[0-9a-f]{32}", receipt):
+            return False
+        for value in (cost_usd, tool_cost_usd, latency_ms):
+            if value is not None and not _valid_nonneg(value):
+                return False
+        stage_json = None
+        if isinstance(stage_ms, dict):
+            cleaned = {}
+            for name, value in stage_ms.items():
+                if isinstance(value, dict):
+                    value = value.get("ms")
+                if _valid_nonneg(value):
+                    cleaned[str(name)[:32]] = round(float(value), 2)
+            stage_json = json.dumps(cleaned, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        digest = hashlib.sha256(receipt.encode("ascii")).digest()
+        try:
+            with closing(self._open(timeout=3)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute(
+                    "SELECT arm, group_digest, reward_model FROM pending_feedback"
+                    " WHERE digest=? AND issued>?",
+                    (digest, int(time.time()) - RECEIPT_TTL),
+                ).fetchone()
+                if row is None:
+                    return False
+                arm, group_key, reward_model = row
+                if (reward_model or "legacy") != "relative_usd_latency":
+                    return True
+                db.execute(
+                    "UPDATE pending_feedback SET cost_usd=?, tool_cost_usd=?, latency_ms=?,"
+                    " stage_ms=?, completed=1 WHERE digest=?",
+                    (None if cost_usd is None else float(cost_usd),
+                     None if tool_cost_usd is None else float(tool_cost_usd),
+                     None if latency_ms is None else float(latency_ms), stage_json, digest),
+                )
+                now = int(time.time())
+                db.execute("DELETE FROM reward_groups WHERE ts < ?", (now - _GROUP_HISTORY_SECONDS,))
+                db.execute(
+                    "INSERT OR REPLACE INTO reward_groups(digest, group_digest, arm, ts, cost_usd,"
+                    " tool_cost_usd, latency_ms, stage_ms, reward, reward_shaping, shaping_reason)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)",
+                    (digest, group_key, arm, now,
+                     None if cost_usd is None else float(cost_usd),
+                     None if tool_cost_usd is None else float(tool_cost_usd),
+                     None if latency_ms is None else float(latency_ms), stage_json),
+                )
+        except _LEDGER_ERRORS:
+            return False
+        return True
+
+    def submit_feedback(self, receipt: str, *, correct: bool | None = None,
+                        failure_kind: str = "none") -> bool:
+        """Consume an unexpired receipt and apply its independent label atomically.
+
+        `failure_kind="none"` is the original path and needs a boolean
+        `correct`. `"infra"` and `"not_an_outcome"` consume the receipt without
+        changing any arm's posterior (counted in `excluded_feedback`);
+        `"policy"` applies reward 0 exactly like `correct=False`.
+        """
+        if failure_kind not in FAILURE_KINDS:
+            return False
+        if not isinstance(receipt, str) or not re.fullmatch(r"[0-9a-f]{32}", receipt):
+            return False
+        if failure_kind == "none":
+            if type(correct) is not bool:
+                return False
+        elif failure_kind == "policy":
+            if correct not in (None, False):
+                return False
+        elif correct is not None:
             return False
         digest = hashlib.sha256(receipt.encode("ascii")).digest()
         try:
             with closing(self._open(timeout=3)) as db, db:
                 db.execute("BEGIN IMMEDIATE")
                 row = db.execute(
-                    "SELECT arm, cost_weight, penalty FROM pending_feedback WHERE digest=? AND issued>?",
+                    "SELECT arm, cost_weight, penalty, group_digest, reward_model, lambda_cost,"
+                    " lambda_latency, min_group, group_window_seconds, completed, cost_usd,"
+                    " tool_cost_usd, latency_ms FROM pending_feedback WHERE digest=? AND issued>?",
                     (digest, int(time.time()) - RECEIPT_TTL),
                 ).fetchone()
                 if row is None:
                     return False
-                arm, weight, penalty = row
+                (arm, weight, penalty, group_key, reward_model, lambda_cost, lambda_latency,
+                 min_group, group_window, completed, cost_usd, tool_cost_usd, latency_ms) = row
                 if arm not in ALL_ARMS or not _valid_prob(weight):
                     return False
                 if penalty is not None:
@@ -286,11 +602,98 @@ class Bandit:
                     # Legacy pre-v0.16 receipt rows lack a locked penalty column.
                     effective_penalty = float(weight) if arm == GEMINI else 0.0
                 db.execute("DELETE FROM pending_feedback WHERE digest=?", (digest,))
-                reward = max(0.0, min(1.0, 1.0 - effective_penalty)) if correct else 0.0
+                if failure_kind in ("infra", "not_an_outcome"):
+                    db.execute(
+                        "CREATE TABLE IF NOT EXISTS excluded_feedback ("
+                        "kind TEXT PRIMARY KEY, count INTEGER NOT NULL)"
+                    )
+                    db.execute(
+                        "INSERT INTO excluded_feedback(kind, count) VALUES (?, 1) "
+                        "ON CONFLICT(kind) DO UPDATE SET count=count+1",
+                        (failure_kind,),
+                    )
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table'"
+                                  " AND name='reward_groups'").fetchone():
+                        # Excluded failures leave the learning group entirely so
+                        # they neither train an arm nor shift the group mean.
+                        db.execute("DELETE FROM reward_groups WHERE digest=?", (digest,))
+                    self.last_feedback = {"reward_shaping": "excluded", "shaping_reason": failure_kind}
+                    return True
+                if failure_kind == "policy" or not correct:
+                    base_reward = 0.0
+                else:
+                    base_reward = max(0.0, min(1.0, 1.0 - effective_penalty))
+                reward = base_reward
+                shaping = "not_applied"
+                reason = None
+                if (reward_model or "legacy") == "relative_usd_latency":
+                    lam_c = float(lambda_cost) if _valid_prob(lambda_cost) else DEFAULT_LAMBDA_COST
+                    lam_l = float(lambda_latency) if _valid_prob(lambda_latency) else DEFAULT_LAMBDA_LATENCY
+                    min_g = min_group if type(min_group) is int and 2 <= min_group <= MAX_MIN_GROUP else DEFAULT_MIN_GROUP
+                    window = (float(group_window) if _valid_nonneg(group_window)
+                              and MIN_GROUP_WINDOW_SECONDS <= group_window <= MAX_GROUP_WINDOW_SECONDS
+                              else DEFAULT_GROUP_WINDOW_SECONDS)
+                    if not isinstance(group_key, str) or not group_key:
+                        reason = "singleton"
+                    elif not completed:
+                        reason = "cost_incomplete"
+                    elif cost_usd is None or tool_cost_usd is None:
+                        reason = "cost_incomplete"
+                    elif latency_ms is None:
+                        reason = "latency_missing"
+                    else:
+                        now = int(time.time())
+                        # The current row's base outcome is part of the group gate.
+                        db.execute("UPDATE reward_groups SET reward=? WHERE digest=?",
+                                   (base_reward, digest))
+                        rows = db.execute(
+                            "SELECT group_digest, ts, cost_usd, latency_ms, reward FROM reward_groups"
+                            " WHERE group_digest=? AND ts>?",
+                            (group_key, now - int(window)),
+                        ).fetchall()
+                        stats = group_stats(
+                            [{"group_digest": r[0], "ts": r[1], "cost_usd": r[2],
+                              "latency_ms": r[3], "reward": r[4]} for r in rows],
+                            window_seconds=window, now=now,
+                        ).get(group_key)
+                        if stats is None or stats["count"] < min_g:
+                            reason = "singleton"
+                        elif not stats["cost_complete"]:
+                            reason = "cost_incomplete"
+                        elif not stats["latency_complete"]:
+                            reason = "latency_missing"
+                        else:
+                            reward = relative_reward(
+                                base_reward=base_reward, cost_usd=cost_usd,
+                                latency_ms=latency_ms, mean_cost=stats["mean_cost"],
+                                mean_latency=stats["mean_latency"],
+                                group_has_success=stats["nonzero"],
+                                lambda_cost=lam_c, lambda_latency=lam_l)
+                            shaping = "applied"
+                    if shaping != "applied":
+                        reward = base_reward
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table'"
+                                  " AND name='reward_groups'").fetchone():
+                        db.execute(
+                            "UPDATE reward_groups SET reward=?, reward_shaping=?, shaping_reason=?"
+                            " WHERE digest=?",
+                            (reward, shaping, reason, digest),
+                        )
+                self.last_feedback = {"reward": reward, "base_reward": base_reward,
+                                      "reward_shaping": shaping, "shaping_reason": reason}
                 self._apply(db, arm, reward)
         except _LEDGER_ERRORS:
             return False
         return True
+
+    def excluded_counts(self) -> dict:
+        """Counts of receipts consumed without training, by failure kind."""
+        try:
+            with closing(self._open()) as db:
+                return {kind: count for kind, count in
+                        db.execute("SELECT kind, count FROM excluded_feedback")}
+        except _LEDGER_ERRORS:
+            return {}
 
     def stats(self) -> dict:
         """Per-arm posterior means and counts of applied rewards.
