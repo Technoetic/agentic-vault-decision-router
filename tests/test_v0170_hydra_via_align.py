@@ -1063,8 +1063,11 @@ class RouterBanditRewardFlowTests(_RouterHarness):
         for row in rows:
             self.assertGreater(row[1], 0.0)
             self.assertEqual(row[2], 0.0)
-            self.assertGreater(row[3], 0.0)
+            # Windows' timer granularity can round a very short stage to 0.0 ms.
+            self.assertIsInstance(row[3], float)
+            self.assertGreaterEqual(row[3], 0.0)
             self.assertIsInstance(json.loads(row[4]), dict)
+            self.assertTrue(json.loads(row[4]))
         self.assertEqual([row[0] for row in completed], [1, 1])
         self.assertNotIn("회의".encode("utf-8"), (self.state / "bandit.sqlite3").read_bytes())
         selector = Bandit(bandit.load_config(self.settings))
